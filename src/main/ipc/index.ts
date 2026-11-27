@@ -576,12 +576,11 @@ export function registerIpcHandlers(
         try {
           app.setLoginItemSettings({
             openAtLogin: Boolean(updated.autoLaunch),
-            openAsHidden: Boolean(updated.silentStart),
             path: process.execPath,
             args: updated.silentStart ? ['--hidden'] : [],
           });
           console.log(
-            `[IPC] 开机自启配置已生效: openAtLogin=${updated.autoLaunch}, openAsHidden=${updated.silentStart}`
+            `[IPC] 开机自启配置已生效: openAtLogin=${updated.autoLaunch}, silentStart=${updated.silentStart}`
           );
         } catch (err: any) {
           console.warn('[IPC] 设置开机自启警告:', err.message);
