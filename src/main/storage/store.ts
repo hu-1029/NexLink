@@ -5,7 +5,18 @@
 
 import fs from 'fs';
 import path from 'path';
-import type { AppSettings, ProfileItem, ProxyNode } from '../../shared/types';
+import type {
+  AppSettings,
+  ProfileItem,
+  ProxyNode,
+  TrafficHistoryData,
+  TrafficPeriodSummary,
+} from '../../shared/types';
+import {
+  computeTrafficSummary,
+  recordDailyTrafficDelta,
+  sanitizeTrafficHistory,
+} from './traffic-stats';
 
 export interface AppPersistedState {
   activeNodeId?: string;
@@ -53,6 +64,13 @@ export class StorageManager {
     nodes: [],
     state: {},
   };
+  private trafficHistory: TrafficHistoryData = {
+    daily: {},
+    totalUp: 0,
+    totalDown: 0,
+  };
+  private trafficDirty = false;
+  private lastTrafficFlushAt = 0;
 
   constructor(storageDir?: string) {
     if (storageDir) {
@@ -193,6 +211,14 @@ export class StorageManager {
     const subscriptions = this.safeReadJSON<ProfileItem[]>('subscriptions.json', []);
     const nodes = this.safeReadJSON<ProxyNode[]>('nodes.json', []);
     const state = this.safeReadJSON<AppPersistedState>('state.json', {});
+    const rawTraffic = this.safeReadJSON<TrafficHistoryData>('traffic.json', {
+      daily: {},
+      totalUp: 0,
+      totalDown: 0,
+    });
+    this.trafficHistory = sanitizeTrafficHistory(rawTraffic);
+    this.trafficDirty = false;
+    this.lastTrafficFlushAt = Date.now();
 
     const mergedSettings: AppSettings = {
       ...DEFAULT_SETTINGS,
@@ -275,6 +301,45 @@ export class StorageManager {
 
   public getBaseDir(): string {
     return this.baseDir;
+  }
+
+  /**
+   * 累加实时上下行流量并按节流周期持久化到 traffic.json
+   */
+  public recordTraffic(
+    upDelta: number,
+    downDelta: number,
+    now: Date = new Date(),
+    flushIntervalMs: number = 30000
+  ): TrafficPeriodSummary {
+    const changed = recordDailyTrafficDelta(this.trafficHistory, upDelta, downDelta, now);
+    if (changed) {
+      this.trafficDirty = true;
+      const elapsed = now.getTime() - this.lastTrafficFlushAt;
+      if (this.baseDir && (this.lastTrafficFlushAt === 0 || elapsed >= flushIntervalMs)) {
+        this.flushTrafficHistory();
+      }
+    }
+    return computeTrafficSummary(this.trafficHistory, now);
+  }
+
+  /**
+   * 获取今日 / 7日 / 30日 / 历史累计流量汇总 (字节)
+   */
+  public getTrafficSummary(now: Date = new Date()): TrafficPeriodSummary {
+    return computeTrafficSummary(this.trafficHistory, now);
+  }
+
+  /**
+   * 立即将待落盘流量统计原子写入 traffic.json
+   */
+  public flushTrafficHistory(): void {
+    if (!this.trafficDirty || !this.baseDir) {
+      return;
+    }
+    this.atomicWriteJSON('traffic.json', this.trafficHistory);
+    this.trafficDirty = false;
+    this.lastTrafficFlushAt = Date.now();
   }
 }
 

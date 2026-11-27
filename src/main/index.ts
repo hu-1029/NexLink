@@ -745,6 +745,11 @@ export async function bootstrap(): Promise<void> {
   const runEmergencyCleanupOnce = () => {
     if (isFinalCleanupDone) return;
     isFinalCleanupDone = true;
+    try {
+      storageManager.flushTrafficHistory();
+    } catch (_e) {
+      void _e;
+    }
     const currentSettings = storageManager.getSettings();
     const mixedPort = mihomoManager.getStatus().mixedPort || currentSettings?.mixedPort || 7890;
     try {

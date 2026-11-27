@@ -130,6 +130,9 @@ export function applyThemeColors(rawBg: string, rawFg: string) {
     .lan-tooltip-arrow {
       border-top-color: ${bg} !important;
     }
+    .lan-tooltip-arrow-top {
+      border-bottom-color: ${bg} !important;
+    }
     .lan-tooltip-box p,
     .lan-tooltip-box span {
       color: ${fg} !important;

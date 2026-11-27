@@ -230,11 +230,34 @@ export interface TunCheckStatus {
   message?: string;
 }
 
+export interface DailyTrafficRecord {
+  up: number;   // 当日累计上传字节
+  down: number; // 当日累计下载字节
+}
+
+export interface TrafficHistoryData {
+  daily: Record<string, DailyTrafficRecord>; // key: 本地日期 YYYY-MM-DD
+  totalUp: number;   // 历史总累计上传字节
+  totalDown: number; // 历史总累计下载字节
+}
+
+export interface TrafficPeriodSummary {
+  todayUp: number;
+  todayDown: number;
+  sevenDayUp: number;
+  sevenDayDown: number;
+  thirtyDayUp: number;
+  thirtyDayDown: number;
+  totalUp: number;
+  totalDown: number;
+}
+
 export interface TrafficStats {
   up: number;         // 字节/秒
   down: number;       // 字节/秒
   upTotal: number;    // 累计上传字节
   downTotal: number;  // 累计下载字节
+  summary?: TrafficPeriodSummary; // 今日 / 7日 / 30日 / 累计统计
 }
 
 export interface ProxyChain {

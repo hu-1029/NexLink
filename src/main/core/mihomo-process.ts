@@ -510,9 +510,6 @@ export class MihomoProcessManager {
   private logStream: fs.WriteStream | null = null;
   private trafficStopFn: (() => void) | null = null;
 
-  private totalUpload: number = 0;
-  private totalDownload: number = 0;
-
   private onTrafficCallback?: (stats: TrafficStats) => void;
   private onStatusCallback?: (status: CoreStatus) => void;
   private onLogCallback?: (log: LogItem) => void;
@@ -1379,13 +1376,13 @@ export class MihomoProcessManager {
 
       this.trafficStopFn = this.apiClient.startTrafficStream(
         (data) => {
-          this.totalUpload += data.up;
-          this.totalDownload += data.down;
+          const summary = storageManager.recordTraffic(data.up, data.down);
           this.onTrafficCallback?.({
             up: data.up,
             down: data.down,
-            upTotal: this.totalUpload,
-            downTotal: this.totalDownload,
+            upTotal: summary.totalUp,
+            downTotal: summary.totalDown,
+            summary,
           });
         },
         (err) => {
@@ -1456,6 +1453,11 @@ export class MihomoProcessManager {
     if (this.trafficStopFn) {
       this.trafficStopFn();
       this.trafficStopFn = null;
+    }
+    try {
+      storageManager.flushTrafficHistory();
+    } catch (_e) {
+      void _e;
     }
     if (this.logStreamStopFn) {
       this.logStreamStopFn();

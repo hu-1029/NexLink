@@ -7,6 +7,29 @@ interface SparklineChartProps {
   className?: string;
 }
 
+const MIN_SCALE_CEILING_BYTES = 512;
+const HEADROOM_FACTOR = 1.04;
+
+/**
+ * 计算自适应归一化高度比例 (0~1)：
+ * - 全 0 流量返回全 0（底部平直线）
+ * - 低速时自动采用小基准上限并使用平方根视觉拉伸，让正常波动落在中高区间
+ * - 突发 MB/s 甚至几十 MB/s 时，基准上限随窗口峰值同步上调，避免冲顶溢出
+ */
+export function computeSparklineRatios(points: number[]): number[] {
+  const safePoints = points.map((v) => (Number.isFinite(v) && v > 0 ? v : 0));
+  const windowMax = Math.max(...safePoints, 0);
+  if (windowMax <= 0) {
+    return safePoints.map(() => 0);
+  }
+
+  const ceiling = Math.max(windowMax * HEADROOM_FACTOR, MIN_SCALE_CEILING_BYTES);
+  return safePoints.map((val) => {
+    if (val <= 0) return 0;
+    return Math.sqrt(Math.min(val / ceiling, 1));
+  });
+}
+
 /**
  * 现代轻量级 SVG 平滑波浪走势图 (Bézier Smooth Sparkline)
  * 无外部重型图表库依赖，零开销，平滑渲染网速波浪曲线
@@ -14,26 +37,24 @@ interface SparklineChartProps {
 export const SparklineChart: React.FC<SparklineChartProps> = ({
   data,
   color = '#3b82f6',
-  height = 42,
+  height = 68,
   className = '',
 }) => {
   const gradientId = useId();
 
   // 保证至少有 2 个点以绘制线条
   const points = data.length >= 2 ? data : [0, ...data, 0];
-  const maxVal = Math.max(...points, 10);
-  const minVal = 0;
-  const range = maxVal - minVal || 1;
+  const ratios = computeSparklineRatios(points);
 
   const width = 240;
   const h = height;
-  const paddingY = 4;
+  const paddingY = 3;
   const effectiveHeight = h - paddingY * 2;
 
-  // 将数据归一化为坐标点
-  const coords: Array<[number, number]> = points.map((val, idx) => {
-    const x = (idx / (points.length - 1)) * width;
-    const y = h - paddingY - ((val - minVal) / range) * effectiveHeight;
+  // 将归一化比例转换为 SVG 坐标点
+  const coords: Array<[number, number]> = ratios.map((ratio, idx) => {
+    const x = (idx / (ratios.length - 1)) * width;
+    const y = h - paddingY - ratio * effectiveHeight;
     return [x, y];
   });
 
@@ -53,7 +74,10 @@ export const SparklineChart: React.FC<SparklineChartProps> = ({
   const areaD = `${pathD} L ${width} ${h} L 0 ${h} Z`;
 
   return (
-    <div className={`w-full overflow-hidden pointer-events-none select-none ${className}`}>
+    <div
+      style={{ height: `${h}px` }}
+      className={`w-full overflow-hidden pointer-events-none select-none ${className}`}
+    >
       <svg
         viewBox={`0 0 ${width} ${h}`}
         className="w-full h-full overflow-visible"

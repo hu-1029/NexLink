@@ -8,6 +8,7 @@ import type {
   ProfileItem,
   ProxyNode,
   SystemProxyConfig,
+  TrafficPeriodSummary,
   TrafficStats,
   TunCheckStatus,
   TunServiceStatus,
@@ -99,6 +100,8 @@ export const nexlinkAPI = {
       ipcRenderer.invoke(IPC_CHANNELS.CORE_CLOSE_CONNECTION, id),
     getLogs: (): Promise<LogItem[]> => ipcRenderer.invoke(IPC_CHANNELS.CORE_GET_LOGS),
     clearLogs: (): Promise<boolean> => ipcRenderer.invoke(IPC_CHANNELS.CORE_CLEAR_LOGS),
+    getTrafficSummary: (): Promise<TrafficPeriodSummary> =>
+      ipcRenderer.invoke(IPC_CHANNELS.CORE_GET_TRAFFIC_SUMMARY),
     onTraffic: (callback: (data: TrafficStats) => void) => {
       const listener = (_: any, data: TrafficStats) => callback(data);
       ipcRenderer.on(IPC_CHANNELS.CORE_TRAFFIC_DATA, listener);

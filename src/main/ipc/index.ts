@@ -6,6 +6,7 @@ import type {
   CoreStatus,
   ProxyNode,
   SystemProxyConfig,
+  TrafficPeriodSummary,
 } from '../../shared/types';
 import { mihomoManager } from '../core/mihomo-process';
 import { systemProxyManager } from '../network/system-proxy';
@@ -871,6 +872,10 @@ export function registerIpcHandlers(
   // 日志管理
   ipcMain.handle(IPC_CHANNELS.CORE_GET_LOGS, () => {
     return mihomoManager.getLogs();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.CORE_GET_TRAFFIC_SUMMARY, (): TrafficPeriodSummary => {
+    return storageManager.getTrafficSummary();
   });
 
   ipcMain.handle(IPC_CHANNELS.CORE_CLEAR_LOGS, () => {

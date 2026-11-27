@@ -55,6 +55,7 @@ export const IPC_CHANNELS = {
 
   // 流量与状态推送 (Main -> Renderer)
   CORE_TRAFFIC_DATA: 'nexlink:core:traffic-data',
+  CORE_GET_TRAFFIC_SUMMARY: 'nexlink:core:get-traffic-summary',
   CORE_LOG_DATA: 'nexlink:core:log-data',
 
   // 系统网络设置与权限

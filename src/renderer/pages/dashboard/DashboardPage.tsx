@@ -32,7 +32,145 @@ import {
   RotateCw,
   HelpCircle,
 } from 'lucide-react';
-import type { AppSettings, CoreStatus, TrafficStats } from '../../../shared/types';
+import type {
+  AppSettings,
+  CoreStatus,
+  TrafficPeriodSummary,
+  TrafficStats,
+} from '../../../shared/types';
+
+function formatTrafficVolume(bytes: number): string {
+  const safeBytes = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+  if (safeBytes >= 1024 * 1024 * 1024) {
+    return `${(safeBytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+  return `${(safeBytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+const EMPTY_TRAFFIC_SUMMARY: TrafficPeriodSummary = {
+  todayUp: 0,
+  todayDown: 0,
+  sevenDayUp: 0,
+  sevenDayDown: 0,
+  thirtyDayUp: 0,
+  thirtyDayDown: 0,
+  totalUp: 0,
+  totalDown: 0,
+};
+
+interface TrafficStatCardProps {
+  direction: 'up' | 'down';
+  speed: number;
+  speedUnit: string;
+  peak: number;
+  peakUnit: string;
+  todayBytes: number;
+  sevenDayBytes: number;
+  thirtyDayBytes: number;
+  totalBytes: number;
+  history: number[];
+  tooltipAlign: 'left' | 'right';
+}
+
+const TrafficStatCard: React.FC<TrafficStatCardProps> = ({
+  direction,
+  speed,
+  speedUnit,
+  peak,
+  peakUnit,
+  todayBytes,
+  sevenDayBytes,
+  thirtyDayBytes,
+  totalBytes,
+  history,
+  tooltipAlign,
+}) => {
+  const isUp = direction === 'up';
+  const Icon = isUp ? ArrowUp : ArrowDown;
+  const label = isUp ? '上传' : '下载';
+  const statsRows = [
+    { key: '今日流量', value: todayBytes },
+    { key: '近 7 日', value: sevenDayBytes },
+    { key: '近 30 日', value: thirtyDayBytes },
+    { key: '历史累计', value: totalBytes },
+  ];
+
+  return (
+    <Card className="col-span-6 md:col-span-3 flex flex-col justify-between p-4 bg-white dark:bg-[#181c26] relative overflow-visible hover:z-30">
+      <div>
+        <div className="flex items-center justify-between text-xs">
+          <span className="flex items-center gap-1 font-semibold text-slate-700 dark:text-slate-300">
+            <Icon className="w-3.5 h-3.5 text-blue-500" />
+            <span>{label}</span>
+          </span>
+          <span className="text-slate-400 text-[11px] tabular-nums">
+            峰值 {peak} {peakUnit}
+          </span>
+        </div>
+
+        <div className="mt-2.5 flex items-baseline">
+          <span className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white tabular-nums">
+            {speed}
+          </span>
+          <span className="text-xs font-semibold text-slate-400 ml-1">
+            {speedUnit}
+          </span>
+        </div>
+
+        {/* 仅悬停「今日 xxx ?」触发详情气泡，交互风格对齐「局域网代理 ?」 */}
+        <div className="relative group/traffic inline-flex items-center gap-1 mt-0.5 text-[11px] text-slate-400 cursor-help tabular-nums">
+          <span className="group-hover/traffic:text-blue-600 dark:group-hover/traffic:text-blue-400 transition-colors font-medium">
+            今日 {formatTrafficVolume(todayBytes)}
+          </span>
+          <HelpCircle className="w-3 h-3 text-slate-400 group-hover/traffic:text-blue-500 transition-colors shrink-0" />
+
+          <div
+            className={`lan-tooltip-box absolute top-full ${
+              tooltipAlign === 'right' ? 'left-1/2 -translate-x-1/2' : 'left-0'
+            } mt-2.5 hidden group-hover/traffic:flex flex-col w-60 p-3.5 rounded-2xl bg-white dark:bg-[#181c26] text-slate-800 dark:text-slate-100 shadow-2xl border border-slate-200/80 dark:border-white/10 z-50 text-xs pointer-events-none animate-in fade-in zoom-in-95 duration-150`}
+          >
+            <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-white/10">
+              <div className="flex items-center gap-1.5 font-bold text-blue-600 dark:text-blue-400">
+                <Icon className="w-3.5 h-3.5" />
+                <span>{label}流量统计</span>
+              </div>
+              <span className="text-[10px] px-2 py-0.5 rounded-md bg-blue-50 dark:bg-blue-500/10 text-blue-600 dark:text-blue-400 font-semibold font-mono">
+                {isUp ? 'Upload' : 'Download'}
+              </span>
+            </div>
+
+            <div className="p-2.5 mt-2 rounded-xl bg-slate-50 dark:bg-white/5 border border-slate-200/60 dark:border-white/10 space-y-1.5 text-[11px]">
+              {statsRows.map((row) => (
+                <div key={row.key} className="flex items-center justify-between">
+                  <span className="text-slate-500 dark:text-slate-400 font-medium">{row.key}:</span>
+                  <span className="text-blue-600 dark:text-blue-400 font-bold tabular-nums font-mono">
+                    {formatTrafficVolume(row.value)}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            {/* 气泡顶部定位指示小三角 */}
+            <div
+              className={`lan-tooltip-arrow-top absolute bottom-full ${
+                tooltipAlign === 'right' ? 'left-1/2 -translate-x-1/2' : 'left-7'
+              } -mb-[1px] border-4 border-transparent border-b-white dark:border-b-[#181c26]`}
+            />
+          </div>
+        </div>
+      </div>
+
+      <div className="mt-1.5">
+        <SparklineChart
+          data={history}
+          color={isUp ? '#3b82f6' : '#2563eb'}
+          height={92}
+          className={isUp ? 'opacity-90' : 'opacity-95'}
+        />
+      </div>
+    </Card>
+  );
+};
 
 interface DashboardPageProps {
   coreStatus: CoreStatus;
@@ -111,9 +249,17 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   const peakDownBytesRef = useRef<number>(0);
   const peakUpBytesRef = useRef<number>(0);
 
-  // 累计流量 (以 MB 或 GB 展示)
-  const [totalUpMB, setTotalUpMB] = useState<string>('0.0');
-  const [totalDownMB, setTotalDownMB] = useState<string>('0.0');
+  // 周期流量统计 (今日 / 7日 / 30日 / 累计，持久化读取并随实时流速更新)
+  const [trafficSummary, setTrafficSummary] = useState<TrafficPeriodSummary>(EMPTY_TRAFFIC_SUMMARY);
+
+  useEffect(() => {
+    window.nexlinkAPI?.core
+      ?.getTrafficSummary?.()
+      .then((summary) => {
+        if (summary) setTrafficSummary(summary);
+      })
+      .catch(() => {});
+  }, []);
 
   // 波浪图历史数据点队列 (维持 25 个点)
   const [downHistory, setDownHistory] = useState<number[]>([0, 0, 0, 0, 0]);
@@ -308,9 +454,18 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         // 上行波浪图入队
         setUpHistory((prev) => [...prev.slice(-24), upBytes]);
 
-        // 累计流量 (MB)
-        setTotalUpMB((stats.upTotal / (1024 * 1024)).toFixed(1));
-        setTotalDownMB((stats.downTotal / (1024 * 1024)).toFixed(1));
+        // 更新今日 / 7日 / 30日 / 累计周期流量统计
+        if (stats.summary) {
+          setTrafficSummary(stats.summary);
+        } else {
+          setTrafficSummary((prev) => ({
+            ...prev,
+            todayUp: stats.upTotal,
+            todayDown: stats.downTotal,
+            totalUp: stats.upTotal,
+            totalDown: stats.downTotal,
+          }));
+        }
       });
 
       // 定期拉取活跃连接、分流规则与真实请求统计
@@ -674,87 +829,35 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           </div>
         </Card>
 
-        {/* 红框 1：紧凑上传小卡片 (占 3 列，25%，小巧精致并排) */}
-        <Card className="col-span-6 md:col-span-3 flex flex-col justify-between p-4 bg-white dark:bg-[#181c26] relative overflow-hidden">
-          <div>
-            {/* 顶部栏 */}
-            <div className="flex items-center justify-between text-xs">
-              <span className="flex items-center gap-1 font-semibold text-slate-700 dark:text-slate-300">
-                <ArrowUp className="w-3.5 h-3.5 text-blue-500" />
-                <span>上传</span>
-              </span>
-              <span className="text-slate-400 text-[11px] tabular-nums">
-                峰值 {peakUp} {peakUpUnit}
-              </span>
-            </div>
+        {/* 紧凑上传小卡片 (今日 + 悬停显示今日/7日/30日/累计) */}
+        <TrafficStatCard
+          direction="up"
+          speed={upSpeed}
+          speedUnit={upSpeedUnit}
+          peak={peakUp}
+          peakUnit={peakUpUnit}
+          todayBytes={trafficSummary.todayUp}
+          sevenDayBytes={trafficSummary.sevenDayUp}
+          thirtyDayBytes={trafficSummary.thirtyDayUp}
+          totalBytes={trafficSummary.totalUp}
+          history={upHistory}
+          tooltipAlign="left"
+        />
 
-            {/* 大数字展示 (现代无衬线粗体，Verge 风格圆润有力) */}
-            <div className="mt-2.5 flex items-baseline">
-              <span className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white tabular-nums">
-                {upSpeed}
-              </span>
-              <span className="text-xs font-semibold text-slate-400 ml-1">
-                {upSpeedUnit}
-              </span>
-            </div>
-
-            {/* 累计上传流量 */}
-            <div className="text-[11px] text-slate-400 mt-0.5 tabular-nums">
-              累计 {totalUpMB} MB
-            </div>
-          </div>
-
-          {/* 底部精致小波浪曲线 */}
-          <div className="mt-2">
-            <SparklineChart
-              data={upHistory}
-              color="#3b82f6"
-              height={36}
-              className="opacity-90"
-            />
-          </div>
-        </Card>
-
-        {/* 红框 2：紧凑下载小卡片 (占 3 列，25%，紧挨在上传右侧并排) */}
-        <Card className="col-span-6 md:col-span-3 flex flex-col justify-between p-4 bg-white dark:bg-[#181c26] relative overflow-hidden">
-          <div>
-            {/* 顶部栏 */}
-            <div className="flex items-center justify-between text-xs">
-              <span className="flex items-center gap-1 font-semibold text-slate-700 dark:text-slate-300">
-                <ArrowDown className="w-3.5 h-3.5 text-blue-500" />
-                <span>下载</span>
-              </span>
-              <span className="text-slate-400 text-[11px] tabular-nums">
-                峰值 {peakDown} {peakDownUnit}
-              </span>
-            </div>
-
-            {/* 大数字展示 */}
-            <div className="mt-2.5 flex items-baseline">
-              <span className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white tabular-nums">
-                {downSpeed}
-              </span>
-              <span className="text-xs font-semibold text-slate-400 ml-1">
-                {downSpeedUnit}
-              </span>
-            </div>
-
-            {/* 累计下载流量 */}
-            <div className="text-[11px] text-slate-400 mt-0.5 tabular-nums">
-              累计 {totalDownMB} MB
-            </div>
-          </div>
-
-          {/* 底部精致小波浪曲线 */}
-          <div className="mt-2">
-            <SparklineChart
-              data={downHistory}
-              color="#2563eb"
-              height={36}
-              className="opacity-95"
-            />
-          </div>
-        </Card>
+        {/* 紧凑下载小卡片 (今日 + 悬停显示今日/7日/30日/累计) */}
+        <TrafficStatCard
+          direction="down"
+          speed={downSpeed}
+          speedUnit={downSpeedUnit}
+          peak={peakDown}
+          peakUnit={peakDownUnit}
+          todayBytes={trafficSummary.todayDown}
+          sevenDayBytes={trafficSummary.sevenDayDown}
+          thirtyDayBytes={trafficSummary.thirtyDayDown}
+          totalBytes={trafficSummary.totalDown}
+          history={downHistory}
+          tooltipAlign="right"
+        />
       </div>
 
       {/* 第二行：控制与模式卡片组 (完美对应 6 : 3 : 3 上下工整对齐) */}
