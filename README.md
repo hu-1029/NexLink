@@ -119,4 +119,6 @@ Copyright (C) 2026 hu-1029
 ---
 
 ## 代码签名政策
-本项目的 Windows 安装包由 SignPath.io 提供免费代码签名，证书由 SignPath Foundation 颁发（Free code signing provided by SignPath.io, certificate by SignPath Foundation）。签名仅用于证明安装包由本项目构建流程产出，不收集、不上传用户个人信息。
+当前版本的 Windows 安装包与便携版可执行文件**暂未进行数字签名**，首次安装或运行时 Windows 可能会提示「未知发布者」，建议结合对应 Release 中的 `SHASUMS256.txt` 校验文件 SHA-256 哈希值。
+
+本项目计划申请 SignPath.io 提供的免费开源代码签名（证书由 SignPath Foundation 颁发）。在相关申请审核通过并正式接入发布流程之前，安装包均处于未签名状态；未来签名正式生效后，签名仅用于证明安装包由本项目官方构建流程产出，不收集、不上传用户个人信息。

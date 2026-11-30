@@ -10,20 +10,22 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   build-windows:
-    name: Build & Publish Windows Installers
+    name: Build Windows Installers
     runs-on: windows-latest
     timeout-minutes: 25
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup Node.js 22
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -110,18 +112,48 @@ jobs:
           $notesPath = Join-Path $relDir 'RELEASE_NOTES.md'
           [System.IO.File]::WriteAllText($notesPath, ($notes -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
 
-      - name: Upload workflow build artifacts (manual runs)
-        if: github.event_name == 'workflow_dispatch'
+      - name: Upload build artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: nexlink-windows-installers
+          if-no-files-found: error
           path: |
             release/Windows-NexLink-Setup.exe
             release/Windows-NexLink-Portable.exe
             release/SHASUMS256.txt
 
-      - name: Publish GitHub Release
+      - name: Upload release notes artifact
         if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nexlink-release-notes
+          if-no-files-found: error
+          retention-days: 1
+          path: release/RELEASE_NOTES.md
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: nexlink-windows-installers
+          path: release
+
+      - name: Download release notes
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: nexlink-release-notes
+          path: release
+
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           name: NexLink ${{ github.ref_name }}
