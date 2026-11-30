@@ -1,0 +1,226 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert';
+import {
+  DEFAULT_AUTO_SELECT_INTERVAL_MS,
+  DEFAULT_AUTO_SELECT_TOLERANCE_MS,
+  evaluateAutoSelectCandidate,
+  getScopedAutoCandidates,
+} from '../../src/services/node/auto-select';
+import { computeDownloadSpeedBps } from '../../src/main/services/speed-tester';
+import { formatDownloadSpeedText } from '../../src/renderer/pages/nodes/NodesPage';
+import { useProxyStore } from '../../src/renderer/store/useProxyStore';
+import { useProfileStore } from '../../src/renderer/store/useProfileStore';
+import type { ProfileItem, ProxyNode } from '../../src/shared/types';
+
+const makeNode = (id: string, subId?: string, delay?: number): ProxyNode => ({
+  id,
+  name: `node-${id}`,
+  type: 'vless',
+  server: `${id}.example.com`,
+  port: 443,
+  subscriptionId: subId,
+  delay,
+});
+
+const makeSub = (id: string, enabled = true): ProfileItem => ({
+  id,
+  name: `sub-${id}`,
+  type: 'remote',
+  url: `https://example.com/${id}`,
+  nodeCount: 1,
+  updatedAt: '2026-11-30 10:00',
+  status: 'ok',
+  enabled,
+});
+
+describe('智能优选与订阅作用域故障转移测试 (auto-select)', () => {
+  it('1. 默认配置应为 2 分钟巡检 + 100ms 防抖切换门槛', () => {
+    assert.strictEqual(DEFAULT_AUTO_SELECT_INTERVAL_MS, 120_000);
+    assert.strictEqual(DEFAULT_AUTO_SELECT_TOLERANCE_MS, 100);
+  });
+
+  it('2. 所属订阅作用域筛选：全部已启用排除禁用订阅，单订阅仅选该订阅节点', () => {
+    const subs = [makeSub('s1', true), makeSub('s2', true), makeSub('s3', false)];
+    const nodes = [
+      makeNode('n1', 's1', 150),
+      makeNode('n2', 's2', 90),
+      makeNode('n3', 's3', 40), // 所属订阅已禁用
+      makeNode('manual', undefined, 200),
+    ];
+
+    const allCandidates = getScopedAutoCandidates(nodes, subs, 'all');
+    assert.deepStrictEqual(
+      allCandidates.map((n) => n.id),
+      ['n1', 'n2', 'manual']
+    );
+
+    const s1Candidates = getScopedAutoCandidates(nodes, subs, 's1');
+    assert.deepStrictEqual(
+      s1Candidates.map((n) => n.id),
+      ['n1']
+    );
+
+    const s2Candidates = getScopedAutoCandidates(nodes, subs, 's2');
+    assert.deepStrictEqual(
+      s2Candidates.map((n) => n.id),
+      ['n2']
+    );
+  });
+
+  it('3. 100ms 门槛防抖：差值小于 100ms 保持当前节点不动，>= 100ms 才优选切换', () => {
+    const subs = [makeSub('s1', true)];
+    const stableNodes = [makeNode('a', 's1', 180), makeNode('b', 's1', 90)]; // 差 90ms < 100ms
+    const stay = evaluateAutoSelectCandidate({
+      candidates: getScopedAutoCandidates(stableNodes, subs, 's1'),
+      currentNodeId: 'a',
+      toleranceMs: 100,
+    });
+    assert.strictEqual(stay.action, 'keep');
+    assert.strictEqual(stay.reason, 'within-tolerance');
+    assert.strictEqual(stay.targetNode?.id, 'a');
+
+    const fasterNodes = [makeNode('a', 's1', 210), makeNode('b', 's1', 110)]; // 差 100ms >= 100ms
+    const upgrade = evaluateAutoSelectCandidate({
+      candidates: getScopedAutoCandidates(fasterNodes, subs, 's1'),
+      currentNodeId: 'a',
+      toleranceMs: 100,
+    });
+    assert.strictEqual(upgrade.action, 'switch');
+    assert.strictEqual(upgrade.reason, 'faster');
+    assert.strictEqual(upgrade.targetNode?.id, 'b');
+  });
+
+  it('4. 故障转移与订阅切换对齐：当前节点超时立即切换；切出订阅作用域立即切入新订阅最优', () => {
+    const subs = [makeSub('s1', true), makeSub('s2', true)];
+    const failoverNodes = [makeNode('a', 's1', -1), makeNode('b', 's1', 320)];
+    const failover = evaluateAutoSelectCandidate({
+      candidates: getScopedAutoCandidates(failoverNodes, subs, 's1'),
+      currentNodeId: 'a',
+      toleranceMs: 100,
+    });
+    assert.strictEqual(failover.action, 'switch');
+    assert.strictEqual(failover.reason, 'failover');
+    assert.strictEqual(failover.targetNode?.id, 'b');
+
+    // 当前节点在 s1，用户将所属订阅切换为 s2 时，应立即切换至 s2 最优节点
+    const allNodes = [makeNode('a', 's1', 80), makeNode('c', 's2', 190), makeNode('d', 's2', 140)];
+    const scopeSwitch = evaluateAutoSelectCandidate({
+      candidates: getScopedAutoCandidates(allNodes, subs, 's2'),
+      currentNodeId: 'a',
+      toleranceMs: 100,
+    });
+    assert.strictEqual(scopeSwitch.action, 'switch');
+    assert.strictEqual(scopeSwitch.reason, 'initial-or-scope-changed');
+    assert.strictEqual(scopeSwitch.targetNode?.id, 'd');
+  });
+
+  it('5. 节点下载测速计算与速度药丸格式化输出', () => {
+    assert.strictEqual(computeDownloadSpeedBps(0, 1000), -1);
+    assert.strictEqual(computeDownloadSpeedBps(1024 * 1024 * 10, 2000), 5 * 1024 * 1024);
+
+    assert.strictEqual(formatDownloadSpeedText(undefined), '测速');
+    assert.strictEqual(formatDownloadSpeedText(-1), '超时');
+    assert.strictEqual(formatDownloadSpeedText(512), '512 B/s');
+    assert.strictEqual(formatDownloadSpeedText(850 * 1024), '850 KB/s');
+    assert.strictEqual(formatDownloadSpeedText(12.5 * 1024 * 1024), '12.5 MB/s');
+  });
+
+  it('6. 测速必联动延迟测试，测延迟不触发下载测速', async () => {
+    const prevWindow = (globalThis as any).window;
+    const prevNodes = useProxyStore.getState().nodes;
+    const prevSubs = useProfileStore.getState().subscriptions;
+    const prevFilter = useProxyStore.getState().subscriptionFilter;
+    const prevMethod = useProxyStore.getState().delayTestMethod;
+
+    const delayCalls: string[] = [];
+    const batchSpeedCalls: string[][] = [];
+    const singleSpeedCalls: string[] = [];
+
+    try {
+      (globalThis as any).window = {
+        nexlinkAPI: {
+          core: {
+            getStatus: async () => ({ running: false }),
+            testNodeDelay: async (node: { name: string }) => {
+              delayCalls.push(node.name);
+              return 123;
+            },
+            testBatchSpeed: async (nodes: ProxyNode[]) => {
+              batchSpeedCalls.push(nodes.map((n) => n.name));
+              const map: Record<string, number> = {};
+              for (const n of nodes) map[n.id] = 750 * 1024;
+              return map;
+            },
+            testNodeSpeed: async (node: ProxyNode) => {
+              singleSpeedCalls.push(node.name);
+              return 512 * 1024;
+            },
+          },
+          storage: {
+            saveNodes: async () => {},
+          },
+        },
+      };
+
+      const sub = makeSub('s1', true);
+      const n1 = makeNode('a1', 's1');
+      const n2 = makeNode('a2', 's1');
+      useProfileStore.setState({ subscriptions: [sub] });
+      useProxyStore.setState({
+        nodes: [n1, n2],
+        subscriptionFilter: 'all',
+        delayTestMethod: 'TCP',
+      });
+
+      // 1) testAllSpeeds 应同时触发延迟探测与下载测速
+      await useProxyStore.getState().testAllSpeeds();
+      assert.deepStrictEqual(delayCalls.sort(), ['node-a1', 'node-a2']);
+      assert.strictEqual(batchSpeedCalls.length, 1);
+      for (const n of useProxyStore.getState().nodes) {
+        assert.strictEqual(n.delay, 123);
+        assert.strictEqual(n.isAlive, true);
+        assert.strictEqual(n.downloadSpeed, 750 * 1024);
+      }
+
+      // 2) testSingleNodeSpeed 应同时触发单节点延迟探测与单节点下载测速
+      delayCalls.length = 0;
+      useProxyStore.setState({
+        nodes: [makeNode('a1', 's1'), makeNode('a2', 's1')],
+      });
+      await useProxyStore.getState().testSingleNodeSpeed('a1');
+      assert.deepStrictEqual(delayCalls, ['node-a1']);
+      assert.deepStrictEqual(singleSpeedCalls, ['node-a1']);
+      const updatedA1 = useProxyStore.getState().nodes.find((n) => n.id === 'a1')!;
+      assert.strictEqual(updatedA1.delay, 123);
+      assert.strictEqual(updatedA1.downloadSpeed, 512 * 1024);
+
+      // 3) testAllDelays 仅测延迟，不触发下载测速
+      delayCalls.length = 0;
+      batchSpeedCalls.length = 0;
+      singleSpeedCalls.length = 0;
+      useProxyStore.setState({
+        nodes: [makeNode('a1', 's1'), makeNode('a2', 's1')],
+      });
+      await useProxyStore.getState().testAllDelays(false);
+      assert.deepStrictEqual(delayCalls.sort(), ['node-a1', 'node-a2']);
+      assert.strictEqual(batchSpeedCalls.length, 0);
+      assert.strictEqual(singleSpeedCalls.length, 0);
+      for (const n of useProxyStore.getState().nodes) {
+        assert.strictEqual(n.delay, 123);
+        assert.strictEqual(n.downloadSpeed, undefined);
+      }
+    } finally {
+      (globalThis as any).window = prevWindow;
+      useProfileStore.setState({ subscriptions: prevSubs });
+      useProxyStore.setState({
+        nodes: prevNodes,
+        subscriptionFilter: prevFilter,
+        delayTestMethod: prevMethod,
+        isTestingSpeed: false,
+        isTestingDownloadSpeed: false,
+        testingNodeIds: [],
+        testingSpeedNodeIds: [],
+      });
+    }
+  });
+});

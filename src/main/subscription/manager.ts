@@ -7,6 +7,7 @@ import fs from 'fs';
 import path from 'path';
 import type { ProfileItem, ProxyNode } from '../../shared/types';
 import { deduplicateNodes } from '../../services/node/dedup';
+import { evaluateAutoSelectCandidate, getScopedAutoCandidates } from '../../services/node/auto-select';
 import { StorageManager, storageManager } from '../storage/store';
 import { fetchSubscription } from './fetcher';
 import { MihomoProcessManager, mihomoManager } from '../core/mihomo-process';
@@ -315,8 +316,10 @@ export class SubscriptionManager {
     // 检查当前选中的节点或出站模式是否依然有效
     const currentState = this.storage.getState();
     const currentSettings = this.storage.getSettings();
-    const isAutoMode = currentState.selectedNodeName === '⚡ 自动选择';
+    const isAutoMode =
+      currentState.outboundMode === 'auto' || currentState.selectedNodeName === '⚡ 自动选择';
     const isChainMode =
+      !isAutoMode &&
       Boolean(currentState.selectedNodeName) &&
       Array.isArray(currentSettings.proxyChains) &&
       currentSettings.proxyChains.some(
@@ -327,8 +330,44 @@ export class SubscriptionManager {
     let nextActiveNodeId = currentState.activeNodeId;
     let nextActiveNodeName = '';
 
-    if (isAutoMode || isChainMode) {
-      // 处于自动选择或链式代理模式时，保留用户当前出站策略，不覆写回首个单节点
+    if (isAutoMode) {
+      const scopeSubId = currentState.autoScopeSubId || 'all';
+      const scopedCandidates = getScopedAutoCandidates(aggregated, subs, scopeSubId);
+      const oldActiveNode = existingNodes.find((old) => old.id === currentState.activeNodeId);
+      const matchedInScope =
+        (existingActiveNode && scopedCandidates.some((n) => n.id === existingActiveNode.id)
+          ? existingActiveNode
+          : undefined) ||
+        (oldActiveNode
+          ? scopedCandidates.find(
+              (n) => n.name === oldActiveNode.name && n.type === oldActiveNode.type
+            )
+          : undefined);
+
+      if (matchedInScope) {
+        nextActiveNodeId = matchedInScope.id;
+        nextActiveNodeName = matchedInScope.name;
+      } else {
+        const decision = evaluateAutoSelectCandidate({ candidates: scopedCandidates });
+        const picked = decision.targetNode || scopedCandidates[0] || aggregated[0];
+        nextActiveNodeId = picked?.id || '';
+        nextActiveNodeName = picked?.name || '';
+      }
+
+      if (
+        nextActiveNodeId !== currentState.activeNodeId ||
+        nextActiveNodeName !== currentState.selectedNodeName ||
+        currentState.outboundMode !== 'auto'
+      ) {
+        this.storage.saveState({
+          outboundMode: 'auto',
+          autoScopeSubId: scopeSubId,
+          activeNodeId: nextActiveNodeId,
+          selectedNodeName: nextActiveNodeName,
+        });
+      }
+    } else if (isChainMode) {
+      // 处于链式代理模式时，保留用户当前出站策略，不覆写回首个单节点
       nextActiveNodeName = currentState.selectedNodeName || '';
     } else if (!existingActiveNode) {
       // 容错匹配：若旧节点 ID 发生变动，优先尝试按节点名称与类型匹配同一节点

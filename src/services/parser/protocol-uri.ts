@@ -278,15 +278,85 @@ export function parseVmess(rawUri: string, subscriptionId: string = ''): ProxyNo
     }
   }
 
-  // 2. 兼容 Query 形式的 VMess (vmess://uuid@server:port?remarks=...)
+  // 2. 兼容 Query 形式的 VMess (vmess://uuid@server:port?remarks=... 或 Shadowrocket vmess://base64(cipher:uuid@server:port)?obfs=websocket&...)
   try {
     const { userInfo, server, port, hash, params } = parseFlexibleUri(uri, 'vmess', 443);
-    const uuid = userInfo;
+
+    // 兼容 userInfo 为 "cipher:uuid" (例如 Shadowrocket "auto:<uuid>") 或纯 uuid
+    let uuid = userInfo;
+    let parsedCipher = params.get('cipher') || params.get('scy') || 'auto';
+    if (userInfo.includes(':')) {
+      const parts = userInfo.split(':');
+      const uuidRegex =
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      const uuidPart = parts.find((p) => uuidRegex.test(p));
+      if (uuidPart) {
+        uuid = uuidPart;
+        const idx = parts.indexOf(uuidPart);
+        if (idx > 0 && parts[0]) {
+          parsedCipher = parts[0];
+        }
+      } else if (parts[0] && parts[1]) {
+        parsedCipher = parts[0];
+        uuid = parts.slice(1).join(':');
+      }
+    }
+
     const name = extractNodeName(hash, params, server, port);
     const country = detectCountry(name, server);
-    const net = (params.get('type') || params.get('net') || 'tcp').toLowerCase();
-    const tls = (params.get('security') || (params.get('tls') === '1' ? 'tls' : 'none')).toLowerCase();
-    const sni = params.get('sni') || params.get('peer') || params.get('host') || undefined;
+
+    // 兼容 type / net / network / obfs (Shadowrocket 使用 obfs=websocket / obfsParam=...)
+    const rawNet = (
+      params.get('type') ||
+      params.get('net') ||
+      params.get('network') ||
+      params.get('obfs') ||
+      ''
+    ).toLowerCase();
+    let net: 'ws' | 'grpc' | 'h2' | 'tcp' = 'tcp';
+    if (rawNet === 'websocket' || rawNet === 'ws') {
+      net = 'ws';
+    } else if (rawNet === 'grpc') {
+      net = 'grpc';
+    } else if (rawNet === 'h2' || rawNet === 'http') {
+      net = 'h2';
+    } else if (!rawNet && params.has('path')) {
+      net = 'ws';
+    }
+
+    const tlsParam = (params.get('tls') || '').toLowerCase();
+    const securityParam = (params.get('security') || '').toLowerCase();
+    const isTls =
+      securityParam === 'tls' || tlsParam === '1' || tlsParam === 'true' || tlsParam === 'tls';
+
+    // Shadowrocket 可能把 WS Host 放在 obfsParam (纯域名或 JSON {"Host":"..."})
+    let wsHost = params.get('host') || undefined;
+    const obfsParam = params.get('obfsParam');
+    if (!wsHost && obfsParam) {
+      const trimmed = obfsParam.trim();
+      if (trimmed.startsWith('{')) {
+        try {
+          const parsedObfs = JSON.parse(trimmed);
+          wsHost = parsedObfs.Host || parsedObfs.host || undefined;
+        } catch {
+          // 忽略非合法 JSON
+        }
+      } else {
+        wsHost = trimmed;
+      }
+    }
+
+    const rawWsPath = params.get('path') || '/';
+    const wsPath = rawWsPath.startsWith('/') ? rawWsPath : `/${rawWsPath}`;
+    const sni = params.get('sni') || params.get('peer') || wsHost || undefined;
+    const alterIdRaw = params.get('alterId') || params.get('aid');
+    const alterId = alterIdRaw !== null && !isNaN(Number(alterIdRaw)) ? Number(alterIdRaw) : 0;
+    const fingerprint =
+      params.get('fp') || params.get('fingerprint') || params.get('client-fingerprint') || undefined;
+    const allowInsecure =
+      params.get('allowInsecure') === '1' ||
+      params.get('allowInsecure') === 'true' ||
+      params.get('insecure') === '1';
 
     return {
       id: generateDeterministicNodeId('vmess', server, port, uuid, name, subscriptionId),
@@ -300,15 +370,18 @@ export function parseVmess(rawUri: string, subscriptionId: string = ''): ProxyNo
       countryCode: country.countryCode,
       protocolConfig: {
         uuid,
-        cipher: 'auto',
-        network: ['ws', 'grpc', 'h2', 'tcp'].includes(net) ? (net as any) : 'tcp',
-        security: tls === 'tls' ? 'tls' : 'none',
+        alterId,
+        cipher: parsedCipher,
+        network: net,
+        security: isTls ? 'tls' : 'none',
         sni,
+        fingerprint,
+        skipCertVerify: allowInsecure || undefined,
         ws:
           net === 'ws'
             ? {
-                path: params.get('path') || '/',
-                headers: params.get('host') ? { Host: params.get('host')! } : undefined,
+                path: wsPath,
+                headers: wsHost ? { Host: wsHost } : undefined,
               }
             : undefined,
         grpc:

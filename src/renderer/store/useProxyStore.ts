@@ -1,6 +1,12 @@
 import { create } from 'zustand';
 import type { ProxyChain, ProxyNode } from '../../shared/types';
 import { deduplicateNodes } from '../../services/node/dedup';
+import {
+  DEFAULT_AUTO_SELECT_TOLERANCE_MS,
+  evaluateAutoSelectCandidate,
+  getScopedAutoCandidates,
+} from '../../services/node/auto-select';
+import { useProfileStore } from './useProfileStore';
 
 export interface ProxyGroupTab {
   id: string;
@@ -22,6 +28,68 @@ export function normalizeChainName(name: string): string {
   return name.replace(/^🔗\s*/, '').trim();
 }
 
+async function measureNodeDelayByMethod(
+  node: Pick<ProxyNode, 'name' | 'server' | 'port' | 'type'>,
+  method: 'TCP' | 'ICMP' | 'CONNECT',
+  timeout = 2500
+): Promise<number> {
+  let realDelay = -1;
+  try {
+    if (window.nexlinkAPI?.core?.testNodeDelay) {
+      try {
+        realDelay = await window.nexlinkAPI.core.testNodeDelay(
+          { name: node.name, server: node.server, port: node.port, type: node.type },
+          method,
+          timeout
+        );
+      } catch {
+        // fallback
+      }
+    }
+
+    if (realDelay <= 0 && window.nexlinkAPI?.core?.testDelay) {
+      try {
+        realDelay = await window.nexlinkAPI.core.testDelay(
+          node.name,
+          'http://cp.cloudflare.com/generate_204',
+          timeout
+        );
+      } catch {
+        if (node.name.includes('#')) {
+          const cleanName = node.name.split('#').pop() || node.name;
+          try {
+            realDelay = await window.nexlinkAPI.core.testDelay(
+              cleanName,
+              'http://cp.cloudflare.com/generate_204',
+              timeout
+            );
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+  } catch {
+    realDelay = -1;
+  }
+  return realDelay;
+}
+
+async function resolveEffectiveDelayMethod(
+  preferredMethod: 'TCP' | 'ICMP' | 'CONNECT'
+): Promise<'TCP' | 'ICMP' | 'CONNECT'> {
+  if (preferredMethod !== 'CONNECT') return preferredMethod;
+  if (window.nexlinkAPI?.core?.getStatus) {
+    try {
+      const st = await window.nexlinkAPI.core.getStatus();
+      if (st.running) return 'CONNECT';
+    } catch {
+      // ignore
+    }
+  }
+  return 'TCP';
+}
+
 interface ProxyStore {
   nodes: ProxyNode[];
   groups: ProxyGroupTab[];
@@ -35,6 +103,8 @@ interface ProxyStore {
   testSpeedMessage: string | null;
   delayTestMethod: 'TCP' | 'ICMP' | 'CONNECT';
   testingNodeIds: string[];
+  isTestingDownloadSpeed: boolean;
+  testingSpeedNodeIds: string[];
 
   // 链式代理 (Proxy Chaining / Relay)
   chains: ProxyChain[];
@@ -44,13 +114,27 @@ interface ProxyStore {
   activeOutboundMode: 'node' | 'chain' | 'auto';
   selectedOutboundName: string;
 
+  // 智能优选与故障转移状态
+  autoScopeSubId: string; // 'all' 或具体订阅 ID
+  isAutoTesting: boolean;
+  lastAutoTestAt: number | null;
+
   // Actions
   setActiveOutboundMode: (mode: 'node' | 'chain' | 'auto', targetName?: string) => Promise<void>;
+  runAutoSelectCheck: (options?: {
+    reason?: 'activate' | 'scope-change' | 'interval' | 'manual';
+    coreRunning?: boolean;
+  }) => Promise<void>;
   reorderNode: (fromIndex: number, toIndex: number) => Promise<void>;
   setNodes: (nodes: ProxyNode[]) => void;
   setSelectedGroupId: (id: string) => void;
   setActiveNodeId: (id: string) => void;
-  hydrateActiveNode: (id: string, selectedNodeName?: string) => void;
+  hydrateActiveNode: (
+    id: string,
+    selectedNodeName?: string,
+    outboundMode?: 'node' | 'chain' | 'auto',
+    autoScopeSubId?: string
+  ) => void;
   setSubscriptionFilter: (subId: string) => void;
   setSearchQuery: (query: string) => void;
   setSelectedProtocol: (proto: string) => void;
@@ -58,6 +142,9 @@ interface ProxyStore {
   setDelayTestMethod: (method: 'TCP' | 'ICMP' | 'CONNECT') => void;
   testAllDelays: (coreRunning?: boolean) => Promise<void>;
   testSingleNodeDelay: (nodeId: string) => Promise<void>;
+  testSingleNodeSpeed: (nodeId: string) => Promise<void>;
+  testAllSpeeds: () => Promise<void>;
+  cancelDownloadSpeedTest: () => Promise<void>;
   clearTestMessage: () => void;
   addNodes: (newNodes: ProxyNode[]) => void;
   deleteNode: (id: string) => void;
@@ -87,6 +174,8 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
   testSpeedMessage: null,
   delayTestMethod: 'TCP',
   testingNodeIds: [],
+  isTestingDownloadSpeed: false,
+  testingSpeedNodeIds: [],
 
   // 链式代理初始状态
   chains: [],
@@ -96,10 +185,28 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
   activeOutboundMode: 'node',
   selectedOutboundName: '',
 
+  // 智能优选与故障转移初始状态
+  autoScopeSubId: 'all',
+  isAutoTesting: false,
+  lastAutoTestAt: null,
+
   setNodes: (nodes) => {
     set({ nodes });
     const state = get();
-    if (state.activeOutboundMode === 'auto' || state.activeOutboundMode === 'chain') return;
+    if (state.activeOutboundMode === 'chain') return;
+    if (state.activeOutboundMode === 'auto') {
+      const subs = useProfileStore.getState().subscriptions;
+      const candidates = getScopedAutoCandidates(nodes, subs, state.autoScopeSubId);
+      const currentValid = state.activeNodeId && candidates.some((n) => n.id === state.activeNodeId);
+      if (!currentValid && candidates.length > 0) {
+        const decision = evaluateAutoSelectCandidate({ candidates });
+        const picked = decision.targetNode || candidates[0];
+        if (picked) {
+          set({ activeNodeId: picked.id, selectedOutboundName: picked.name });
+        }
+      }
+      return;
+    }
     const currentActive = state.activeNodeId;
     if (!currentActive || !nodes.some((n) => n.id === currentActive)) {
       if (nodes.length > 0 && !state.activeChainId) {
@@ -121,6 +228,7 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
     if (window.nexlinkAPI?.storage) {
       window.nexlinkAPI.storage
         .saveState({
+          outboundMode: 'node',
           activeNodeId: id,
           selectedNodeName: node?.name,
         })
@@ -133,10 +241,27 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
     }
   },
 
-  hydrateActiveNode: (id, selectedNodeName) => {
+  hydrateActiveNode: (id, selectedNodeName, outboundMode, autoScopeSubId) => {
     const state = get();
-    if (selectedNodeName === '⚡ 自动选择') {
-      set({ activeNodeId: '', activeChainId: '', activeOutboundMode: 'auto', selectedOutboundName: '⚡ 自动选择' });
+    const resolvedScope = autoScopeSubId || state.autoScopeSubId || 'all';
+    if (outboundMode === 'auto' || selectedNodeName === '⚡ 自动选择') {
+      const subs = useProfileStore.getState().subscriptions;
+      const candidates = getScopedAutoCandidates(state.nodes, subs, resolvedScope);
+      const matched =
+        (id ? candidates.find((n) => n.id === id) : undefined) ||
+        (selectedNodeName && selectedNodeName !== '⚡ 自动选择'
+          ? candidates.find((n) => n.name === selectedNodeName)
+          : undefined) ||
+        evaluateAutoSelectCandidate({ candidates }).targetNode ||
+        candidates[0];
+      set({
+        activeNodeId: matched?.id || '',
+        activeChainId: '',
+        activeOutboundMode: 'auto',
+        autoScopeSubId: resolvedScope,
+        subscriptionFilter: resolvedScope,
+        selectedOutboundName: matched?.name || '',
+      });
       return;
     }
     const matchedChain = selectedNodeName
@@ -147,14 +272,16 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
             normalizeChainName(c.name) === normalizeChainName(selectedNodeName)
         )
       : undefined;
-    if (matchedChain) {
-      set({
-        activeNodeId: '',
-        activeChainId: matchedChain.id,
-        activeOutboundMode: 'chain',
-        selectedOutboundName: formatChainOutboundName(matchedChain.name),
-      });
-      return;
+    if (outboundMode === 'chain' || matchedChain) {
+      if (matchedChain) {
+        set({
+          activeNodeId: '',
+          activeChainId: matchedChain.id,
+          activeOutboundMode: 'chain',
+          selectedOutboundName: formatChainOutboundName(matchedChain.name),
+        });
+        return;
+      }
     }
     const node = state.nodes.find((n) => n.id === id) || (selectedNodeName ? state.nodes.find((n) => n.name === selectedNodeName) : undefined);
     if (node) {
@@ -215,6 +342,7 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
     if (window.nexlinkAPI?.storage) {
       window.nexlinkAPI.storage
         .saveState({
+          outboundMode: 'chain',
           selectedNodeName: chainGroupName,
           activeNodeId: '',
         })
@@ -230,17 +358,55 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
   },
 
   setActiveOutboundMode: async (mode, targetName) => {
-    let outName = targetName;
+    const state = get();
+    const subs = useProfileStore.getState().subscriptions;
+
     if (mode === 'auto') {
-      outName = '⚡ 自动选择';
+      const scopeSubId = state.subscriptionFilter || state.autoScopeSubId || 'all';
+      const candidates = getScopedAutoCandidates(state.nodes, subs, scopeSubId);
+      const decision = evaluateAutoSelectCandidate({
+        candidates,
+        currentNodeId: state.activeNodeId,
+        toleranceMs: DEFAULT_AUTO_SELECT_TOLERANCE_MS,
+      });
+      const immediateNode =
+        decision.targetNode ||
+        candidates.find((n) => n.id === state.activeNodeId) ||
+        candidates[0];
+
       set({
         activeOutboundMode: 'auto',
-        selectedOutboundName: outName,
-        activeNodeId: '',
+        autoScopeSubId: scopeSubId,
+        selectedOutboundName: immediateNode?.name || '',
+        activeNodeId: immediateNode?.id || '',
         activeChainId: '',
       });
 
-    } else if (mode === 'chain') {
+      if (window.nexlinkAPI?.storage) {
+        window.nexlinkAPI.storage
+          .saveState({
+            outboundMode: 'auto',
+            autoScopeSubId: scopeSubId,
+            selectedNodeName: immediateNode?.name || '',
+            activeNodeId: immediateNode?.id || '',
+          })
+          .catch(console.error);
+      }
+
+      if (immediateNode?.name && window.nexlinkAPI?.core) {
+        try {
+          await window.nexlinkAPI.core.selectNode('🚀 节点选择', immediateNode.name);
+        } catch (err: any) {
+          console.warn('切换智能优选初始节点提示:', err.message);
+        }
+      }
+
+      void get().runAutoSelectCheck({ reason: 'activate' });
+      return;
+    }
+
+    let outName = targetName;
+    if (mode === 'chain') {
       outName = targetName || '🔗 链式代理';
       set({
         activeOutboundMode: 'chain',
@@ -248,7 +414,7 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
         activeNodeId: '',
       });
     } else {
-      const node = get().nodes.find((n) => n.id === get().activeNodeId) || get().nodes[0];
+      const node = state.nodes.find((n) => n.id === state.activeNodeId) || state.nodes[0];
       outName = targetName || node?.name || '';
       set({
         activeOutboundMode: 'node',
@@ -260,6 +426,7 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
     if (window.nexlinkAPI?.storage) {
       window.nexlinkAPI.storage
         .saveState({
+          outboundMode: mode,
           selectedNodeName: outName,
           activeNodeId: mode === 'node' ? get().activeNodeId : '',
         })
@@ -272,6 +439,165 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
       } catch (err: any) {
         console.warn('切换出站策略提示:', err.message);
       }
+    }
+  },
+
+  runAutoSelectCheck: async (options) => {
+    const reason = options?.reason || 'interval';
+    if (get().isAutoTesting) return;
+
+    const initialState = get();
+    if (reason === 'interval' && initialState.activeOutboundMode !== 'auto') {
+      return;
+    }
+
+    let isRunning = options?.coreRunning;
+    if (typeof isRunning !== 'boolean' && window.nexlinkAPI?.core) {
+      try {
+        const st = await window.nexlinkAPI.core.getStatus();
+        isRunning = st.running;
+      } catch {
+        isRunning = false;
+      }
+    }
+
+    // 后台定时巡检仅在代理核心运行中执行，避免核心关闭时无效测速
+    if (reason === 'interval' && !isRunning) {
+      return;
+    }
+
+    const subs = useProfileStore.getState().subscriptions;
+    const scopeSubId = initialState.autoScopeSubId || initialState.subscriptionFilter || 'all';
+    const candidates = getScopedAutoCandidates(initialState.nodes, subs, scopeSubId);
+    if (candidates.length === 0) {
+      return;
+    }
+
+    set({ isAutoTesting: true });
+
+    try {
+      const delayResults = new Map<string, number>();
+      const BATCH_SIZE = 4;
+
+      const testOneCandidate = async (node: ProxyNode): Promise<number> => {
+        if (isRunning && window.nexlinkAPI?.core?.testDelay) {
+          try {
+            const d = await window.nexlinkAPI.core.testDelay(
+              node.name,
+              'http://cp.cloudflare.com/generate_204',
+              3000
+            );
+            if (d > 0) return d;
+          } catch {
+            if (node.name.includes('#')) {
+              const cleanName = node.name.split('#').pop() || node.name;
+              try {
+                const d = await window.nexlinkAPI.core.testDelay(
+                  cleanName,
+                  'http://cp.cloudflare.com/generate_204',
+                  3000
+                );
+                if (d > 0) return d;
+              } catch {
+                // ignore
+              }
+            }
+          }
+          return -1;
+        }
+
+        if (window.nexlinkAPI?.core?.testNodeDelay) {
+          try {
+            return await window.nexlinkAPI.core.testNodeDelay(
+              { name: node.name, server: node.server, port: node.port, type: node.type },
+              'TCP',
+              2500
+            );
+          } catch {
+            return -1;
+          }
+        }
+        return -1;
+      };
+
+      for (let i = 0; i < candidates.length; i += BATCH_SIZE) {
+        const batch = candidates.slice(i, i + BATCH_SIZE);
+        const batchRes = await Promise.all(
+          batch.map(async (node) => ({ id: node.id, delay: await testOneCandidate(node) }))
+        );
+        for (const item of batchRes) {
+          delayResults.set(item.id, item.delay);
+        }
+      }
+
+      const updatedNodes = get().nodes.map((n) => {
+        if (!delayResults.has(n.id)) return n;
+        const d = delayResults.get(n.id)!;
+        return { ...n, delay: d, isAlive: d > 0 };
+      });
+      set({ nodes: updatedNodes, lastAutoTestAt: Date.now() });
+
+      if (window.nexlinkAPI?.storage) {
+        window.nexlinkAPI.storage.saveNodes(updatedNodes).catch(console.error);
+      }
+
+      // 若用户仍在自动优选模式下，按 100ms 阈值与断线故障转移策略决定是否切换出站
+      const latestState = get();
+      if (latestState.activeOutboundMode === 'auto' || reason === 'manual') {
+        const latestScope =
+          latestState.autoScopeSubId || latestState.subscriptionFilter || 'all';
+        const latestCandidates = getScopedAutoCandidates(
+          updatedNodes,
+          useProfileStore.getState().subscriptions,
+          latestScope
+        );
+        const decision = evaluateAutoSelectCandidate({
+          candidates: latestCandidates,
+          currentNodeId: latestState.activeNodeId,
+          toleranceMs: DEFAULT_AUTO_SELECT_TOLERANCE_MS,
+        });
+
+        if (
+          decision.targetNode &&
+          (decision.action === 'switch' || latestState.activeNodeId !== decision.targetNode.id)
+        ) {
+          const target = decision.targetNode;
+          const shouldSwitch =
+            decision.action === 'switch' &&
+            (latestState.activeOutboundMode === 'auto' || reason === 'manual');
+
+          if (shouldSwitch) {
+            set({
+              activeOutboundMode: 'auto',
+              autoScopeSubId: latestScope,
+              activeNodeId: target.id,
+              activeChainId: '',
+              selectedOutboundName: target.name,
+            });
+
+            if (window.nexlinkAPI?.storage) {
+              window.nexlinkAPI.storage
+                .saveState({
+                  outboundMode: 'auto',
+                  autoScopeSubId: latestScope,
+                  activeNodeId: target.id,
+                  selectedNodeName: target.name,
+                })
+                .catch(console.error);
+            }
+
+            if (isRunning && window.nexlinkAPI?.core) {
+              try {
+                await window.nexlinkAPI.core.selectNode('🚀 节点选择', target.name);
+              } catch (err: any) {
+                console.warn('自动优选切换节点提示:', err.message);
+              }
+            }
+          }
+        }
+      }
+    } finally {
+      set({ isAutoTesting: false });
     }
   },
 
@@ -355,7 +681,46 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
     }
   },
 
-  setSubscriptionFilter: (subId) => set({ subscriptionFilter: subId }),
+  setSubscriptionFilter: (subId) => {
+    const state = get();
+    if (state.activeOutboundMode === 'auto') {
+      const subs = useProfileStore.getState().subscriptions;
+      const candidates = getScopedAutoCandidates(state.nodes, subs, subId);
+      const currentInScope = candidates.find((n) => n.id === state.activeNodeId);
+      const immediateNode =
+        currentInScope ||
+        evaluateAutoSelectCandidate({ candidates }).targetNode ||
+        candidates[0];
+
+      set({
+        subscriptionFilter: subId,
+        autoScopeSubId: subId,
+        ...(immediateNode
+          ? { activeNodeId: immediateNode.id, selectedOutboundName: immediateNode.name }
+          : {}),
+      });
+
+      if (window.nexlinkAPI?.storage) {
+        window.nexlinkAPI.storage
+          .saveState({
+            outboundMode: 'auto',
+            autoScopeSubId: subId,
+            ...(immediateNode
+              ? { activeNodeId: immediateNode.id, selectedNodeName: immediateNode.name }
+              : {}),
+          })
+          .catch(console.error);
+      }
+
+      if (immediateNode && !currentInScope && window.nexlinkAPI?.core) {
+        window.nexlinkAPI.core.selectNode('🚀 节点选择', immediateNode.name).catch(() => {});
+      }
+
+      void get().runAutoSelectCheck({ reason: 'scope-change' });
+    } else {
+      set({ subscriptionFilter: subId });
+    }
+  },
   setSearchQuery: (query) => set({ searchQuery: query }),
   setSelectedProtocol: (proto) => set({ selectedProtocol: proto }),
   setViewMode: (mode) => set({ viewMode: mode }),
@@ -375,67 +740,26 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
     }));
 
     const startTime = Date.now();
-    let realDelay = -1;
+    const realDelay = await measureNodeDelayByMethod(node, method, 2500);
 
-    try {
-      if (window.nexlinkAPI?.core?.testNodeDelay) {
-        try {
-          realDelay = await window.nexlinkAPI.core.testNodeDelay(
-            { name: node.name, server: node.server, port: node.port, type: node.type },
-            method,
-            2500
-          );
-        } catch {
-          // fallback
-        }
-      }
-
-      if (realDelay <= 0 && window.nexlinkAPI?.core?.testDelay) {
-        try {
-          realDelay = await window.nexlinkAPI.core.testDelay(
-            node.name,
-            'http://cp.cloudflare.com/generate_204',
-            2500
-          );
-        } catch {
-          if (node.name.includes('#')) {
-            const cleanName = node.name.split('#').pop() || node.name;
-            try {
-              realDelay = await window.nexlinkAPI.core.testDelay(
-                cleanName,
-                'http://cp.cloudflare.com/generate_204',
-                2500
-              );
-            } catch {
-              // ignore
-            }
-          }
-        }
-      }
-
-
-    } catch {
-      realDelay = -1;
-    } finally {
-      // 保持至少 400ms 的平滑测速动画节奏，杜绝瞬间闪退
-      const elapsed = Date.now() - startTime;
-      if (elapsed < 400) {
-        await new Promise((r) => setTimeout(r, 400 - elapsed));
-      }
-
-      set((state) => {
-        const updatedNodes = state.nodes.map((n) =>
-          n.id === nodeId ? { ...n, delay: realDelay, isAlive: realDelay > 0 } : n
-        );
-        if (window.nexlinkAPI?.storage) {
-          window.nexlinkAPI.storage.saveNodes(updatedNodes).catch(console.error);
-        }
-        return {
-          nodes: updatedNodes,
-          testingNodeIds: state.testingNodeIds.filter((id) => id !== nodeId),
-        };
-      });
+    // 保持至少 400ms 的平滑测速动画节奏，杜绝瞬间闪退
+    const elapsed = Date.now() - startTime;
+    if (elapsed < 400) {
+      await new Promise((r) => setTimeout(r, 400 - elapsed));
     }
+
+    set((state) => {
+      const updatedNodes = state.nodes.map((n) =>
+        n.id === nodeId ? { ...n, delay: realDelay, isAlive: realDelay > 0 } : n
+      );
+      if (window.nexlinkAPI?.storage) {
+        window.nexlinkAPI.storage.saveNodes(updatedNodes).catch(console.error);
+      }
+      return {
+        nodes: updatedNodes,
+        testingNodeIds: state.testingNodeIds.filter((id) => id !== nodeId),
+      };
+    });
   },
 
   testAllDelays: async (coreRunning?: boolean) => {
@@ -445,7 +769,7 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
     if (currentNodes.length === 0) {
       set({
         isTestingSpeed: false,
-        testSpeedMessage: '当前节点列表为空，请先导入或更新订阅后再测速。',
+        testSpeedMessage: '当前节点列表为空，请先导入或更新订阅后再测延迟。',
       });
       return;
     }
@@ -472,56 +796,15 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
       set({
         isTestingSpeed: false,
         testingNodeIds: [],
-        testSpeedMessage: 'CONNECT 方式需经代理隧道向外测速，请在仪表盘启动核心后再测速，或切换为 TCP / ICMP 直连测速。',
+        testSpeedMessage: 'CONNECT 方式需经代理隧道向外测延迟，请在仪表盘启动核心后再试，或切换为 TCP / ICMP 直连。',
       });
       return;
     }
 
-    // 平滑顺序测速：逐个/两两推进，每个节点保证 380~500ms 真实测速动画，清晰看到小点跳动
+    // 仅测试节点延迟（不触发下载测速）
     for (const node of currentNodes) {
       const startTime = Date.now();
-      let realDelay = -1;
-
-      try {
-        if (window.nexlinkAPI?.core?.testNodeDelay) {
-          try {
-            realDelay = await window.nexlinkAPI.core.testNodeDelay(
-              { name: node.name, server: node.server, port: node.port, type: node.type },
-              method,
-              2500
-            );
-          } catch {
-            // fallback
-          }
-        }
-
-        if (realDelay <= 0 && window.nexlinkAPI?.core?.testDelay) {
-          try {
-            realDelay = await window.nexlinkAPI.core.testDelay(
-              node.name,
-              'http://cp.cloudflare.com/generate_204',
-              2500
-            );
-          } catch {
-            if (node.name.includes('#')) {
-              const cleanName = node.name.split('#').pop() || node.name;
-              try {
-                realDelay = await window.nexlinkAPI.core.testDelay(
-                  cleanName,
-                  'http://cp.cloudflare.com/generate_204',
-                  2500
-                );
-              } catch {
-                // ignore
-              }
-            }
-          }
-        }
-
-
-      } catch {
-        realDelay = -1;
-      }
+      const realDelay = await measureNodeDelayByMethod(node, method, 2500);
 
       // 保证单个节点测速动画展现时长
       const elapsed = Date.now() - startTime;
@@ -529,7 +812,6 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
         await new Promise((r) => setTimeout(r, 380 - elapsed));
       }
 
-      // 该节点测试完成，立刻出延迟结果并移除跳动状态
       set((state) => ({
         testingNodeIds: state.testingNodeIds.filter((id) => id !== node.id),
         nodes: state.nodes.map((n) =>
@@ -541,7 +823,6 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
       await new Promise((r) => setTimeout(r, 100));
     }
 
-    // 全部测速完成，持久化保存
     const finalNodes = get().nodes;
     if (window.nexlinkAPI?.storage) {
       window.nexlinkAPI.storage.saveNodes(finalNodes).catch(console.error);
@@ -555,7 +836,155 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
     set({
       isTestingSpeed: false,
       testingNodeIds: [],
-      testSpeedMessage: `已使用 [${methodLabels[method] || method}] 方式完成全部节点真实测速`,
+      testSpeedMessage: `已使用 [${methodLabels[method] || method}] 方式完成全部节点延迟测试`,
+    });
+  },
+
+  testSingleNodeSpeed: async (nodeId: string) => {
+    const node = get().nodes.find((n) => n.id === nodeId);
+    if (!node || get().testingSpeedNodeIds.includes(nodeId) || get().isTestingDownloadSpeed) return;
+
+    set((state) => ({
+      testingNodeIds: state.testingNodeIds.includes(nodeId)
+        ? state.testingNodeIds
+        : [...state.testingNodeIds, nodeId],
+      testingSpeedNodeIds: [...state.testingSpeedNodeIds, nodeId],
+    }));
+
+    const effectiveMethod = await resolveEffectiveDelayMethod(get().delayTestMethod);
+    const delayStart = Date.now();
+    const realDelay = await measureNodeDelayByMethod(node, effectiveMethod, 2500);
+    const delayElapsed = Date.now() - delayStart;
+    if (delayElapsed < 300) {
+      await new Promise((r) => setTimeout(r, 300 - delayElapsed));
+    }
+
+    set((state) => ({
+      testingNodeIds: state.testingNodeIds.filter((id) => id !== nodeId),
+      nodes: state.nodes.map((n) =>
+        n.id === nodeId ? { ...n, delay: realDelay, isAlive: realDelay > 0 } : n
+      ),
+    }));
+
+    let bps = -1;
+    try {
+      if (window.nexlinkAPI?.core?.testNodeSpeed) {
+        bps = await window.nexlinkAPI.core.testNodeSpeed(node);
+      }
+    } catch {
+      bps = -1;
+    } finally {
+      set((state) => {
+        const updatedNodes = state.nodes.map((n) =>
+          n.id === nodeId ? { ...n, downloadSpeed: bps } : n
+        );
+        if (window.nexlinkAPI?.storage) {
+          window.nexlinkAPI.storage.saveNodes(updatedNodes).catch(console.error);
+        }
+        return {
+          nodes: updatedNodes,
+          testingNodeIds: state.testingNodeIds.filter((id) => id !== nodeId),
+          testingSpeedNodeIds: state.testingSpeedNodeIds.filter((id) => id !== nodeId),
+        };
+      });
+    }
+  },
+
+  testAllSpeeds: async () => {
+    if (get().isTestingDownloadSpeed) {
+      await get().cancelDownloadSpeedTest();
+      return;
+    }
+
+    const subs = useProfileStore.getState().subscriptions;
+    const scope = get().subscriptionFilter || 'all';
+    const targetNodes = getScopedAutoCandidates(get().nodes, subs, scope);
+    if (targetNodes.length === 0) {
+      set({ testSpeedMessage: '当前范围暂无可测速的节点，请先导入或启用订阅。' });
+      return;
+    }
+
+    const targetIds = new Set(targetNodes.map((n) => n.id));
+    set((state) => ({
+      isTestingDownloadSpeed: true,
+      testSpeedMessage: null,
+      testingNodeIds: Array.from(new Set([...state.testingNodeIds, ...targetIds])),
+      testingSpeedNodeIds: targetNodes.map((n) => n.id),
+    }));
+
+    // 点击测速时必须连同延迟一起测试（先快速并行完成延迟探测，避免下载占满带宽影响延迟数值）
+    const effectiveMethod = await resolveEffectiveDelayMethod(get().delayTestMethod);
+    const BATCH_SIZE = 4;
+    for (let i = 0; i < targetNodes.length; i += BATCH_SIZE) {
+      if (!get().isTestingDownloadSpeed) break;
+      const chunk = targetNodes.slice(i, i + BATCH_SIZE);
+      const chunkResults = await Promise.all(
+        chunk.map(async (node) => ({
+          id: node.id,
+          delay: await measureNodeDelayByMethod(node, effectiveMethod, 2500),
+        }))
+      );
+      const chunkResultMap = new Map(chunkResults.map((r) => [r.id, r.delay]));
+      set((state) => ({
+        testingNodeIds: state.testingNodeIds.filter((id) => !chunkResultMap.has(id)),
+        nodes: state.nodes.map((n) => {
+          if (!chunkResultMap.has(n.id)) return n;
+          const d = chunkResultMap.get(n.id)!;
+          return { ...n, delay: d, isAlive: d > 0 };
+        }),
+      }));
+    }
+
+    if (!get().isTestingDownloadSpeed) {
+      set((state) => ({
+        testingNodeIds: state.testingNodeIds.filter((id) => !targetIds.has(id)),
+        testingSpeedNodeIds: [],
+      }));
+      return;
+    }
+
+    const unsubscribe = window.nexlinkAPI?.core?.onSpeedTestProgress?.(({ nodeId, downloadSpeed }) => {
+      set((state) => ({
+        testingSpeedNodeIds: state.testingSpeedNodeIds.filter((id) => id !== nodeId),
+        nodes: state.nodes.map((n) => (n.id === nodeId ? { ...n, downloadSpeed } : n)),
+      }));
+    });
+
+    try {
+      if (window.nexlinkAPI?.core?.testBatchSpeed) {
+        const finalMap = await window.nexlinkAPI.core.testBatchSpeed(targetNodes);
+        set((state) => ({
+          nodes: state.nodes.map((n) =>
+            Object.prototype.hasOwnProperty.call(finalMap, n.id)
+              ? { ...n, downloadSpeed: finalMap[n.id] }
+              : n
+          ),
+        }));
+      }
+    } finally {
+      unsubscribe?.();
+      const latestNodes = get().nodes;
+      if (window.nexlinkAPI?.storage) {
+        window.nexlinkAPI.storage.saveNodes(latestNodes).catch(console.error);
+      }
+      set((state) => ({
+        isTestingDownloadSpeed: false,
+        testingNodeIds: state.testingNodeIds.filter((id) => !targetIds.has(id)),
+        testingSpeedNodeIds: [],
+      }));
+    }
+  },
+
+  cancelDownloadSpeedTest: async () => {
+    try {
+      await window.nexlinkAPI?.core?.cancelSpeedTest?.();
+    } catch {
+      // ignore
+    }
+    set({
+      isTestingDownloadSpeed: false,
+      testingNodeIds: [],
+      testingSpeedNodeIds: [],
     });
   },
 

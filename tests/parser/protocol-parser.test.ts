@@ -80,6 +80,49 @@ describe('2. VMess 协议解析测试', () => {
     assert.strictEqual(cfg.ws.path, '/vmess-ws');
     assert.strictEqual(cfg.ws.headers.Host, 'hk.example.com');
   });
+
+  it('应当正确解析 Shadowrocket Query 格式 VMess (auto:uuid + obfs=websocket + obfsParam + 无前导斜杠 path)', () => {
+    const auth = safeBase64Encode('auto:11111111-2222-3333-4444-555555555555@198.51.100.20:8080');
+    const rawUri = `vmess://${auth}?path=test-ws-path&remarks=vm-ws-test&obfsParam=www.bing.com&obfs=websocket&udp=1&alterId=0`;
+
+    const node = parseVmess(rawUri);
+    assert.strictEqual(node.type, 'vmess');
+    assert.strictEqual(node.name, 'vm-ws-test');
+    assert.strictEqual(node.server, '198.51.100.20');
+    assert.strictEqual(node.port, 8080);
+
+    const cfg = node.protocolConfig as any;
+    assert.strictEqual(cfg.uuid, '11111111-2222-3333-4444-555555555555');
+    assert.strictEqual(cfg.cipher, 'auto');
+    assert.strictEqual(cfg.alterId, 0);
+    assert.strictEqual(cfg.network, 'ws');
+    assert.strictEqual(cfg.security, 'none');
+    assert.strictEqual(cfg.ws.path, '/test-ws-path');
+    assert.strictEqual(cfg.ws.headers.Host, 'www.bing.com');
+
+    const mihomo = proxyNodeToMihomo(node);
+    assert.strictEqual(mihomo.uuid, '11111111-2222-3333-4444-555555555555');
+    assert.strictEqual(mihomo.network, 'ws');
+    assert.strictEqual(mihomo['ws-opts'].path, '/test-ws-path');
+    assert.strictEqual(mihomo['ws-opts'].headers.Host, 'www.bing.com');
+  });
+
+  it('应当支持 Shadowrocket JSON obfsParam 与 TLS 参数', () => {
+    const auth = safeBase64Encode('aes-128-gcm:22222222-3333-4444-5555-666666666666@example.org:443');
+    const obfsJson = encodeURIComponent(JSON.stringify({ Host: 'cdn.example.org' }));
+    const rawUri = `vmess://${auth}?path=%2Fws&remarks=vm-tls&obfsParam=${obfsJson}&obfs=ws&tls=1&allowInsecure=1`;
+
+    const node = parseVmess(rawUri);
+    const cfg = node.protocolConfig as any;
+    assert.strictEqual(cfg.uuid, '22222222-3333-4444-5555-666666666666');
+    assert.strictEqual(cfg.cipher, 'aes-128-gcm');
+    assert.strictEqual(cfg.network, 'ws');
+    assert.strictEqual(cfg.security, 'tls');
+    assert.strictEqual(cfg.sni, 'cdn.example.org');
+    assert.strictEqual(cfg.skipCertVerify, true);
+    assert.strictEqual(cfg.ws.path, '/ws');
+    assert.strictEqual(cfg.ws.headers.Host, 'cdn.example.org');
+  });
 });
 
 describe('3. VLESS 协议解析测试 (Reality & gRPC)', () => {

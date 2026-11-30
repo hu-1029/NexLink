@@ -17,12 +17,15 @@ import {
   recordDailyTrafficDelta,
   sanitizeTrafficHistory,
 } from './traffic-stats';
+import { parseVmess } from '../../services/parser/protocol-uri';
 
 export interface AppPersistedState {
   activeNodeId?: string;
   selectedNodeName?: string;
   activeSubscriptionId?: string;
   selectedGroupId?: string;
+  outboundMode?: 'node' | 'chain' | 'auto';
+  autoScopeSubId?: string;
 }
 
 export interface AppPersistedData {
@@ -240,6 +243,29 @@ export class StorageManager {
       }
     }
 
+    // 修复历史版本误解析的 Shadowrocket Query 形式 VMess 节点（例如 uuid 含 cipher 前缀或丢失 obfs=websocket）
+    const nodesChanged = this.repairBrokenShadowrocketVmessNodes(nodes);
+    let subsChanged = false;
+    for (const sub of subscriptions) {
+      if (Array.isArray(sub.nodes) && this.repairBrokenShadowrocketVmessNodes(sub.nodes)) {
+        subsChanged = true;
+      }
+    }
+    if (this.baseDir && nodesChanged) {
+      try {
+        this.atomicWriteJSON('nodes.json', nodes);
+      } catch (err: any) {
+        console.warn('[Storage] VMess 节点自动修复写盘失败:', err?.message || err);
+      }
+    }
+    if (this.baseDir && subsChanged) {
+      try {
+        this.atomicWriteJSON('subscriptions.json', subscriptions);
+      } catch (err: any) {
+        console.warn('[Storage] 订阅节点自动修复写盘失败:', err?.message || err);
+      }
+    }
+
     this.memoryCache = {
       settings: mergedSettings,
       subscriptions,
@@ -248,6 +274,43 @@ export class StorageManager {
     };
 
     return this.memoryCache;
+  }
+
+  /**
+   * 检测并原地修复历史存储中损坏的 Shadowrocket VMess 节点配置，返回是否有节点被修复
+   */
+  private repairBrokenShadowrocketVmessNodes(nodes: ProxyNode[]): boolean {
+    let changed = false;
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      if (!node || node.type !== 'vmess' || !node.rawUri || !node.rawUri.startsWith('vmess://')) {
+        continue;
+      }
+      const cfg = node.protocolConfig as any;
+      const hasBadUuid = typeof cfg?.uuid === 'string' && cfg.uuid.includes(':');
+      const hasLostWs =
+        cfg?.network === 'tcp' &&
+        /[?&](obfs=(websocket|ws)|obfsParam=|type=ws|net=ws)/i.test(node.rawUri);
+      if (!hasBadUuid && !hasLostWs) {
+        continue;
+      }
+      try {
+        const reparsed = parseVmess(node.rawUri, node.subscriptionId || '');
+        nodes[i] = {
+          ...reparsed,
+          id: node.id,
+          delay: node.delay,
+          isAlive: node.isAlive,
+          downloadSpeed: node.downloadSpeed === -1 ? undefined : node.downloadSpeed,
+          subscriptionId: node.subscriptionId,
+        };
+        changed = true;
+        console.log(`[Storage] 已自动修复损坏的 VMess 节点配置: ${node.name}`);
+      } catch (err: any) {
+        console.warn(`[Storage] 自动修复 VMess 节点 "${node.name}" 失败:`, err?.message || err);
+      }
+    }
+    return changed;
   }
 
   public getData(): AppPersistedData {

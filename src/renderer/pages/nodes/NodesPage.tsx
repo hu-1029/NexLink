@@ -8,12 +8,19 @@ import { useProfileStore } from '../../store/useProfileStore';
 import { getLatencyColor } from '../../styles/theme';
 import { getNodeCountry } from '../../../services/parser/country';
 import {
+  evaluateAutoSelectCandidate,
+  getScopedAutoCandidates,
+} from '../../../services/node/auto-select';
+import {
   AlertCircle,
+  ArrowDown,
   ArrowRight,
   Check,
   Edit3,
   Filter,
+  Gauge,
   Grid,
+  HelpCircle,
   Info,
   Layers,
   Link2,
@@ -29,6 +36,61 @@ import {
 } from 'lucide-react';
 import type { ProxyChain, ProxyNode } from '../../../shared/types';
 
+export function formatDownloadSpeedText(bps?: number): string {
+  if (typeof bps !== 'number') return '测速';
+  if (bps < 0) return '超时';
+  if (bps >= 1024 * 1024) return `${(bps / (1024 * 1024)).toFixed(1)} MB/s`;
+  if (bps >= 1024) return `${Math.round(bps / 1024)} KB/s`;
+  return `${Math.round(bps)} B/s`;
+}
+
+function getSpeedPillStyle(bps?: number): string {
+  if (typeof bps !== 'number') {
+    return 'bg-slate-100 text-slate-600 border-slate-200 dark:bg-white/10 dark:text-slate-300 dark:border-white/10';
+  }
+  if (bps < 0) {
+    return 'bg-rose-50 text-rose-600 border-rose-200 dark:bg-rose-500/15 dark:text-rose-400 dark:border-rose-500/30';
+  }
+  if (bps >= 5 * 1024 * 1024) {
+    return 'bg-emerald-50 text-emerald-600 border-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-400 dark:border-emerald-500/30';
+  }
+  if (bps >= 1024 * 1024) {
+    return 'bg-blue-50 text-blue-600 border-blue-200 dark:bg-blue-500/15 dark:text-blue-400 dark:border-blue-500/30';
+  }
+  return 'bg-amber-50 text-amber-600 border-amber-200 dark:bg-amber-500/15 dark:text-amber-400 dark:border-amber-500/30';
+}
+
+interface SpeedPillProps {
+  downloadSpeed?: number;
+  isTesting: boolean;
+  onClick: (e: React.MouseEvent) => void;
+  title?: string;
+}
+
+const SpeedPill: React.FC<SpeedPillProps> = ({ downloadSpeed, isTesting, onClick, title }) => {
+  if (isTesting) {
+    return (
+      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400 border border-blue-200/60 dark:border-blue-500/30 whitespace-nowrap shrink-0 select-none">
+        <ArrowDown className="w-3 h-3 animate-bounce" />
+        <span className="text-[10px]">测速中...</span>
+      </span>
+    );
+  }
+
+  return (
+    <span
+      onClick={onClick}
+      title={title || '点击测试此节点真实下载速度'}
+      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold tabular-nums border cursor-pointer hover:opacity-80 transition-opacity whitespace-nowrap shrink-0 ${getSpeedPillStyle(
+        downloadSpeed
+      )}`}
+    >
+      <ArrowDown className="w-3 h-3 shrink-0" />
+      <span>{formatDownloadSpeedText(downloadSpeed)}</span>
+    </span>
+  );
+};
+
 export const NodesPage: React.FC = () => {
   const {
     nodes,
@@ -39,10 +101,14 @@ export const NodesPage: React.FC = () => {
     setActiveNodeId,
     testAllDelays,
     testSingleNodeDelay,
+    testSingleNodeSpeed,
+    testAllSpeeds,
     delayTestMethod,
     setDelayTestMethod,
     isTestingSpeed,
     testingNodeIds,
+    isTestingDownloadSpeed,
+    testingSpeedNodeIds,
     testSpeedMessage,
     clearTestMessage,
     clearAllNodes,
@@ -60,11 +126,16 @@ export const NodesPage: React.FC = () => {
     activeOutboundMode,
     selectedOutboundName,
     setActiveOutboundMode,
+    subscriptionFilter,
+    setSubscriptionFilter,
+    isAutoTesting,
+    runAutoSelectCheck,
   } = useProxyStore();
 
   const { subscriptions, activeSubscriptionId } = useProfileStore();
 
-  const [selectedSubId, setSelectedSubId] = useState<string>('all');
+  const selectedSubId = subscriptionFilter;
+  const setSelectedSubId = setSubscriptionFilter;
   const [searchQuery, setSearchQuery] = useState('');
   type SortOption = 'default' | 'delay-asc' | 'delay-desc' | 'name-asc';
   const [sortBy, setSortBy] = useState<SortOption>('default');
@@ -83,10 +154,20 @@ export const NodesPage: React.FC = () => {
   // 策略卡片激活态判断
   const isAutoSelected = activeOutboundMode === 'auto' || selectedOutboundName === '⚡ 自动选择';
 
-  // 计算当前最快节点 (URL-Test 命中候选)
-  const testedNodes = nodes.filter((n) => typeof n.delay === 'number' && n.delay > 0);
-  testedNodes.sort((a, b) => (a.delay || 0) - (b.delay || 0));
-  const fastestNode = testedNodes[0] || nodes[0];
+  // 严格对齐当前「所属订阅」作用域的优选候选池与当前实际优选节点
+  const autoScopedCandidates = getScopedAutoCandidates(nodes, subscriptions, selectedSubId);
+  const scopedBestNode =
+    evaluateAutoSelectCandidate({ candidates: autoScopedCandidates }).targetNode ||
+    autoScopedCandidates[0];
+  const activeAutoNode =
+    (isAutoSelected && activeNodeId
+      ? autoScopedCandidates.find((n) => n.id === activeNodeId)
+      : undefined) || scopedBestNode;
+  const fastestNode = activeAutoNode;
+  const autoScopeLabel =
+    selectedSubId === 'all'
+      ? '全部已启用'
+      : subscriptions.find((s) => s.id === selectedSubId)?.name || '当前订阅';
 
   const shouldShowAutoCard =
     protocolFilter === 'all' &&
@@ -233,29 +314,32 @@ export const NodesPage: React.FC = () => {
     return 0;
   });
 
-  const renderNodeActions = (node: (typeof sortedNodes)[number], isNodeTesting: boolean) => (
-    <div
-      className={`flex items-center justify-end gap-1 transition-opacity ${
-        isNodeTesting ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
-      }`}
-    >
-      <button
-        onClick={(e) => {
-          e.stopPropagation();
-          testSingleNodeDelay(node.id);
-        }}
-        disabled={isNodeTesting}
-        className="p-1.5 rounded-lg text-slate-400 hover:text-blue-600 hover:bg-slate-100 dark:hover:bg-white/10 disabled:opacity-40 transition-colors"
-        title={`使用 [${delayTestMethod}] 测试此节点`}
+  const renderNodeActions = (node: (typeof sortedNodes)[number], isNodeTesting: boolean) => {
+    const isNodeSpeedTesting = testingSpeedNodeIds.includes(node.id);
+    const isBusy = isNodeTesting || isNodeSpeedTesting;
+    return (
+      <div
+        className={`flex items-center justify-end gap-0.5 shrink-0 transition-opacity ${
+          isBusy ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+        }`}
       >
-        <RefreshCw className={`w-3.5 h-3.5 ${isNodeTesting ? 'animate-spin text-blue-500' : ''}`} />
-      </button>
+        <button
+          onClick={(e) => {
+            e.stopPropagation();
+            void testSingleNodeSpeed(node.id);
+          }}
+          disabled={isBusy || isTestingDownloadSpeed}
+          className="p-1 rounded-lg text-slate-400 hover:text-blue-600 hover:bg-slate-100 dark:hover:bg-white/10 disabled:opacity-40 transition-colors"
+          title={`测试此节点延迟 (${delayTestMethod}) 与下载速度`}
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${isBusy ? 'animate-spin text-blue-500' : ''}`} />
+        </button>
       <button
         onClick={(e) => {
           e.stopPropagation();
           setInspectNode(node);
         }}
-        className="p-1.5 rounded-lg text-slate-400 hover:text-blue-600 hover:bg-slate-100 dark:hover:bg-white/10 transition-colors"
+        className="p-1 rounded-lg text-slate-400 hover:text-blue-600 hover:bg-slate-100 dark:hover:bg-white/10 transition-colors"
         title="查看参数"
       >
         <Info className="w-3.5 h-3.5" />
@@ -267,13 +351,14 @@ export const NodesPage: React.FC = () => {
             deleteNode(node.id);
           }
         }}
-        className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-500/10 transition-colors"
+        className="p-1 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-500/10 transition-colors"
         title="删除节点"
       >
         <Trash2 className="w-3.5 h-3.5" />
       </button>
     </div>
-  );
+    );
+  };
 
   return (
     <div className="flex flex-col gap-4 max-w-7xl mx-auto animate-in fade-in duration-200 select-none pb-8">
@@ -282,7 +367,7 @@ export const NodesPage: React.FC = () => {
         <div>
           <div className="flex items-center gap-2.5">
             <h1 className="text-2xl font-bold tracking-tight text-slate-800 dark:text-slate-100 flex items-center gap-2.5 whitespace-nowrap">
-              <span>{selectedGroupId === 'chain' ? '链式代理配置与多跳跳板' : '节点管理与测速'}</span>
+              <span>{selectedGroupId === 'chain' ? '链式代理配置与多跳跳板' : '节点管理'}</span>
             </h1>
             <span className="text-xs px-2.5 py-0.5 rounded-full bg-blue-50 dark:bg-blue-500/10 text-blue-600 dark:text-blue-400 font-semibold tabular-nums whitespace-nowrap">
               {selectedGroupId === 'chain'
@@ -371,16 +456,29 @@ export const NodesPage: React.FC = () => {
                 })}
               </div>
 
-              {/* 3. 批量测试 (排版在最后面，带圈转动动画，单行不折行) */}
+              {/* 3. 测试延迟 */}
               <Button
-                variant="primary"
+                variant="secondary"
                 size="md"
                 onClick={() => testAllDelays()}
                 loading={isTestingSpeed}
                 icon={<RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isTestingSpeed ? 'animate-spin' : ''}`} />}
+                title="仅测试全部节点网络延迟"
+                className="bg-[#4DC65D] hover:bg-[#43B953] active:bg-[#3AA849] text-white border border-[#4DC65D]/40 shadow-sm shadow-[#4DC65D]/25 whitespace-nowrap shrink-0 font-bold rounded-2xl h-10 px-4"
+              >
+                测试延迟
+              </Button>
+
+              {/* 4. 节点测速（连同延迟与真实下载速度一起测试） */}
+              <Button
+                variant="primary"
+                size="md"
+                onClick={() => void testAllSpeeds()}
+                icon={<Gauge className={`w-3.5 h-3.5 shrink-0 ${isTestingDownloadSpeed ? 'animate-spin' : ''}`} />}
+                title={isTestingDownloadSpeed ? '点击停止下载测速' : '测试当前范围节点延迟与真实下载速度'}
                 className="shadow-sm shadow-blue-500/20 whitespace-nowrap shrink-0 font-bold rounded-2xl h-10 px-4"
               >
-                批量测试延迟
+                {isTestingDownloadSpeed ? '停止测速' : '节点测速'}
               </Button>
             </>
           )}
@@ -822,11 +920,11 @@ export const NodesPage: React.FC = () => {
           {viewMode === 'grid' ? (
         /* 网格卡片模式 (高质感磁贴) */
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {/* 策略卡片：⚡ 自动测速选择 (URL-Test 智能优选 - 深灰配色且固定在第1张卡片) */}
+          {/* 策略卡片：⚡ 智能优选 · 故障转移 (与顶部所属订阅范围严格对齐) */}
           {shouldShowAutoCard && (
             <div
               onClick={() => setActiveOutboundMode('auto')}
-              className={`p-4 rounded-[20px] transition-all duration-200 cursor-pointer relative group flex flex-col justify-between select-none ${
+              className={`p-4 rounded-[20px] transition-all duration-200 cursor-pointer relative overflow-visible hover:z-30 group flex flex-col justify-between select-none ${
                 isAutoSelected
                   ? 'bg-blue-50/30 dark:bg-blue-500/10 border-2 border-blue-500 shadow-[0_4px_20px_rgba(37,99,235,0.12)]'
                   : 'glow-card bg-white dark:bg-[#181c26] shadow-[0_2px_14px_rgba(0,0,0,0.025)]'
@@ -834,17 +932,57 @@ export const NodesPage: React.FC = () => {
             >
               <div>
                 <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5 min-w-0">
                     <span className="w-3.5 h-3.5 rounded-full bg-slate-600 dark:bg-slate-400 shadow-xs shrink-0 ml-0.5" title="智能优选" />
-                    <span className="px-2 py-0.5 rounded-md text-xs font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200/60 dark:border-slate-700 flex items-center gap-1 shadow-2xs">
+                    <span className="px-2 py-0.5 rounded-md text-xs font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200/60 dark:border-slate-700 flex items-center gap-1 shadow-2xs shrink-0">
                       <Zap className="w-3.5 h-3.5 text-slate-700 dark:text-slate-300 fill-slate-700 dark:fill-slate-300" />
                       <span>智能优选</span>
                     </span>
+                    <span
+                      className="px-2 py-0.5 rounded-md text-[11px] font-medium bg-blue-50/80 dark:bg-blue-500/15 text-blue-600 dark:text-blue-400 truncate max-w-[100px]"
+                      title={`优选作用域: ${autoScopeLabel}`}
+                    >
+                      {autoScopeLabel}
+                    </span>
+
+                    {/* 悬停说明问号气泡 (对齐局域网代理问号样式) */}
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="relative group/autosel inline-flex items-center cursor-help shrink-0"
+                    >
+                      <HelpCircle className="w-3.5 h-3.5 text-slate-400 group-hover/autosel:text-blue-500 transition-colors" />
+                      <div className="lan-tooltip-box absolute top-full left-1/2 -translate-x-1/2 mt-2.5 hidden group-hover/autosel:flex flex-col w-64 p-3.5 rounded-2xl bg-white dark:bg-[#181c26] text-slate-800 dark:text-slate-100 shadow-2xl border border-slate-200/80 dark:border-white/10 z-50 text-xs pointer-events-none animate-in fade-in zoom-in-95 duration-150">
+                        <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-white/10">
+                          <div className="flex items-center gap-1.5 font-bold text-blue-600 dark:text-blue-400">
+                            <Zap className="w-3.5 h-3.5" />
+                            <span>智能优选 · 故障转移</span>
+                          </div>
+                          <span className="text-[10px] px-2 py-0.5 rounded-md bg-blue-50 dark:bg-blue-500/10 text-blue-600 dark:text-blue-400 font-semibold font-mono">
+                            Auto
+                          </span>
+                        </div>
+                        <div className="p-2.5 mt-2 rounded-xl bg-slate-50 dark:bg-white/5 border border-slate-200/60 dark:border-white/10 space-y-1.5 text-[11px]">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-slate-500 dark:text-slate-400">优选范围:</span>
+                            <span className="font-bold text-blue-600 dark:text-blue-400 truncate max-w-[130px]">{autoScopeLabel}</span>
+                          </div>
+                          <div className="flex items-center justify-between">
+                            <span className="text-slate-500 dark:text-slate-400">定时巡检:</span>
+                            <span className="font-semibold text-slate-700 dark:text-slate-200">每 2 分钟真实测速</span>
+                          </div>
+                          <div className="flex items-center justify-between">
+                            <span className="text-slate-500 dark:text-slate-400">切换规则:</span>
+                            <span className="font-semibold text-slate-700 dark:text-slate-200">快 ≥100ms 或断线切换</span>
+                          </div>
+                        </div>
+                        <div className="lan-tooltip-arrow-top absolute bottom-full left-1/2 -translate-x-1/2 -mb-[1px] border-4 border-transparent border-b-white dark:border-b-[#181c26]" />
+                      </div>
+                    </div>
                   </div>
 
                   {/* 当前激活指示 */}
                   {isAutoSelected && (
-                    <span className="w-5 h-5 rounded-full bg-blue-600 text-white flex items-center justify-center shadow-sm">
+                    <span className="w-5 h-5 rounded-full bg-blue-600 text-white flex items-center justify-center shadow-sm shrink-0">
                       <Check className="w-3 h-3 stroke-[3]" />
                     </span>
                   )}
@@ -856,38 +994,60 @@ export const NodesPage: React.FC = () => {
                     isAutoSelected ? 'text-blue-600 dark:text-blue-400 font-extrabold' : 'text-slate-900 dark:text-slate-100'
                   }`}
                 >
-                  ⚡ 自动测速选择
+                  ⚡ 一键优选 · 故障转移
                 </h3>
 
                 <div className="text-xs text-slate-400 truncate mt-1 tabular-nums">
-                  {fastestNode ? `当前优选: ${fastestNode.name}` : '自动测速并无缝分流至最低延迟节点'}
+                  {fastestNode ? `当前优选: ${fastestNode.name}` : '当前范围暂无可用节点'}
                 </div>
               </div>
 
-              <div className="mt-3.5 pt-2.5 border-t border-slate-100 dark:border-white/5 flex items-center justify-between text-xs">
-                {(() => {
-                  const hasFastestDelay = fastestNode && typeof fastestNode.delay === 'number' && fastestNode.delay > 0;
-                  const latency = hasFastestDelay ? getLatencyColor(fastestNode.delay) : null;
-                  return (
-                    <span
+              <div className="mt-3.5 pt-2.5 border-t border-slate-100 dark:border-white/5 flex items-center justify-between text-xs gap-1.5">
+                <div className="flex items-center gap-1.5 flex-nowrap min-w-0">
+                  {isAutoTesting ? (
+                    <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-bold bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400 border border-blue-200/60 dark:border-blue-500/30 shadow-2xs select-none shrink-0 whitespace-nowrap">
+                      <span className="flex items-center gap-0.5">
+                        <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-bounce" style={{ animationDelay: '0ms' }} />
+                        <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-bounce" style={{ animationDelay: '150ms' }} />
+                        <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-bounce" style={{ animationDelay: '300ms' }} />
+                      </span>
+                      <span className="text-[10px] tracking-tight ml-0.5">优选测速中...</span>
+                    </span>
+                  ) : (() => {
+                    const hasFastestDelay = fastestNode && typeof fastestNode.delay === 'number' && fastestNode.delay > 0;
+                    const latency = hasFastestDelay ? getLatencyColor(fastestNode.delay) : null;
+                    return (
+                      <span
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void runAutoSelectCheck({ reason: 'manual' });
+                        }}
+                        title="点击立即对当前范围节点进行测速并执行优选/故障转移"
+                        className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-bold tabular-nums border cursor-pointer hover:opacity-80 transition-opacity shrink-0 whitespace-nowrap ${
+                          latency
+                            ? `${latency.bg} ${latency.text} ${latency.border}`
+                            : 'bg-slate-100 text-slate-600 border-slate-200 dark:bg-white/10 dark:text-slate-300 dark:border-white/10'
+                        }`}
+                      >
+                        <span className={`w-1.5 h-1.5 rounded-full ${latency ? latency.dot : 'bg-slate-400'}`} />
+                        {hasFastestDelay ? `${fastestNode.delay} ms` : '一键优选测速'}
+                      </span>
+                    );
+                  })()}
+
+                  {fastestNode && (
+                    <SpeedPill
+                      downloadSpeed={fastestNode.downloadSpeed}
+                      isTesting={testingSpeedNodeIds.includes(fastestNode.id)}
                       onClick={(e) => {
                         e.stopPropagation();
-                        testAllDelays();
+                        void testSingleNodeSpeed(fastestNode.id);
                       }}
-                      title="点击并发触发全节点测速并刷新最优出站"
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold tabular-nums border cursor-pointer hover:opacity-80 transition-opacity ${
-                        latency
-                          ? `${latency.bg} ${latency.text} ${latency.border}`
-                          : 'bg-slate-100 text-slate-600 border-slate-200 dark:bg-white/10 dark:text-slate-300 dark:border-white/10'
-                      }`}
-                    >
-                      <span className={`w-1.5 h-1.5 rounded-full ${latency ? latency.dot : 'bg-slate-400'}`} />
-                      {hasFastestDelay ? `${fastestNode.delay} ms` : '并发优选测速'}
-                    </span>
-                  );
-                })()}
+                      title={`点击测试当前优选节点 (${fastestNode.name}) 下载速度`}
+                    />
+                  )}
+                </div>
 
-                {/* 右下角彻底删除多余文案，保持干净 */}
                 <span />
               </div>
             </div>
@@ -895,6 +1055,7 @@ export const NodesPage: React.FC = () => {
 
           {sortedNodes.map((node) => {
             const isSelected = !isAutoSelected && !activeChainId && activeNodeId === node.id;
+            const isAutoActiveNode = isAutoSelected && !activeChainId && activeNodeId === node.id;
             const latency = getLatencyColor(node.delay);
             const { countryCode: displayCountry } = getNodeCountry(node);
             const isNodeTesting = testingNodeIds.includes(node.id);
@@ -921,11 +1082,15 @@ export const NodesPage: React.FC = () => {
                     </div>
 
                     {/* 当前激活指示 */}
-                    {isSelected && (
+                    {isSelected ? (
                       <span className="w-5 h-5 rounded-full bg-blue-600 text-white flex items-center justify-center shadow-sm">
                         <Check className="w-3 h-3 stroke-[3]" />
                       </span>
-                    )}
+                    ) : isAutoActiveNode ? (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 dark:bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-200/70 dark:border-emerald-500/30">
+                        优选生效中
+                      </span>
+                    ) : null}
                   </div>
 
                   {/* 节点名称 (突出加粗大字) */}
@@ -942,30 +1107,41 @@ export const NodesPage: React.FC = () => {
                   </div>
                 </div>
 
-                <div className="mt-3.5 pt-2.5 border-t border-slate-100 dark:border-white/5 flex items-center justify-between text-xs">
-                  {/* 延迟胶囊: 测速中展示3个动态跳跃小点动画，测速完展示真实延迟 */}
-                  {isNodeTesting ? (
-                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400 border border-blue-200/60 dark:border-blue-500/30 shadow-2xs select-none">
-                      <span className="flex items-center gap-0.5">
-                        <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-bounce" style={{ animationDelay: '0ms' }} />
-                        <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-bounce" style={{ animationDelay: '150ms' }} />
-                        <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-bounce" style={{ animationDelay: '300ms' }} />
+                <div className="mt-3.5 pt-2.5 border-t border-slate-100 dark:border-white/5 flex items-center justify-between text-xs gap-1.5">
+                  {/* 延迟胶囊与下载速度胶囊固定单行并排显示 */}
+                  <div className="flex items-center gap-1.5 flex-nowrap min-w-0">
+                    {isNodeTesting ? (
+                      <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-bold bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400 border border-blue-200/60 dark:border-blue-500/30 shadow-2xs select-none whitespace-nowrap shrink-0">
+                        <span className="flex items-center gap-0.5">
+                          <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-bounce" style={{ animationDelay: '0ms' }} />
+                          <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-bounce" style={{ animationDelay: '150ms' }} />
+                          <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-bounce" style={{ animationDelay: '300ms' }} />
+                        </span>
+                        <span className="text-[10px] tracking-tight ml-0.5">测速中...</span>
                       </span>
-                      <span className="text-[10px] tracking-tight ml-0.5">测速中...</span>
-                    </span>
-                  ) : (
-                    <span
+                    ) : (
+                      <span
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          testSingleNodeDelay(node.id);
+                        }}
+                        title={`点击单独测试此节点 (${delayTestMethod})`}
+                        className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-bold tabular-nums border cursor-pointer hover:opacity-80 transition-opacity whitespace-nowrap shrink-0 ${latency.bg} ${latency.text} ${latency.border}`}
+                      >
+                        <span className={`w-1.5 h-1.5 rounded-full ${latency.dot}`} />
+                        {node.delay === undefined ? '未测速' : node.delay < 0 ? '超时' : `${node.delay} ms`}
+                      </span>
+                    )}
+
+                    <SpeedPill
+                      downloadSpeed={node.downloadSpeed}
+                      isTesting={testingSpeedNodeIds.includes(node.id)}
                       onClick={(e) => {
                         e.stopPropagation();
-                        testSingleNodeDelay(node.id);
+                        void testSingleNodeSpeed(node.id);
                       }}
-                      title={`点击单独测试此节点 (${delayTestMethod})`}
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold tabular-nums border cursor-pointer hover:opacity-80 transition-opacity ${latency.bg} ${latency.text} ${latency.border}`}
-                    >
-                      <span className={`w-1.5 h-1.5 rounded-full ${latency.dot}`} />
-                      {node.delay === undefined ? '未测速' : node.delay < 0 ? '超时 / 离线' : `${node.delay} ms`}
-                    </span>
-                  )}
+                    />
+                  </div>
 
                   {renderNodeActions(node, isNodeTesting)}
                 </div>
@@ -1005,29 +1181,33 @@ export const NodesPage: React.FC = () => {
                     isAutoSelected ? 'text-blue-600 dark:text-blue-400 font-extrabold' : 'text-slate-800 dark:text-slate-100'
                   }`}
                 >
-                  自动测速选择
+                  一键优选 · 故障转移
                 </span>
               </div>
 
-              <div>
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200/60 dark:border-slate-700 whitespace-nowrap">
-                  智能优选
+              <div className="flex items-center gap-1 min-w-0">
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200/60 dark:border-slate-700 whitespace-nowrap truncate max-w-full">
+                  {autoScopeLabel}
                 </span>
               </div>
 
               <div className="text-slate-500 dark:text-slate-400 text-xs font-mono truncate">
-                {fastestNode ? `当前优选: ${fastestNode.name}` : '自动分流至最低延迟节点'}
+                {fastestNode ? `当前优选: ${fastestNode.name}` : '当前范围暂无可用节点'}
               </div>
 
-              <div className="flex justify-end">
-                {(() => {
+              <div className="flex justify-end items-center gap-1.5">
+                {isAutoTesting ? (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold font-mono bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400 border border-blue-200/60 dark:border-blue-500/30 whitespace-nowrap shrink-0">
+                    <span className="text-[10px]">巡检中...</span>
+                  </span>
+                ) : (() => {
                   const hasFastestDelay = fastestNode && typeof fastestNode.delay === 'number' && fastestNode.delay > 0;
                   const latency = hasFastestDelay ? getLatencyColor(fastestNode.delay) : null;
                   return (
                     <span
                       onClick={(e) => {
                         e.stopPropagation();
-                        testAllDelays();
+                        void runAutoSelectCheck({ reason: 'manual' });
                       }}
                       className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold font-mono tabular-nums border cursor-pointer hover:opacity-80 transition-opacity whitespace-nowrap shrink-0 ${
                         latency
@@ -1036,10 +1216,21 @@ export const NodesPage: React.FC = () => {
                       }`}
                     >
                       <span className={`w-1.5 h-1.5 rounded-full ${latency ? latency.dot : 'bg-slate-400'}`} />
-                      {hasFastestDelay ? `${fastestNode.delay} ms` : '并发优选'}
+                      {hasFastestDelay ? `${fastestNode.delay} ms` : '一键优选'}
                     </span>
                   );
                 })()}
+
+                {fastestNode && (
+                  <SpeedPill
+                    downloadSpeed={fastestNode.downloadSpeed}
+                    isTesting={testingSpeedNodeIds.includes(fastestNode.id)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void testSingleNodeSpeed(fastestNode.id);
+                    }}
+                  />
+                )}
               </div>
 
               <div className="flex items-center justify-end gap-1">
@@ -1051,12 +1242,12 @@ export const NodesPage: React.FC = () => {
                 <button
                   onClick={(e) => {
                     e.stopPropagation();
-                    testAllDelays();
+                    void runAutoSelectCheck({ reason: 'manual' });
                   }}
                   className="p-1.5 rounded-lg text-slate-400 hover:text-blue-600 hover:bg-slate-100 dark:hover:bg-white/10 opacity-0 group-hover:opacity-100 transition-opacity"
-                  title="并发测速全部节点并刷新优选"
+                  title="立即测速当前范围节点并优选切换"
                 >
-                  <RefreshCw className="w-3.5 h-3.5" />
+                  <RefreshCw className={`w-3.5 h-3.5 ${isAutoTesting ? 'animate-spin text-blue-500' : ''}`} />
                 </button>
               </div>
             </div>
@@ -1109,7 +1300,7 @@ export const NodesPage: React.FC = () => {
                   {node.server}:{node.port}
                 </div>
 
-                <div className="flex justify-end">
+                <div className="flex justify-end items-center gap-1.5">
                   {isNodeTesting ? (
                     <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold font-mono bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400 border border-blue-200/60 dark:border-blue-500/30 whitespace-nowrap shrink-0">
                       <span className="flex items-center gap-0.5">
@@ -1132,6 +1323,15 @@ export const NodesPage: React.FC = () => {
                       {node.delay === undefined ? '未测速' : node.delay < 0 ? '超时' : `${node.delay} ms`}
                     </span>
                   )}
+
+                  <SpeedPill
+                    downloadSpeed={node.downloadSpeed}
+                    isTesting={testingSpeedNodeIds.includes(node.id)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void testSingleNodeSpeed(node.id);
+                    }}
+                  />
                 </div>
 
                 {renderNodeActions(node, isNodeTesting)}

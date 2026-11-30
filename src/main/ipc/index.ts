@@ -22,6 +22,7 @@ import { resolveSafeLocalProfilePath } from '../subscription/fetcher';
 import { buildMihomoConfig } from '../core/config-builder';
 import { isValidPort } from '../../services/node/node-utils';
 import { NetworkTester } from '../services/network-tester';
+import { nodeSpeedTester } from '../services/speed-tester';
 import { uwpToolService } from '../services/uwp-tool';
 import { updateService } from '../services/updater';
 import { coreUpdaterService } from '../services/core-updater';
@@ -429,6 +430,45 @@ export function registerIpcHandlers(
       return await networkTester.testDelay(node, method, timeout);
     }
   );
+
+  ipcMain.handle(
+    IPC_CHANNELS.CORE_TEST_NODE_SPEED,
+    async (_, node: ProxyNode): Promise<number> => {
+      if (!isPlainObject(node) || !node.id || !node.server || !isValidPort(node.port)) {
+        return -1;
+      }
+      const exePath = mihomoManager.getMihomoExePath() || mihomoManager.getBundledMihomoExePath();
+      const res = await nodeSpeedTester.testNodes([node], exePath);
+      return res[node.id] ?? -1;
+    }
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.CORE_TEST_BATCH_SPEED,
+    async (event, nodes: ProxyNode[]): Promise<Record<string, number>> => {
+      if (!Array.isArray(nodes) || nodes.length === 0) {
+        return {};
+      }
+      const validNodes = nodes.filter(
+        (n): n is ProxyNode => isPlainObject(n) && Boolean(n.id && n.server && isValidPort(n.port))
+      );
+      const exePath = mihomoManager.getMihomoExePath() || mihomoManager.getBundledMihomoExePath();
+      return await nodeSpeedTester.testNodes(validNodes, exePath, (progress) => {
+        try {
+          if (!event.sender.isDestroyed()) {
+            event.sender.send(IPC_CHANNELS.CORE_SPEED_TEST_PROGRESS, progress);
+          }
+        } catch {
+          // ignore
+        }
+      });
+    }
+  );
+
+  ipcMain.handle(IPC_CHANNELS.CORE_CANCEL_SPEED_TEST, (): boolean => {
+    nodeSpeedTester.cancel();
+    return true;
+  });
 
   ipcMain.handle(IPC_CHANNELS.CORE_GET_CONNECTIONS, async () => {
     if (!mihomoManager.getStatus().running) {

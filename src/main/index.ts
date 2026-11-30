@@ -25,6 +25,7 @@ import {
   tunServiceManager,
 } from './network/service-manager';
 import { updateService } from './services/updater';
+import { nodeSpeedTester } from './services/speed-tester';
 
 const app = Electron.app;
 const BrowserWindow = Electron.BrowserWindow;
@@ -745,6 +746,11 @@ export async function bootstrap(): Promise<void> {
   const runEmergencyCleanupOnce = () => {
     if (isFinalCleanupDone) return;
     isFinalCleanupDone = true;
+    try {
+      nodeSpeedTester.cancel();
+    } catch (_e) {
+      void _e;
+    }
     try {
       storageManager.flushTrafficHistory();
     } catch (_e) {

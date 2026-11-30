@@ -48,6 +48,7 @@ export interface VmessConfig {
   sni?: string;
   alpn?: string[];
   fingerprint?: string;
+  skipCertVerify?: boolean;
   ws?: {
     path?: string;
     headers?: Record<string, string>;
@@ -133,6 +134,7 @@ export interface ProxyNode {
   server: string;
   port: number;
   delay?: number; // 未测速时必须为 undefined
+  downloadSpeed?: number; // 下载速度 (字节/秒，-1 表示测速失败，undefined 表示未测速)
   isAlive?: boolean;
   country?: string;
   countryCode?: string;

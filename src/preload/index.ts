@@ -94,6 +94,21 @@ export const nexlinkAPI = {
       timeout?: number
     ): Promise<number> =>
       ipcRenderer.invoke(IPC_CHANNELS.CORE_TEST_NODE_DELAY, node, method, timeout),
+    testNodeSpeed: (node: ProxyNode): Promise<number> =>
+      ipcRenderer.invoke(IPC_CHANNELS.CORE_TEST_NODE_SPEED, node),
+    testBatchSpeed: (nodes: ProxyNode[]): Promise<Record<string, number>> =>
+      ipcRenderer.invoke(IPC_CHANNELS.CORE_TEST_BATCH_SPEED, nodes),
+    cancelSpeedTest: (): Promise<boolean> =>
+      ipcRenderer.invoke(IPC_CHANNELS.CORE_CANCEL_SPEED_TEST),
+    onSpeedTestProgress: (
+      callback: (progress: { nodeId: string; downloadSpeed: number }) => void
+    ) => {
+      const listener = (_: any, data: { nodeId: string; downloadSpeed: number }) => callback(data);
+      ipcRenderer.on(IPC_CHANNELS.CORE_SPEED_TEST_PROGRESS, listener);
+      return () => {
+        ipcRenderer.removeListener(IPC_CHANNELS.CORE_SPEED_TEST_PROGRESS, listener);
+      };
+    },
     getConnections: (): Promise<any> => ipcRenderer.invoke(IPC_CHANNELS.CORE_GET_CONNECTIONS),
     getRules: (): Promise<{ rules: any[] }> => ipcRenderer.invoke(IPC_CHANNELS.CORE_GET_RULES),
     closeConnection: (id?: string): Promise<boolean> =>

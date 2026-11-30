@@ -7,6 +7,7 @@ import { CountryFlag } from '../../components/common/CountryFlag';
 import { getNodeCountry } from '../../../services/parser/country';
 import { useProxyStore } from '../../store/useProxyStore';
 import { useProfileStore } from '../../store/useProfileStore';
+import { getScopedAutoCandidates } from '../../../services/node/auto-select';
 import {
   ArrowDown,
   ArrowUp,
@@ -205,6 +206,8 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
 }) => {
   const nodes = useProxyStore((s) => s.nodes);
   const activeNodeId = useProxyStore((s) => s.activeNodeId);
+  const activeOutboundMode = useProxyStore((s) => s.activeOutboundMode);
+  const autoScopeSubId = useProxyStore((s) => s.autoScopeSubId);
   const groups = useProxyStore((s) => s.groups);
   const testAllDelays = useProxyStore((s) => s.testAllDelays);
   const isTestingSpeed = useProxyStore((s) => s.isTestingSpeed);
@@ -215,8 +218,17 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   const isAllowLanActive = typeof settings?.allowLan === 'boolean' ? settings.allowLan : false;
   const currentMixedPort = settings?.mixedPort || 7890;
 
-  const activeNode = nodes.find((n) => n.id === activeNodeId) || nodes[0];
+  const autoCandidates =
+    activeOutboundMode === 'auto'
+      ? getScopedAutoCandidates(nodes, subscriptions, autoScopeSubId)
+      : [];
+  const activeNode =
+    nodes.find((n) => n.id === activeNodeId) || autoCandidates[0] || nodes[0];
   const activeSub = subscriptions.find((s) => s.id === activeSubscriptionId) || subscriptions[0];
+  const autoScopeDisplayName =
+    autoScopeSubId === 'all'
+      ? '全部'
+      : subscriptions.find((s) => s.id === autoScopeSubId)?.name || '当前订阅';
 
   const [isResettingProxy, setIsResettingProxy] = useState(false);
   const [isRefreshingConfig, setIsRefreshingConfig] = useState(false);
@@ -822,8 +834,12 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                 <span>组织 / 策略组</span>
               </span>
               <span className="text-lg font-bold text-slate-900 dark:text-white mt-1 tracking-tight truncate flex items-center gap-1.5">
-                <span className="text-sm">🚀</span>
-                <span>{activeNode?.group?.replace(/^🚀\s*/, '') || '节点选择'}</span>
+                <span className="text-sm">{activeOutboundMode === 'auto' ? '⚡' : '🚀'}</span>
+                <span className="truncate">
+                  {activeOutboundMode === 'auto'
+                    ? `智能优选 (${autoScopeDisplayName})`
+                    : activeNode?.group?.replace(/^🚀\s*/, '') || '节点选择'}
+                </span>
               </span>
             </div>
           </div>

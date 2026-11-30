@@ -12,6 +12,7 @@ const SettingsPage = React.lazy(() => import('./pages/settings/SettingsPage').th
 const LogsPage = React.lazy(() => import('./pages/logs/LogsPage').then((m) => ({ default: m.LogsPage })));
 import { useProxyStore } from './store/useProxyStore';
 import { useProfileStore } from './store/useProfileStore';
+import { DEFAULT_AUTO_SELECT_INTERVAL_MS } from '../services/node/auto-select';
 import { Modal } from './components/common/Modal';
 import { Button } from './components/common/Button';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
@@ -68,6 +69,7 @@ export const App: React.FC = () => {
   const nodeCount = useProxyStore((s) => s.nodes.length);
   const setNodes = useProxyStore((s) => s.setNodes);
   const setChains = useProxyStore((s) => s.setChains);
+  const activeOutboundMode = useProxyStore((s) => s.activeOutboundMode);
   const subCount = useProfileStore((s) => s.subscriptions.length);
   const setSubscriptions = useProfileStore((s) => s.setSubscriptions);
   const setActiveSubscription = useProfileStore((s) => s.setActiveSubscription);
@@ -94,10 +96,20 @@ export const App: React.FC = () => {
               setChains(persisted.settings.proxyChains);
             }
           }
-          if (persisted.state?.activeNodeId || persisted.state?.selectedNodeName) {
+          if (
+            persisted.state?.activeNodeId ||
+            persisted.state?.selectedNodeName ||
+            persisted.state?.outboundMode ||
+            persisted.state?.autoScopeSubId
+          ) {
             useProxyStore
               .getState()
-              .hydrateActiveNode(persisted.state.activeNodeId || '', persisted.state.selectedNodeName);
+              .hydrateActiveNode(
+                persisted.state.activeNodeId || '',
+                persisted.state.selectedNodeName,
+                persisted.state.outboundMode,
+                persisted.state.autoScopeSubId
+              );
           }
           if (persisted.state?.activeSubscriptionId) {
             setActiveSubscription(persisted.state.activeSubscriptionId);
@@ -124,8 +136,20 @@ export const App: React.FC = () => {
       const unsubSync = window.nexlinkAPI.storage.onSync((data) => {
         setSubscriptions(data.subscriptions);
         setNodes(data.nodes);
-        if (data.state?.activeNodeId || data.state?.selectedNodeName) {
-          useProxyStore.getState().hydrateActiveNode(data.state.activeNodeId || '', data.state.selectedNodeName);
+        if (
+          data.state?.activeNodeId ||
+          data.state?.selectedNodeName ||
+          data.state?.outboundMode ||
+          data.state?.autoScopeSubId
+        ) {
+          useProxyStore
+            .getState()
+            .hydrateActiveNode(
+              data.state.activeNodeId || '',
+              data.state.selectedNodeName,
+              data.state.outboundMode,
+              data.state.autoScopeSubId
+            );
         }
         if (data.settings) {
           setSettings((prev) => ({ ...prev, ...data.settings }));
@@ -223,6 +247,31 @@ export const App: React.FC = () => {
       window.nexlinkAPI.core.getStatus().then(setCoreStatus).catch(() => {});
     }
   }, [currentTab]);
+
+  // 智能优选与故障转移全局定时巡检（每 2 分钟执行一次真实测速，最小化到托盘或切换页面不中断）
+  useEffect(() => {
+    if (activeOutboundMode !== 'auto' || !coreStatus.running) {
+      return;
+    }
+
+    const warmupTimer = setTimeout(() => {
+      const store = useProxyStore.getState();
+      if (store.activeOutboundMode !== 'auto') return;
+      if (store.lastAutoTestAt && Date.now() - store.lastAutoTestAt < 10_000) return;
+      void store.runAutoSelectCheck({ reason: 'interval', coreRunning: true });
+    }, 2500);
+
+    const intervalTimer = setInterval(() => {
+      const store = useProxyStore.getState();
+      if (store.activeOutboundMode !== 'auto') return;
+      void store.runAutoSelectCheck({ reason: 'interval', coreRunning: true });
+    }, DEFAULT_AUTO_SELECT_INTERVAL_MS);
+
+    return () => {
+      clearTimeout(warmupTimer);
+      clearInterval(intervalTimer);
+    };
+  }, [activeOutboundMode, coreStatus.running]);
 
   // 监听系统深色/浅色动态变更 (当处于跟随系统模式时即时响应)
   useEffect(() => {
@@ -380,10 +429,9 @@ export const App: React.FC = () => {
 
   const resolveSelectedOutboundName = (): string | undefined => {
     const store = useProxyStore.getState();
-    if (store.activeOutboundMode === 'auto') return '⚡ 自动选择';
     if (store.activeOutboundMode === 'chain' && store.selectedOutboundName) return store.selectedOutboundName;
     const activeNode = store.nodes.find((n) => n.id === store.activeNodeId) || store.nodes[0];
-    return activeNode?.name;
+    return activeNode?.name || store.selectedOutboundName || undefined;
   };
 
   const handleToggleCore = async () => {

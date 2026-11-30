@@ -118,9 +118,10 @@ export function buildMihomoConfig(options: BuildConfigOptions): string {
     {
       name: '⚡ 自动选择',
       type: 'url-test',
-      url: 'http://www.gstatic.com/generate_204',
-      interval: 300,
-      tolerance: 50,
+      url: 'http://cp.cloudflare.com/generate_204',
+      interval: 120,
+      tolerance: 100,
+      lazy: false,
       proxies: [...fallbackList],
     },
     {
