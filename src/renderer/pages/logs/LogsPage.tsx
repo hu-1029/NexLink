@@ -14,6 +14,11 @@ import type { LogItem } from '../../../shared/types';
 export const MAX_LOG_ITEMS = 1000;
 export const LOG_FLUSH_INTERVAL_MS = 150;
 
+export function excludeLogsByIds(items: LogItem[], seenIds: Set<string>): LogItem[] {
+  if (items.length === 0 || seenIds.size === 0) return items;
+  return items.filter((item) => !seenIds.has(item.id));
+}
+
 export function mergeLogBatch(
   prevLogs: LogItem[],
   batch: LogItem[],
@@ -61,15 +66,24 @@ export const LogsPage: React.FC = () => {
           if (!active || clearedBeforeInitRef.current || !Array.isArray(initialLogs)) {
             return;
           }
+          const seenIds = new Set(initialLogs.map((l) => l.id));
+          if (logBufferRef.current.length > 0) {
+            logBufferRef.current = excludeLogsByIds(logBufferRef.current, seenIds);
+            if (logBufferRef.current.length === 0 && flushTimerRef.current !== null) {
+              clearTimeout(flushTimerRef.current);
+              flushTimerRef.current = null;
+            }
+          }
+          const normalizedInitial =
+            initialLogs.length > MAX_LOG_ITEMS
+              ? initialLogs.slice(initialLogs.length - MAX_LOG_ITEMS)
+              : initialLogs;
           setLogs((prev) => {
             if (prev.length === 0) {
-              return initialLogs.length > MAX_LOG_ITEMS
-                ? initialLogs.slice(initialLogs.length - MAX_LOG_ITEMS)
-                : initialLogs;
+              return normalizedInitial;
             }
-            const seenIds = new Set(initialLogs.map((l) => l.id));
-            const newTail = prev.filter((l) => !seenIds.has(l.id));
-            return mergeLogBatch(initialLogs, newTail, MAX_LOG_ITEMS);
+            const newTail = excludeLogsByIds(prev, seenIds);
+            return mergeLogBatch(normalizedInitial, newTail, MAX_LOG_ITEMS);
           });
         })
         .catch(console.error);

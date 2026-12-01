@@ -1,6 +1,10 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { MAX_LOG_ITEMS, mergeLogBatch } from '../../src/renderer/pages/logs/LogsPage';
+import {
+  MAX_LOG_ITEMS,
+  excludeLogsByIds,
+  mergeLogBatch,
+} from '../../src/renderer/pages/logs/LogsPage';
 import type { LogItem } from '../../src/shared/types';
 
 function makeLog(index: number): LogItem {
@@ -49,6 +53,24 @@ describe('LogsPage 批量缓冲合并逻辑 (mergeLogBatch)', () => {
     assert.deepEqual(
       merged.map((item) => item.id),
       ['log-7', 'log-8', 'log-9', 'log-10', 'log-11']
+    );
+  });
+
+  test('5. excludeLogsByIds 应过滤掉已在 initialLogs 中的同 ID 缓冲日志并保留后续新日志', () => {
+    const initialLogs = [makeLog(1), makeLog(2), makeLog(3)];
+    const buffered = [makeLog(2), makeLog(3), makeLog(4)];
+    const seenIds = new Set(initialLogs.map((item) => item.id));
+
+    const remainingBuffer = excludeLogsByIds(buffered, seenIds);
+    assert.deepEqual(
+      remainingBuffer.map((item) => item.id),
+      ['log-4']
+    );
+
+    const finalLogs = mergeLogBatch(initialLogs, remainingBuffer);
+    assert.deepEqual(
+      finalLogs.map((item) => item.id),
+      ['log-1', 'log-2', 'log-3', 'log-4']
     );
   });
 });
