@@ -3,6 +3,8 @@ import { Button } from '../../components/common/Button';
 import { Badge } from '../../components/common/Badge';
 import { CountryFlag } from '../../components/common/CountryFlag';
 import { Modal } from '../../components/common/Modal';
+import { showToast } from '../../components/common/Toast';
+import { confirmDialog } from '../../components/common/ConfirmDialog';
 import { useProxyStore } from '../../store/useProxyStore';
 import { useProfileStore } from '../../store/useProfileStore';
 import { getLatencyColor } from '../../styles/theme';
@@ -209,11 +211,19 @@ export const NodesPage: React.FC = () => {
   // 保存链式代理
   const handleSaveChain = async () => {
     if (!chainEntryId || !chainExitId) {
-      alert('请选择前置入口节点与落地出口节点！');
+      showToast({
+        type: 'info',
+        title: '请完善节点选择',
+        message: '请选择前置入口节点与落地出口节点！',
+      });
       return;
     }
     if (chainEntryId === chainExitId) {
-      alert('前置跳板节点与落地出口节点不能相同，必须构成跨节点链路！');
+      showToast({
+        type: 'info',
+        title: '节点配置冲突',
+        message: '前置跳板节点与落地出口节点不能相同，必须构成跨节点链路！',
+      });
       return;
     }
     const finalName = chainName.trim() || '未命名链式代理';
@@ -345,9 +355,15 @@ export const NodesPage: React.FC = () => {
         <Info className="w-3.5 h-3.5" />
       </button>
       <button
-        onClick={(e) => {
+        onClick={async (e) => {
           e.stopPropagation();
-          if (confirm(`确定要移除节点 "${node.name}" 吗？`)) {
+          const ok = await confirmDialog({
+            title: '移除节点',
+            message: `确定要移除节点 "${node.name}" 吗？`,
+            confirmText: '移除',
+            danger: true,
+          });
+          if (ok) {
             deleteNode(node.id);
           }
         }}
@@ -415,8 +431,14 @@ export const NodesPage: React.FC = () => {
                 <Button
                   variant="secondary"
                   size="md"
-                  onClick={() => {
-                    if (window.confirm('确定要清空全部已导入的节点吗？')) {
+                  onClick={async () => {
+                    const ok = await confirmDialog({
+                      title: '清空全部节点',
+                      message: '确定要清空全部已导入的节点吗？此操作不可撤销。',
+                      confirmText: '清空全部',
+                      danger: true,
+                    });
+                    if (ok) {
                       clearAllNodes();
                     }
                   }}
@@ -754,9 +776,15 @@ export const NodesPage: React.FC = () => {
                           <Edit3 className="w-3.5 h-3.5" />
                         </button>
                         <button
-                          onClick={() => {
-                            if (confirm(`确定要删除链式代理「${chain.name}」吗？`)) {
-                              deleteChain(chain.id);
+                          onClick={async () => {
+                            const ok = await confirmDialog({
+                              title: '删除链式代理',
+                              message: `确定要删除链式代理「${chain.name}」吗？`,
+                              confirmText: '删除',
+                              danger: true,
+                            });
+                            if (ok) {
+                              await deleteChain(chain.id);
                             }
                           }}
                           className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-500/10 transition-colors"

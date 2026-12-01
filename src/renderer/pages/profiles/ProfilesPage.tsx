@@ -2,6 +2,8 @@ import React, { useState, useEffect, useRef } from 'react';
 import { Card } from '../../components/common/Card';
 import { Button } from '../../components/common/Button';
 import { Switch } from '../../components/common/Switch';
+import { showToast } from '../../components/common/Toast';
+import { confirmDialog } from '../../components/common/ConfirmDialog';
 import {
   Check,
   Copy,
@@ -137,7 +139,11 @@ export const ProfilesPage: React.FC = () => {
         }
       }
     } catch (err: any) {
-      alert(`保存规则失败: ${err.message}`);
+      showToast({
+        type: 'error',
+        title: '保存规则失败',
+        message: String(err?.message || err),
+      });
     } finally {
       setIsSaving(false);
       setTimeout(() => setSaveSuccessNotice(null), 3500);
@@ -148,12 +154,20 @@ export const ProfilesPage: React.FC = () => {
   const handleAddCustomRule = async () => {
     const val = newRuleValue.trim();
     if (!val) {
-      alert('请输入规则目标内容（如域名、IP段或关键词）');
+      showToast({
+        type: 'info',
+        title: '请输入规则内容',
+        message: '请输入规则目标内容（如域名、IP段或关键词）',
+      });
       return;
     }
     const ruleStr = `${newRuleType},${val},${newRuleTarget}`;
     if (customRules.includes(ruleStr)) {
-      alert('该规则已存在！');
+      showToast({
+        type: 'info',
+        title: '规则重复',
+        message: '该规则已存在！',
+      });
       return;
     }
     const updated = [...customRules, ruleStr];
@@ -172,7 +186,13 @@ export const ProfilesPage: React.FC = () => {
   // 清空全部自定义规则（即时生效）
   const handleClearAllCustomRules = async () => {
     if (customRules.length === 0) return;
-    if (confirm('确定要清空全部自定义分流规则吗？')) {
+    const ok = await confirmDialog({
+      title: '清空自定义规则',
+      message: '确定要清空全部自定义分流规则吗？',
+      confirmText: '清空',
+      danger: true,
+    });
+    if (ok) {
       setCustomRules([]);
       await autoApplyRules([], '自定义规则已清空并即时生效！');
     }
@@ -187,7 +207,11 @@ export const ProfilesPage: React.FC = () => {
       const text = await file.text();
       const parsed = parseRuleFileContent(text);
       if (parsed.length === 0) {
-        alert('未能从文件中识别出有效的分流规则内容，请确认文件格式 (.yaml, .yml, .conf, .txt, .list)');
+        showToast({
+          type: 'info',
+          title: '未识别到有效规则',
+          message: '未能从文件中识别出有效的分流规则内容，请确认文件格式 (.yaml, .yml, .conf, .txt, .list)',
+        });
         return;
       }
 
@@ -201,7 +225,11 @@ export const ProfilesPage: React.FC = () => {
         `成功从「${file.name}」导入 ${parsed.length} 条规则（新增 ${addedCount} 条，已自动去重），已即时生效！`
       );
     } catch (err: any) {
-      alert(`导入规则失败: ${err.message}`);
+      showToast({
+        type: 'error',
+        title: '导入规则失败',
+        message: String(err?.message || err),
+      });
     } finally {
       if (fileInputRef.current) {
         fileInputRef.current.value = '';

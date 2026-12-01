@@ -3,6 +3,8 @@ import { Card } from '../../components/common/Card';
 import { Button } from '../../components/common/Button';
 import { Switch } from '../../components/common/Switch';
 import { Modal } from '../../components/common/Modal';
+import { showToast } from '../../components/common/Toast';
+import { confirmDialog } from '../../components/common/ConfirmDialog';
 import { useProfileStore } from '../../store/useProfileStore';
 import { smartParse } from '../../../services/importer/smart-importer';
 import {
@@ -124,7 +126,11 @@ export const SubscriptionsPage: React.FC = () => {
         handleUrlChange(text);
       }
     } catch {
-      alert('无法直接读取系统剪贴板，请在输入框内使用 Ctrl+V 手动粘贴。');
+      showToast({
+        type: 'info',
+        title: '无法读取剪贴板',
+        message: '无法直接读取系统剪贴板，请在输入框内使用 Ctrl+V 手动粘贴。',
+      });
     }
   };
 
@@ -152,14 +158,22 @@ export const SubscriptionsPage: React.FC = () => {
       rawContent: !isHttp && !isPath ? trimmedUrl : undefined,
     }).catch((err: any) => {
       console.error('添加订阅失败:', err);
-      alert(`添加订阅失败: ${err?.message || '请检查链接或网络连接'}`);
+      showToast({
+        type: 'error',
+        title: '添加订阅失败',
+        message: err?.message || '请检查链接或网络连接',
+      });
     });
   };
 
   const handleCopyUrl = (url?: string) => {
     if (!url) return;
     navigator.clipboard.writeText(url);
-    alert('订阅链接已复制到剪贴板！');
+    showToast({
+      type: 'success',
+      title: '已复制',
+      message: '订阅链接已复制到剪贴板！',
+    });
   };
 
   return (
@@ -468,9 +482,15 @@ export const SubscriptionsPage: React.FC = () => {
                     <Button
                       variant="danger"
                       size="sm"
-                      onClick={() => {
-                        if (confirm(`确定要移除订阅 "${sub.name}" 吗？`)) {
-                          deleteSubscription(sub.id);
+                      onClick={async () => {
+                        const ok = await confirmDialog({
+                          title: '移除订阅',
+                          message: `确定要移除订阅 "${sub.name}" 吗？`,
+                          confirmText: '移除',
+                          danger: true,
+                        });
+                        if (ok) {
+                          await deleteSubscription(sub.id);
                         }
                       }}
                       icon={<Trash2 className="w-3.5 h-3.5" />}

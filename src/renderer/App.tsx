@@ -2,6 +2,7 @@ import React, { useState, useEffect, Suspense } from 'react';
 import { Titlebar } from './layouts/Titlebar';
 import { Sidebar, type NavTab } from './layouts/Sidebar';
 import { ToastContainer, showToast } from './components/common/Toast';
+import { ConfirmDialogContainer } from './components/common/ConfirmDialog';
 
 const DashboardPage = React.lazy(() => import('./pages/dashboard/DashboardPage').then((m) => ({ default: m.DashboardPage })));
 const SubscriptionsPage = React.lazy(() => import('./pages/subscriptions/SubscriptionsPage').then((m) => ({ default: m.SubscriptionsPage })));
@@ -325,7 +326,11 @@ export const App: React.FC = () => {
       if (window.nexlinkAPI.system.downloadWintun) {
         const drv = await window.nexlinkAPI.system.downloadWintun();
         if (!drv.ok) {
-          alert(`虚拟网卡驱动 (wintun.dll) 自动下载失败：${drv.error || '请检查网络连接或开启系统代理后重试'}`);
+          showToast({
+            type: 'error',
+            title: '驱动下载失败',
+            message: `虚拟网卡驱动 (wintun.dll) 自动下载失败：${drv.error || '请检查网络连接或开启系统代理后重试'}`,
+          });
           return;
         }
       }
@@ -335,7 +340,11 @@ export const App: React.FC = () => {
       if (updated) setSettings((prev) => ({ ...prev, ...updated }));
     } catch (err: any) {
       console.error('开启 TUN 模式失败:', err);
-      alert(`开启 TUN 模式失败: ${err?.message || err}`);
+      showToast({
+        type: 'error',
+        title: '开启 TUN 模式失败',
+        message: String(err?.message || err),
+      });
     }
   };
 
@@ -597,6 +606,7 @@ export const App: React.FC = () => {
           </ErrorBoundary>
         </main>
         <ToastContainer />
+        <ConfirmDialogContainer />
 
         {/* 自动更新就绪全局弹窗 (后台静默下载完成后弹出询问用户是否立即安装) */}
         <Modal
@@ -620,7 +630,11 @@ export const App: React.FC = () => {
                 onClick={async () => {
                   const res = await window.nexlinkAPI?.updater?.installUpdate();
                   if (res && !res.success) {
-                    alert(res.error || '启动更新安装程序失败');
+                    showToast({
+                      type: 'error',
+                      title: '启动更新安装程序失败',
+                      message: res.error || '启动更新安装程序失败',
+                    });
                   }
                 }}
                 className="text-xs px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center gap-1.5"

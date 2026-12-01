@@ -4,6 +4,7 @@ import { Switch } from '../../components/common/Switch';
 import { SparklineChart } from '../../components/common/SparklineChart';
 import { Badge } from '../../components/common/Badge';
 import { CountryFlag } from '../../components/common/CountryFlag';
+import { showToast } from '../../components/common/Toast';
 import { getNodeCountry } from '../../../services/parser/country';
 import { useProxyStore } from '../../store/useProxyStore';
 import { useProfileStore } from '../../store/useProfileStore';
@@ -551,7 +552,11 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   // 测试关键服务延迟 (Google, ChatGPT, GitHub)
   const handleTestServices = async () => {
     if (!coreStatus.running) {
-      alert('代理核心未运行，请先启动代理核心再进行服务测速。');
+      showToast({
+        type: 'info',
+        title: '无法进行服务测速',
+        message: '代理核心未运行，请先启动代理核心再进行服务测速。',
+      });
       return;
     }
     setIsTestingServices(true);
@@ -594,10 +599,18 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
       if (window.nexlinkAPI?.system?.openConfigDir) {
         await window.nexlinkAPI.system.openConfigDir();
       } else {
-        alert('配置目录已定位至应用数据目录');
+        showToast({
+          type: 'info',
+          title: '配置目录',
+          message: '配置目录已定位至应用数据目录',
+        });
       }
     } catch (err: any) {
-      alert('打开配置目录失败: ' + (err?.message || err));
+      showToast({
+        type: 'error',
+        title: '打开配置目录失败',
+        message: String(err?.message || err),
+      });
     }
   };
 
@@ -613,9 +626,17 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
       } else if (systemProxy) {
         onToggleProxy?.();
       }
-      alert('已成功重置系统代理！网络设置已恢复直连状态。');
+      showToast({
+        type: 'success',
+        title: '系统代理已重置',
+        message: '已成功重置系统代理！网络设置已恢复直连状态。',
+      });
     } catch (err: any) {
-      alert('重置系统代理失败: ' + (err?.message || err));
+      showToast({
+        type: 'error',
+        title: '重置系统代理失败',
+        message: String(err?.message || err),
+      });
     } finally {
       setIsResettingProxy(false);
     }
@@ -624,32 +645,51 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   // 刷新配置与规则 (真实执行校验，杜绝空跑报喜)
   const handleRefreshConfig = async () => {
     if (!activeSub && !coreStatus.running) {
-      alert('当前未绑定活动订阅且代理核心未运行，无需刷新配置。');
+      showToast({
+        type: 'info',
+        title: '无需刷新配置',
+        message: '当前未绑定活动订阅且代理核心未运行，无需刷新配置。',
+      });
       return;
     }
 
     setIsRefreshingConfig(true);
     const messages: string[] = [];
+    let hasFailure = false;
+    let hasSuccess = false;
     try {
       if (activeSub && window.nexlinkAPI?.subscriptions) {
         const updateRes = await window.nexlinkAPI.subscriptions.update(activeSub.id);
         if (updateRes?.success) {
           messages.push('订阅配置已拉取最新');
+          hasSuccess = true;
         } else if (updateRes?.error) {
           messages.push(`订阅更新警告: ${updateRes.error}`);
+          hasFailure = true;
         }
       }
       if (coreStatus.running && window.nexlinkAPI?.core) {
         const restartRes = await window.nexlinkAPI.core.restart();
         if (restartRes?.success) {
           messages.push('代理内核规则已重载生效');
+          hasSuccess = true;
         } else if (restartRes?.error) {
           messages.push(`内核重载失败: ${restartRes.error}`);
+          hasFailure = true;
         }
       }
-      alert(messages.length > 0 ? messages.join('，') + '。' : '配置刷新完成。');
+      const summary = messages.length > 0 ? messages.join('，') + '。' : '配置刷新完成。';
+      showToast({
+        type: hasFailure && !hasSuccess ? 'error' : hasFailure ? 'info' : 'success',
+        title: hasFailure && !hasSuccess ? '配置刷新失败' : hasFailure ? '配置刷新完成（存在警告）' : '配置刷新完成',
+        message: summary,
+      });
     } catch (err: any) {
-      alert('刷新配置异常: ' + (err?.message || err));
+      showToast({
+        type: 'error',
+        title: '刷新配置异常',
+        message: String(err?.message || err),
+      });
     } finally {
       setIsRefreshingConfig(false);
     }
@@ -664,26 +704,62 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         const res = await (window.nexlinkAPI.system as any).flushDns();
         if (typeof res === 'object' && res !== null) {
           if (res.system && res.core) {
-            alert('已成功刷新 Windows 系统与代理核心 DNS 解析缓存！');
+            showToast({
+              type: 'success',
+              title: 'DNS 缓存已刷新',
+              message: '已成功刷新 Windows 系统与代理核心 DNS 解析缓存！',
+            });
           } else if (res.system && !coreStatus.running) {
-            alert('已成功刷新 Windows 系统 DNS 解析缓存（代理核心未运行）。');
+            showToast({
+              type: 'success',
+              title: 'DNS 缓存已刷新',
+              message: '已成功刷新 Windows 系统 DNS 解析缓存（代理核心未运行）。',
+            });
           } else if (res.system) {
-            alert('已刷新 Windows 系统 DNS 解析缓存（代理核心缓存刷新未响应）。');
+            showToast({
+              type: 'info',
+              title: 'DNS 缓存部分刷新',
+              message: '已刷新 Windows 系统 DNS 解析缓存（代理核心缓存刷新未响应）。',
+            });
           } else if (res.core) {
-            alert('代理核心 DNS 解析缓存已清理，但系统 DNS 刷新遇到权限或未知错误。');
+            showToast({
+              type: 'info',
+              title: 'DNS 缓存部分刷新',
+              message: '代理核心 DNS 解析缓存已清理，但系统 DNS 刷新遇到权限或未知错误。',
+            });
           } else {
-            alert('DNS 解析缓存刷新失败，请以管理员身份重试。');
+            showToast({
+              type: 'error',
+              title: 'DNS 缓存刷新失败',
+              message: 'DNS 解析缓存刷新失败，请以管理员身份重试。',
+            });
           }
         } else if (res === true) {
-          alert('DNS 解析缓存刷新完成。');
+          showToast({
+            type: 'success',
+            title: 'DNS 缓存已刷新',
+            message: 'DNS 解析缓存刷新完成。',
+          });
         } else {
-          alert('DNS 解析缓存刷新失败。');
+          showToast({
+            type: 'error',
+            title: 'DNS 缓存刷新失败',
+            message: 'DNS 解析缓存刷新失败。',
+          });
         }
       } else {
-        alert('系统 DNS 刷新接口不可用。');
+        showToast({
+          type: 'error',
+          title: '功能不可用',
+          message: '系统 DNS 刷新接口不可用。',
+        });
       }
     } catch (err: any) {
-      alert('DNS 缓存刷新失败: ' + (err?.message || err));
+      showToast({
+        type: 'error',
+        title: 'DNS 缓存刷新失败',
+        message: String(err?.message || err),
+      });
     } finally {
       setIsFlushingDns(false);
     }

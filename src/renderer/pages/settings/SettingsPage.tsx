@@ -3,6 +3,8 @@ import { Card } from '../../components/common/Card';
 import { Modal } from '../../components/common/Modal';
 import { Button } from '../../components/common/Button';
 import { Switch } from '../../components/common/Switch';
+import { showToast } from '../../components/common/Toast';
+import { confirmDialog } from '../../components/common/ConfirmDialog';
 import {
   Cpu,
   Laptop,
@@ -298,7 +300,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
   const handleClearAll = async () => {
     if (!window.nexlinkAPI?.system?.clearAllUwp) return;
-    if (!window.confirm('确定要清空所有 UWP 应用的回环豁免吗？所有 UWP 沙盒应用将恢复默认网络隔离。')) return;
+    const ok = await confirmDialog({
+      title: '清空 UWP 回环豁免',
+      message: '确定要清空所有 UWP 应用的回环豁免吗？所有 UWP 沙盒应用将恢复默认网络隔离。',
+      confirmText: '清空豁免',
+      danger: true,
+    });
+    if (!ok) return;
     setIsSavingUwp(true);
     try {
       const res = await window.nexlinkAPI.system.clearAllUwp();
@@ -398,7 +406,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
   const handleUninstallService = async () => {
     if (!window.nexlinkAPI?.system?.uninstallTunService) return;
-    if (!window.confirm('确定卸载虚拟网卡后台服务吗？卸载后普通权限下将无法直接启用 TUN 模式。')) return;
+    const ok = await confirmDialog({
+      title: '卸载虚拟网卡服务',
+      message: '确定卸载虚拟网卡后台服务吗？卸载后普通权限下将无法直接启用 TUN 模式。',
+      confirmText: '卸载服务',
+      danger: true,
+    });
+    if (!ok) return;
     setIsServiceBusy(true);
     setTunActionMsg(null);
     try {
@@ -1213,11 +1227,19 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 onChange={(e) => setMixedPort(Number(e.target.value))}
                 onBlur={() => {
                   if (mixedPort < 1 || mixedPort > 65535) {
-                    alert('端口号必须在 1 - 65535 之间');
+                    showToast({
+                      type: 'error',
+                      title: '端口无效',
+                      message: '端口号必须在 1 - 65535 之间',
+                    });
                     return;
                   }
                   if (mixedPort === apiPort) {
-                    alert(`端口冲突: 混合代理端口与控制端口不能相同 (${mixedPort})`);
+                    showToast({
+                      type: 'error',
+                      title: '端口冲突',
+                      message: `混合代理端口与控制端口不能相同 (${mixedPort})`,
+                    });
                     return;
                   }
                   handleUpdate({ mixedPort });
@@ -1238,11 +1260,19 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 onChange={(e) => setApiPort(Number(e.target.value))}
                 onBlur={() => {
                   if (apiPort < 1 || apiPort > 65535) {
-                    alert('端口号必须在 1 - 65535 之间');
+                    showToast({
+                      type: 'error',
+                      title: '端口无效',
+                      message: '端口号必须在 1 - 65535 之间',
+                    });
                     return;
                   }
                   if (apiPort === mixedPort) {
-                    alert(`端口冲突: 控制端口与混合代理端口不能相同 (${apiPort})`);
+                    showToast({
+                      type: 'error',
+                      title: '端口冲突',
+                      message: `控制端口与混合代理端口不能相同 (${apiPort})`,
+                    });
                     return;
                   }
                   handleUpdate({ apiPort });
