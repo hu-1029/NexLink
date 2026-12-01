@@ -50,7 +50,7 @@ AllowRootDirInstall true
     ${andIf} ${isForceRun}
       ${ifNot} ${Silent}
         HideWindow
-        !insertmacro StartApp
+        ${StdUtils.ExecShellAsUser} $0 "$launchLink" "open" "--updated"
         !insertmacro quitSuccess
       ${endIf}
     ${endIf}
