@@ -48,6 +48,7 @@ export const IPC_CHANNELS = {
   SUB_UPDATE: 'nexlink:sub:update',
   SUB_UPDATE_ALL: 'nexlink:sub:update-all',
   SUB_ADD: 'nexlink:sub:add',
+  SUB_EDIT: 'nexlink:sub:edit',
   SUB_DELETE: 'nexlink:sub:delete',
   SUB_TOGGLE: 'nexlink:sub:toggle',
 

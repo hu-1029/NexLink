@@ -212,8 +212,82 @@ describe('订阅生命周期管理 SubscriptionManager 单元测试', () => {
     }
   });
 
+  it('6. 编辑订阅名称、地址与自动更新周期时保留节点与选中状态，并立即重排定时器', async () => {
+    const editDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexlink_test_sub_edit_'));
+    const editStorage = new StorageManager(editDir);
+    const editManager = new SubscriptionManager(editStorage, mockMihomo);
+
+    const existingNodes = [
+      {
+        id: 'node-keep-1',
+        name: 'HK-01',
+        type: 'vless' as const,
+        server: 'hk.example.com',
+        port: 443,
+        subscriptionId: 'sub-edit-1',
+      },
+    ];
+    editStorage.saveNodes(existingNodes);
+    editStorage.saveState({ activeNodeId: 'node-keep-1', selectedNodeName: 'HK-01' });
+    editStorage.saveSubscriptions([
+      {
+        id: 'sub-edit-1',
+        name: '旧订阅名称',
+        type: 'remote',
+        url: 'https://old.example.com/sub',
+        nodeCount: 1,
+        updatedAt: '2026-12-01 08:00',
+        lastUpdateAt: Date.now() - 2 * 60 * 60 * 1000, // 2 小时前
+        status: 'ok',
+        enabled: true,
+        nodes: existingNodes,
+        autoUpdateInterval: 1440,
+      },
+    ]);
+
+    try {
+      const updated = await editManager.editSubscription({
+        id: 'sub-edit-1',
+        name: '新订阅名称',
+        url: 'https://new.example.com/sub',
+        autoUpdateInterval: 360,
+      });
+
+      assert.strictEqual(updated.name, '新订阅名称');
+      assert.strictEqual(updated.url, 'https://new.example.com/sub');
+      assert.strictEqual(updated.autoUpdateInterval, 360);
+      assert.strictEqual(editStorage.getNodes().length, 1);
+      assert.strictEqual(editStorage.getState().activeNodeId, 'node-keep-1');
+
+      // 验证开启调度器后修改为更短已到期周期能立即触发 checkScheduledUpdates（且不破坏 30 分钟失败退避）
+      let checkCount = 0;
+      const origCheck = editManager.checkScheduledUpdates.bind(editManager);
+      editManager.checkScheduledUpdates = async () => {
+        checkCount++;
+      };
+      editManager.startScheduler();
+      await editManager.editSubscription({
+        id: 'sub-edit-1',
+        name: '新订阅名称',
+        url: 'https://new.example.com/sub',
+        autoUpdateInterval: 30, // 2 小时前更新过，30 分钟已到期应立即触发检查
+      });
+      assert.strictEqual(checkCount, 1);
+      editManager.checkScheduledUpdates = origCheck;
+      editManager.stopScheduler();
+
+      await assert.rejects(
+        () => editManager.editSubscription({ id: 'missing-id', name: 'nope' }),
+        /未找到 ID/
+      );
+    } finally {
+      editManager.stopScheduler();
+      fs.rmSync(editDir, { recursive: true, force: true });
+    }
+  });
+
   // 测试完成清理
-  it('6. 清理测试产生的临时文件', () => {
+  it('7. 清理测试产生的临时文件', () => {
     try {
       fs.rmSync(testDir, { recursive: true, force: true });
     } catch {

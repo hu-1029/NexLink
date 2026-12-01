@@ -146,6 +146,12 @@ export const nexlinkAPI = {
       ipcRenderer.invoke(IPC_CHANNELS.SUB_UPDATE, id),
     updateAll: (): Promise<boolean> => ipcRenderer.invoke(IPC_CHANNELS.SUB_UPDATE_ALL),
     add: (sub: any): Promise<ProfileItem> => ipcRenderer.invoke(IPC_CHANNELS.SUB_ADD, sub),
+    edit: (payload: {
+      id: string;
+      name: string;
+      url?: string;
+      autoUpdateInterval?: number;
+    }): Promise<ProfileItem> => ipcRenderer.invoke(IPC_CHANNELS.SUB_EDIT, payload),
     delete: (id: string): Promise<boolean> => ipcRenderer.invoke(IPC_CHANNELS.SUB_DELETE, id),
     toggle: (id: string): Promise<boolean> => ipcRenderer.invoke(IPC_CHANNELS.SUB_TOGGLE, id),
   },

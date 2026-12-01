@@ -13,6 +13,12 @@ interface ProfileStore {
   updateSubscription: (id: string) => Promise<void>;
   updateAllSubscriptions: () => Promise<void>;
   addSubscription: (sub: Omit<ProfileItem, 'id' | 'updatedAt' | 'status' | 'nodeCount'>) => Promise<string>;
+  editSubscription: (payload: {
+    id: string;
+    name: string;
+    url?: string;
+    autoUpdateInterval?: number;
+  }) => Promise<ProfileItem | null>;
   deleteSubscription: (id: string) => Promise<void>;
 }
 
@@ -118,6 +124,29 @@ export const useProfileStore = create<ProfileStore>((set, get) => ({
       subscriptions: [item, ...state.subscriptions],
     }));
     return id;
+  },
+
+  editSubscription: async (payload) => {
+    if (window.nexlinkAPI?.subscriptions?.edit) {
+      return await window.nexlinkAPI.subscriptions.edit(payload);
+    }
+
+    let updatedItem: ProfileItem | null = null;
+    set((state) => ({
+      subscriptions: state.subscriptions.map((s) => {
+        if (s.id !== payload.id) return s;
+        updatedItem = {
+          ...s,
+          name: payload.name,
+          ...(s.type === 'remote' && payload.url !== undefined ? { url: payload.url } : {}),
+          ...(s.type === 'remote' && payload.autoUpdateInterval !== undefined
+            ? { autoUpdateInterval: payload.autoUpdateInterval }
+            : {}),
+        };
+        return updatedItem;
+      }),
+    }));
+    return updatedItem;
   },
 
   deleteSubscription: async (id) => {

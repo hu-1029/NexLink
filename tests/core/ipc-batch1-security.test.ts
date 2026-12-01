@@ -7,6 +7,7 @@ import {
   registerIpcHandlers,
   resolveCoreLifecyclePayload,
   sanitizeAndValidateSubAddPayload,
+  sanitizeAndValidateSubEditPayload,
 } from '../../src/main/ipc/index';
 import { DEFAULT_SETTINGS, storageManager } from '../../src/main/storage/store';
 import { IPC_CHANNELS } from '../../src/shared/ipc-events';
@@ -187,5 +188,146 @@ describe('Batch 1 IPC 边界与本地订阅沙箱安全防回归测试', () => {
     const defaulted = resolveCoreLifecyclePayload(undefined, DEFAULT_SETTINGS, [], { selectedNodeName: 'Auto' });
     assert.strictEqual(defaulted.selectedNodeName, 'Auto');
     assert.strictEqual(defaulted.settings.mixedPort, DEFAULT_SETTINGS.mixedPort);
+  });
+
+  it('4. sanitizeAndValidateSubEditPayload & SUB_EDIT IPC: 校验订阅 ID、名称长度、URL 协议与更新周期范围', async () => {
+    const existingSubs = [
+      {
+        id: 'sub-remote-1',
+        name: '原有远程订阅',
+        type: 'remote' as const,
+        url: 'https://example.com/sub',
+        nodeCount: 2,
+        updatedAt: '2026-12-01 10:00',
+        status: 'ok' as const,
+        autoUpdateInterval: 1440,
+      },
+      {
+        id: 'sub-local-1',
+        name: '原有本地订阅',
+        type: 'local' as const,
+        filePath: 'C:\\mock\\local.txt',
+        nodeCount: 1,
+        updatedAt: '2026-12-01 10:00',
+        status: 'ok' as const,
+      },
+    ];
+
+    assert.throws(
+      () => sanitizeAndValidateSubEditPayload({ id: 'missing', name: 'x' }, existingSubs),
+      /未找到 ID/
+    );
+    assert.throws(
+      () => sanitizeAndValidateSubEditPayload({ id: 'sub-remote-1', name: '   ' }, existingSubs),
+      /订阅名称不能为空/
+    );
+    assert.throws(
+      () =>
+        sanitizeAndValidateSubEditPayload(
+          { id: 'sub-remote-1', name: 'a'.repeat(101), url: 'https://example.com/sub', autoUpdateInterval: 360 },
+          existingSubs
+        ),
+      /长度不能超过/
+    );
+    assert.throws(
+      () =>
+        sanitizeAndValidateSubEditPayload(
+          { id: 'sub-remote-1', name: 'test', url: 'file:///C:/Windows/win.ini', autoUpdateInterval: 360 },
+          existingSubs
+        ),
+      /http:\/\/ 或 https:\/\//
+    );
+    assert.throws(
+      () =>
+        sanitizeAndValidateSubEditPayload(
+          { id: 'sub-remote-1', name: 'test', url: 'https://example.com/sub', autoUpdateInterval: 15 },
+          existingSubs
+        ),
+      /自动更新周期/
+    );
+    assert.throws(
+      () =>
+        sanitizeAndValidateSubEditPayload(
+          { id: 'sub-remote-1', name: 'test', url: 'https://example.com/sub', autoUpdateInterval: 360.5 },
+          existingSubs
+        ),
+      /整数/
+    );
+    assert.throws(
+      () =>
+        sanitizeAndValidateSubEditPayload(
+          { id: 'sub-remote-1', name: 'test', url: 'https://example.com/sub', autoUpdateInterval: 99999 },
+          existingSubs
+        ),
+      /自动更新周期/
+    );
+    assert.throws(
+      () =>
+        sanitizeAndValidateSubEditPayload(
+          { id: 'sub-local-1', name: 'local-new', url: 'https://evil.example/sub' },
+          existingSubs
+        ),
+      /本地订阅不允许设置远程 url/
+    );
+    assert.throws(
+      () =>
+        sanitizeAndValidateSubEditPayload(
+          { id: 'sub-local-1', name: 'local-new', autoUpdateInterval: 360 },
+          existingSubs
+        ),
+      /本地订阅不支持设置自动更新周期/
+    );
+
+    const validRemote = sanitizeAndValidateSubEditPayload(
+      {
+        id: 'sub-remote-1',
+        name: '  新名称  ',
+        url: ' https://new.example.com/sub?token=1 ',
+        autoUpdateInterval: 720,
+      },
+      existingSubs
+    );
+    assert.deepStrictEqual(validRemote, {
+      id: 'sub-remote-1',
+      name: '新名称',
+      url: 'https://new.example.com/sub?token=1',
+      autoUpdateInterval: 720,
+    });
+
+    const validZero = sanitizeAndValidateSubEditPayload(
+      { id: 'sub-remote-1', name: '关闭自动更新', autoUpdateInterval: 0 },
+      existingSubs
+    );
+    assert.strictEqual(validZero.autoUpdateInterval, 0);
+
+    // 验证实际注册的 SUB_EDIT IPC 通道也会拦截非法入参
+    const handlers = new Map<string, (event: any, ...args: any[]) => any>();
+    const mockIpcMain = {
+      removeHandler: (channel: string) => {
+        handlers.delete(channel);
+      },
+      handle: (channel: string, listener: (event: any, ...args: any[]) => any) => {
+        handlers.set(channel, listener);
+      },
+    };
+    const mockWindow = {
+      isDestroyed: () => true,
+      webContents: { send: () => {} },
+    } as any;
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexlink_ipc_sub_edit_'));
+    const prevBaseDir = storageManager.getBaseDir();
+    storageManager.initialize(baseDir);
+    try {
+      registerIpcHandlers(mockWindow, { ipcMainInstance: mockIpcMain });
+      const subEditHandler = handlers.get(IPC_CHANNELS.SUB_EDIT);
+      assert.ok(subEditHandler);
+      await assert.rejects(
+        () => subEditHandler({}, { id: 'non-existent', name: 'test' }),
+        /未找到 ID/
+      );
+    } finally {
+      if (prevBaseDir) storageManager.initialize(prevBaseDir);
+      fs.rmSync(baseDir, { recursive: true, force: true });
+    }
   });
 });

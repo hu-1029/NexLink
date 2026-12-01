@@ -14,6 +14,8 @@ import { MihomoProcessManager, mihomoManager } from '../core/mihomo-process';
 
 export class SubscriptionManager {
   private timer: NodeJS.Timeout | null = null;
+  private nextDueTimer: NodeJS.Timeout | null = null;
+  private schedulerRunning = false;
   private isCheckingScheduled = false;
   private inFlightUpdates = new Map<string, Promise<{ success: boolean; error?: string }>>();
   private syncInFlightPromise: Promise<ProxyNode[]> | null = null;
@@ -34,22 +36,102 @@ export class SubscriptionManager {
     this.onDataChangedCallback = callback;
   }
 
+  private getNextScheduledDelayMs(now: number = Date.now()): number | null {
+    const subs = this.storage.getSubscriptions();
+    let minDelay: number | null = null;
+
+    for (const sub of subs) {
+      if (!sub.enabled || sub.type === 'local' || !sub.autoUpdateInterval || sub.autoUpdateInterval <= 0) {
+        continue;
+      }
+
+      if (sub.status === 'error' && sub.lastCheckAt) {
+        const retryDelay = Math.max(0, sub.lastCheckAt + 30 * 60 * 1000 - now);
+        minDelay = minDelay === null ? retryDelay : Math.min(minDelay, retryDelay);
+        continue;
+      }
+
+      let lastTs = sub.lastUpdateAt || 0;
+      if (!lastTs && sub.updatedAt && sub.updatedAt !== '从未更新') {
+        const parsed = new Date(sub.updatedAt).getTime();
+        if (!isNaN(parsed)) {
+          lastTs = parsed;
+        }
+      }
+
+      const intervalMs = sub.autoUpdateInterval * 60 * 1000;
+      const dueIn = Math.max(0, lastTs + intervalMs - now);
+      minDelay = minDelay === null ? dueIn : Math.min(minDelay, dueIn);
+    }
+
+    return minDelay;
+  }
+
+  private armNextDueTimer(minDelayFloorMs: number = 0): void {
+    if (this.nextDueTimer) {
+      clearTimeout(this.nextDueTimer);
+      this.nextDueTimer = null;
+    }
+    if (!this.schedulerRunning) return;
+
+    const rawDelay = this.getNextScheduledDelayMs();
+    if (rawDelay === null) return;
+
+    const clampedDelay = Math.min(Math.max(rawDelay, minDelayFloorMs), 24 * 60 * 60 * 1000);
+    this.nextDueTimer = setTimeout(() => {
+      this.nextDueTimer = null;
+      this.checkScheduledUpdates().catch((err) => {
+        console.warn('[SubscriptionScheduler] 定时更新检查异常:', err.message);
+      });
+    }, clampedDelay);
+  }
+
   /**
-   * 初始化定时自动更新轮询调度 (默认每 5 分钟检查一次是否有订阅达到更新周期)
+   * 立即重置并按最新订阅周期重排定时器（无需重启软件）
    */
-  public startScheduler(): void {
+  public rescheduleScheduler(triggerImmediateIfDue: boolean = false): void {
+    if (!this.schedulerRunning) return;
     if (this.timer) clearInterval(this.timer);
     this.timer = setInterval(() => {
       this.checkScheduledUpdates().catch((err) => {
         console.warn('[SubscriptionScheduler] 定时更新检查异常:', err.message);
       });
     }, 5 * 60 * 1000);
+
+    if (triggerImmediateIfDue) {
+      const nextDelay = this.getNextScheduledDelayMs();
+      if (nextDelay !== null && nextDelay <= 0) {
+        if (this.nextDueTimer) {
+          clearTimeout(this.nextDueTimer);
+          this.nextDueTimer = null;
+        }
+        this.checkScheduledUpdates().catch((err) => {
+          console.warn('[SubscriptionScheduler] 立即触发定时更新检查异常:', err.message);
+        });
+        return;
+      }
+    }
+
+    this.armNextDueTimer(1000);
+  }
+
+  /**
+   * 初始化定时自动更新轮询调度 (默认每 5 分钟检查一次，并精确对齐最早到期订阅时间)
+   */
+  public startScheduler(): void {
+    this.schedulerRunning = true;
+    this.rescheduleScheduler(false);
   }
 
   public stopScheduler(): void {
+    this.schedulerRunning = false;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+    if (this.nextDueTimer) {
+      clearTimeout(this.nextDueTimer);
+      this.nextDueTimer = null;
     }
   }
 
@@ -64,7 +146,7 @@ export class SubscriptionManager {
     const now = Date.now();
 
     for (const sub of subs) {
-      if (!sub.enabled || !sub.autoUpdateInterval || sub.autoUpdateInterval <= 0) {
+      if (!sub.enabled || sub.type === 'local' || !sub.autoUpdateInterval || sub.autoUpdateInterval <= 0) {
         continue;
       }
 
@@ -93,6 +175,9 @@ export class SubscriptionManager {
     }
     } finally {
       this.isCheckingScheduled = false;
+      if (this.schedulerRunning) {
+        this.armNextDueTimer(1000);
+      }
     }
   }
 
@@ -221,7 +306,50 @@ export class SubscriptionManager {
     await this.updateSubscription(id);
 
     const updated = this.storage.getSubscriptions().find((s) => s.id === id);
+    this.rescheduleScheduler(false);
     return updated || newSub;
+  }
+
+  /**
+   * 编辑订阅名称、地址与自动更新周期（立即同步定时器，保留既有节点与激活状态）
+   */
+  public async editSubscription(payload: {
+    id: string;
+    name: string;
+    url?: string;
+    autoUpdateInterval?: number;
+  }): Promise<ProfileItem> {
+    const subs = this.storage.getSubscriptions();
+    const idx = subs.findIndex((s) => s.id === payload.id);
+    if (idx === -1) {
+      throw new Error(`未找到 ID 为 ${payload.id} 的订阅配置`);
+    }
+
+    const current = subs[idx];
+    const nextSub: ProfileItem = {
+      ...current,
+      name: payload.name,
+    };
+
+    if (current.type === 'remote') {
+      if (payload.url !== undefined) {
+        nextSub.url = payload.url;
+      }
+      if (payload.autoUpdateInterval !== undefined) {
+        nextSub.autoUpdateInterval = payload.autoUpdateInterval;
+      }
+    }
+
+    const updatedList = [...subs];
+    updatedList[idx] = nextSub;
+    this.storage.saveSubscriptions(updatedList);
+    this.onDataChangedCallback?.();
+
+    if (current.type === 'remote' && payload.autoUpdateInterval !== undefined) {
+      this.rescheduleScheduler(true);
+    }
+
+    return nextSub;
   }
 
   /**
@@ -253,6 +381,7 @@ export class SubscriptionManager {
     this.storage.saveSubscriptions(remaining);
 
     await this.reaggregateAndSyncCore();
+    this.rescheduleScheduler(false);
     this.onDataChangedCallback?.();
   }
 
@@ -265,6 +394,7 @@ export class SubscriptionManager {
     );
     this.storage.saveSubscriptions(subs);
     await this.reaggregateAndSyncCore();
+    this.rescheduleScheduler(false);
     this.onDataChangedCallback?.();
   }
 

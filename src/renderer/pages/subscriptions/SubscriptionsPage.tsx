@@ -14,6 +14,7 @@ import {
   Clock,
   Clipboard,
   Copy,
+  Edit3,
   ExternalLink,
   Layers,
   Plus,
@@ -22,6 +23,35 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
+import type { ProfileItem } from '../../../shared/types';
+
+const DEFAULT_AUTO_UPDATE_MINUTES = 1440;
+
+const AUTO_UPDATE_OPTIONS: Array<{ label: string; minutes: number }> = [
+  { label: '关闭', minutes: 0 },
+  { label: '6 小时', minutes: 360 },
+  { label: '12 小时', minutes: 720 },
+  { label: '24 小时', minutes: 1440 },
+  { label: '48 小时', minutes: 2880 },
+  { label: '7 天', minutes: 10080 },
+];
+
+function formatAutoUpdateInterval(minutes?: number): string {
+  if (!minutes || minutes <= 0) return '关闭';
+  if (minutes === 10080) return '每 7 天';
+  if (minutes % 60 === 0) return `每 ${minutes / 60} 小时`;
+  return `每 ${minutes} 分钟`;
+}
+
+function isValidHttpUrl(raw: string): boolean {
+  if (!/^https?:\/\//i.test(raw)) return false;
+  try {
+    const parsed = new URL(raw);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
 
 export const SubscriptionsPage: React.FC = () => {
   const {
@@ -32,6 +62,7 @@ export const SubscriptionsPage: React.FC = () => {
     updateSubscription,
     updateAllSubscriptions,
     addSubscription,
+    editSubscription,
     deleteSubscription,
     isUpdatingAll,
   } = useProfileStore();
@@ -39,12 +70,20 @@ export const SubscriptionsPage: React.FC = () => {
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [newSubName, setNewSubName] = useState('');
   const [newSubUrl, setNewSubUrl] = useState('');
+  const [newSubInterval, setNewSubInterval] = useState<number>(DEFAULT_AUTO_UPDATE_MINUTES);
   const [detectedSummary, setDetectedSummary] = useState<{
     type: 'remote' | 'nodes' | 'file' | 'unknown';
     count: number;
     protocolText?: string;
     suggestion?: string;
   } | null>(null);
+
+  // 编辑订阅弹窗状态
+  const [editingSub, setEditingSub] = useState<ProfileItem | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editUrl, setEditUrl] = useState('');
+  const [editInterval, setEditInterval] = useState<number>(0);
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
 
   const handleUrlChange = (val: string) => {
     setNewSubUrl(val);
@@ -139,13 +178,33 @@ export const SubscriptionsPage: React.FC = () => {
     const trimmedUrl = newSubUrl.trim();
     if (!trimmedUrl) return;
 
-    const isHttp = trimmedUrl.startsWith('http://') || trimmedUrl.startsWith('https://');
+    const isHttp = /^https?:\/\//i.test(trimmedUrl);
+    if (isHttp && !isValidHttpUrl(trimmedUrl)) {
+      showToast({
+        type: 'error',
+        title: '订阅地址无效',
+        message: '请输入合法的 http:// 或 https:// 订阅地址',
+      });
+      return;
+    }
+
     const isPath = /^[a-zA-Z]:\\|^\\\\/.test(trimmedUrl);
-    const finalName = newSubName.trim() || detectedSummary?.suggestion || '自定义订阅源';
+    const rawName = newSubName.trim() || detectedSummary?.suggestion || '自定义订阅源';
+    if (newSubName.trim().length > 100) {
+      showToast({
+        type: 'error',
+        title: '名称过长',
+        message: '订阅名称长度不能超过 100 个字符',
+      });
+      return;
+    }
+    const finalName = rawName.slice(0, 100);
+    const intervalToSave = isHttp ? newSubInterval : undefined;
 
     // 立即关闭弹窗并清空表单，避免阻塞等待远程订阅下载与核心热重载导致界面卡顿
     setNewSubName('');
     setNewSubUrl('');
+    setNewSubInterval(DEFAULT_AUTO_UPDATE_MINUTES);
     setDetectedSummary(null);
     setIsAddModalOpen(false);
 
@@ -156,6 +215,7 @@ export const SubscriptionsPage: React.FC = () => {
       url: isHttp ? trimmedUrl : undefined,
       filePath: isPath ? trimmedUrl : undefined,
       rawContent: !isHttp && !isPath ? trimmedUrl : undefined,
+      ...(intervalToSave !== undefined ? { autoUpdateInterval: intervalToSave } : {}),
     }).catch((err: any) => {
       console.error('添加订阅失败:', err);
       showToast({
@@ -164,6 +224,91 @@ export const SubscriptionsPage: React.FC = () => {
         message: err?.message || '请检查链接或网络连接',
       });
     });
+  };
+
+  const handleOpenEditModal = (sub: ProfileItem) => {
+    setEditingSub(sub);
+    setEditName(sub.name);
+    setEditUrl(sub.url || '');
+    setEditInterval(sub.autoUpdateInterval && sub.autoUpdateInterval > 0 ? sub.autoUpdateInterval : 0);
+  };
+
+  const handleEditSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingSub || isSavingEdit) return;
+
+    const trimmedName = editName.trim();
+    if (!trimmedName) {
+      showToast({
+        type: 'error',
+        title: '名称不能为空',
+        message: '请输入订阅名称',
+      });
+      return;
+    }
+    if (trimmedName.length > 100) {
+      showToast({
+        type: 'error',
+        title: '名称过长',
+        message: '订阅名称长度不能超过 100 个字符',
+      });
+      return;
+    }
+
+    const isRemote = editingSub.type === 'remote';
+    const trimmedUrl = editUrl.trim();
+    if (isRemote && !isValidHttpUrl(trimmedUrl)) {
+      showToast({
+        type: 'error',
+        title: '订阅地址无效',
+        message: '远程订阅仅支持合法的 http:// 或 https:// 地址',
+      });
+      return;
+    }
+
+    const urlChanged = isRemote && trimmedUrl !== (editingSub.url || '').trim();
+    const targetSubId = editingSub.id;
+
+    setIsSavingEdit(true);
+    try {
+      await editSubscription({
+        id: targetSubId,
+        name: trimmedName,
+        ...(isRemote
+          ? {
+              url: trimmedUrl,
+              autoUpdateInterval: editInterval,
+            }
+          : {}),
+      });
+
+      setEditingSub(null);
+      showToast({
+        type: 'success',
+        title: '订阅已更新',
+        message: '订阅设置已保存并生效',
+      });
+
+      if (urlChanged) {
+        const shouldRefresh = await confirmDialog({
+          title: '订阅地址已更新',
+          message: `订阅「${trimmedName}」的地址已修改，是否立即从新地址拉取节点？`,
+          confirmText: '立即刷新',
+          cancelText: '稍后刷新',
+        });
+        if (shouldRefresh) {
+          void updateSubscription(targetSubId);
+        }
+      }
+    } catch (err: any) {
+      showToast({
+        type: 'error',
+        title: '保存订阅失败',
+        message: err?.message || '请检查订阅参数后重试',
+      });
+    } finally {
+      setIsSavingEdit(false);
+    }
   };
 
   const handleCopyUrl = (url?: string) => {
@@ -395,7 +540,7 @@ export const SubscriptionsPage: React.FC = () => {
                     </div>
 
                     {/* 最后更新时间 */}
-                    <div className="flex items-center justify-between py-2">
+                    <div className={`flex items-center justify-between ${sub.type === 'remote' ? 'py-2' : 'pt-2'}`}>
                       <span className="text-slate-400 font-sans flex items-center gap-1.5">
                         <Clock className="w-3.5 h-3.5 text-slate-400" />
                         最后更新时间
@@ -405,16 +550,18 @@ export const SubscriptionsPage: React.FC = () => {
                       </span>
                     </div>
 
-                    {/* 自动更新策略 */}
-                    <div className="flex items-center justify-between pt-2">
-                      <span className="text-slate-400 font-sans flex items-center gap-1.5">
-                        <RefreshCw className="w-3.5 h-3.5 text-slate-400" />
-                        自动更新策略
-                      </span>
-                      <span className="text-slate-700 dark:text-slate-300">
-                        {sub.autoUpdateInterval ? `每 ${sub.autoUpdateInterval / 60} 小时` : '手动刷新'}
-                      </span>
-                    </div>
+                    {/* 自动更新策略（仅远程订阅展示） */}
+                    {sub.type === 'remote' && (
+                      <div className="flex items-center justify-between pt-2">
+                        <span className="text-slate-400 font-sans flex items-center gap-1.5">
+                          <RefreshCw className="w-3.5 h-3.5 text-slate-400" />
+                          自动更新策略
+                        </span>
+                        <span className="text-slate-700 dark:text-slate-300">
+                          {formatAutoUpdateInterval(sub.autoUpdateInterval)}
+                        </span>
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -450,6 +597,16 @@ export const SubscriptionsPage: React.FC = () => {
                       className="h-[30px] px-2.5 text-xs rounded-xl"
                     >
                       复制
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => handleOpenEditModal(sub)}
+                      icon={<Edit3 className="w-3.5 h-3.5" />}
+                      title="编辑订阅名称、地址与自动更新周期"
+                      className="h-[30px] px-2.5 text-xs rounded-xl"
+                    >
+                      编辑
                     </Button>
                   </div>
 
@@ -511,6 +668,7 @@ export const SubscriptionsPage: React.FC = () => {
         isOpen={isAddModalOpen}
         onClose={() => {
           setIsAddModalOpen(false);
+          setNewSubInterval(DEFAULT_AUTO_UPDATE_MINUTES);
           setDetectedSummary(null);
         }}
         title="添加订阅源或直接导入节点"
@@ -521,6 +679,7 @@ export const SubscriptionsPage: React.FC = () => {
               size="md"
               onClick={() => {
                 setIsAddModalOpen(false);
+                setNewSubInterval(DEFAULT_AUTO_UPDATE_MINUTES);
                 setDetectedSummary(null);
               }}
             >
@@ -603,13 +762,130 @@ export const SubscriptionsPage: React.FC = () => {
             </label>
             <input
               type="text"
+              maxLength={100}
               placeholder={detectedSummary?.suggestion || '例如：专线 VIP 订阅'}
               value={newSubName}
               onChange={(e) => setNewSubName(e.target.value)}
               className="w-full px-4 py-2.5 rounded-2xl bg-slate-50 dark:bg-white/5 border border-slate-200/60 dark:border-white/10 text-slate-900 dark:text-slate-100 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/30"
             />
           </div>
+
+          {detectedSummary?.type !== 'nodes' && detectedSummary?.type !== 'file' && (
+            <div>
+              <label className="block text-slate-700 dark:text-slate-300 font-bold text-xs mb-1.5">
+                自动更新周期
+              </label>
+              <select
+                value={newSubInterval}
+                onChange={(e) => setNewSubInterval(Number(e.target.value))}
+                className="w-full px-4 py-2.5 rounded-2xl bg-slate-50 dark:bg-white/5 border border-slate-200/60 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500/30 cursor-pointer"
+              >
+                {AUTO_UPDATE_OPTIONS.map((opt) => (
+                  <option key={opt.minutes} value={opt.minutes} className="bg-white dark:bg-[#181c26]">
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
         </form>
+      </Modal>
+
+      {/* 编辑订阅弹窗 */}
+      <Modal
+        isOpen={Boolean(editingSub)}
+        onClose={() => {
+          if (!isSavingEdit) setEditingSub(null);
+        }}
+        title="编辑订阅源"
+        footer={
+          <>
+            <Button
+              variant="outline"
+              size="md"
+              disabled={isSavingEdit}
+              onClick={() => setEditingSub(null)}
+            >
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              size="md"
+              loading={isSavingEdit}
+              onClick={handleEditSubmit}
+            >
+              保存修改
+            </Button>
+          </>
+        }
+      >
+        {editingSub && (
+          <form onSubmit={handleEditSubmit} className="flex flex-col gap-4 text-xs">
+            <div>
+              <label className="block text-slate-700 dark:text-slate-300 font-bold text-xs mb-1.5">
+                订阅名称
+              </label>
+              <input
+                type="text"
+                maxLength={100}
+                value={editName}
+                onChange={(e) => setEditName(e.target.value)}
+                placeholder="请输入订阅显示名称"
+                className="w-full px-4 py-2.5 rounded-2xl bg-slate-50 dark:bg-white/5 border border-slate-200/60 dark:border-white/10 text-slate-900 dark:text-slate-100 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+                required
+              />
+            </div>
+
+            {editingSub.type === 'remote' ? (
+              <>
+                <div>
+                  <label className="block text-slate-700 dark:text-slate-300 font-bold text-xs mb-1.5">
+                    订阅地址 (仅支持 http / https)
+                  </label>
+                  <input
+                    type="url"
+                    value={editUrl}
+                    onChange={(e) => setEditUrl(e.target.value)}
+                    placeholder="https://example.com/sub"
+                    className="w-full px-4 py-2.5 rounded-2xl bg-slate-50 dark:bg-white/5 border border-slate-200/60 dark:border-white/10 text-slate-900 dark:text-slate-100 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/30 font-mono text-xs"
+                    required
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-slate-700 dark:text-slate-300 font-bold text-xs mb-1.5">
+                    自动更新周期
+                  </label>
+                  <select
+                    value={editInterval}
+                    onChange={(e) => setEditInterval(Number(e.target.value))}
+                    className="w-full px-4 py-2.5 rounded-2xl bg-slate-50 dark:bg-white/5 border border-slate-200/60 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500/30 cursor-pointer"
+                  >
+                    {AUTO_UPDATE_OPTIONS.map((opt) => (
+                      <option key={opt.minutes} value={opt.minutes} className="bg-white dark:bg-[#181c26]">
+                        {opt.label}
+                      </option>
+                    ))}
+                    {editInterval > 0 && !AUTO_UPDATE_OPTIONS.some((opt) => opt.minutes === editInterval) && (
+                      <option value={editInterval} className="bg-white dark:bg-[#181c26]">
+                        当前自定义 ({editInterval} 分钟)
+                      </option>
+                    )}
+                  </select>
+                </div>
+              </>
+            ) : (
+              <div>
+                <label className="block text-slate-700 dark:text-slate-300 font-bold text-xs mb-1.5">
+                  本地来源
+                </label>
+                <div className="px-4 py-2.5 rounded-2xl bg-slate-100/80 dark:bg-white/[0.03] border border-slate-200/60 dark:border-white/10 text-slate-500 dark:text-slate-400 font-mono text-xs break-all">
+                  {editingSub.filePath || '本地导入节点内容'}
+                </div>
+              </div>
+            )}
+          </form>
+        )}
       </Modal>
     </div>
   );

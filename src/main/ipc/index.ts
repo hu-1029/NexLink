@@ -4,6 +4,7 @@ import type {
   AppInfo,
   AppSettings,
   CoreStatus,
+  ProfileItem,
   ProxyNode,
   SystemProxyConfig,
   TrafficPeriodSummary,
@@ -129,6 +130,66 @@ export function resolveCoreLifecyclePayload(
   return { nodes, settings, selectedNodeName };
 }
 
+export const SUB_NAME_MAX_LENGTH = 100;
+export const SUB_URL_MAX_LENGTH = 4096;
+export const SUB_AUTO_UPDATE_MIN_MINUTES = 30;
+export const SUB_AUTO_UPDATE_MAX_MINUTES = 43200; // 上限 30 天
+
+function validateSubName(name: unknown): string {
+  if (typeof name !== 'string') {
+    throw new Error('订阅名称必须为字符串');
+  }
+  const trimmed = name.trim();
+  if (!trimmed) {
+    throw new Error('订阅名称不能为空');
+  }
+  if (trimmed.length > SUB_NAME_MAX_LENGTH) {
+    throw new Error(`订阅名称长度不能超过 ${SUB_NAME_MAX_LENGTH} 个字符`);
+  }
+  return trimmed;
+}
+
+function validateSubAutoUpdateInterval(interval: unknown): number | undefined {
+  if (interval === undefined || interval === null) {
+    return undefined;
+  }
+  if (typeof interval !== 'number' || !Number.isFinite(interval) || !Number.isInteger(interval)) {
+    throw new Error('自动更新周期必须为整数（分钟）');
+  }
+  if (interval === 0) {
+    return 0;
+  }
+  if (interval < SUB_AUTO_UPDATE_MIN_MINUTES || interval > SUB_AUTO_UPDATE_MAX_MINUTES) {
+    throw new Error(
+      `自动更新周期必须为 0（关闭）或 ${SUB_AUTO_UPDATE_MIN_MINUTES} - ${SUB_AUTO_UPDATE_MAX_MINUTES} 分钟之间的整数`
+    );
+  }
+  return interval;
+}
+
+function validateRemoteSubUrl(url: unknown): string {
+  if (typeof url !== 'string') {
+    throw new Error('远程订阅地址必须为字符串');
+  }
+  const urlStr = url.trim();
+  if (!urlStr || urlStr.length > SUB_URL_MAX_LENGTH) {
+    throw new Error(`远程订阅地址不能为空且长度不能超过 ${SUB_URL_MAX_LENGTH} 个字符`);
+  }
+  if (!/^https?:\/\//i.test(urlStr)) {
+    throw new Error('远程订阅必须提供有效的 http:// 或 https:// 地址');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(urlStr);
+  } catch {
+    throw new Error('远程订阅地址格式无效，请检查 http:// 或 https:// 链接');
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+    throw new Error('远程订阅必须提供有效的 http:// 或 https:// 地址');
+  }
+  return urlStr;
+}
+
 /**
  * 校验并清洗 SUB_ADD 入参：严禁本地订阅经 url 读取文件，并强制通过 realpathSync 锁定在 profiles/ 目录内
  */
@@ -172,6 +233,12 @@ export function sanitizeAndValidateSubAddPayload(subData: unknown, baseDir: stri
     if (safeSubData.rawContent !== undefined && typeof safeSubData.rawContent !== 'string') {
       throw new Error('无效的本地订阅 rawContent 参数');
     }
+
+    const interval = validateSubAutoUpdateInterval(safeSubData.autoUpdateInterval);
+    if (interval !== undefined && interval !== 0) {
+      throw new Error('本地订阅不支持设置自动更新周期');
+    }
+    delete safeSubData.autoUpdateInterval;
   } else {
     if (
       safeSubData.filePath !== undefined &&
@@ -182,14 +249,76 @@ export function sanitizeAndValidateSubAddPayload(subData: unknown, baseDir: stri
     }
     delete safeSubData.filePath;
 
-    const urlStr = typeof safeSubData.url === 'string' ? safeSubData.url.trim() : '';
-    if (!/^https?:\/\//i.test(urlStr)) {
-      throw new Error('远程订阅必须提供有效的 http:// 或 https:// 地址');
+    safeSubData.url = validateRemoteSubUrl(safeSubData.url);
+
+    const interval = validateSubAutoUpdateInterval(safeSubData.autoUpdateInterval);
+    if (interval !== undefined) {
+      safeSubData.autoUpdateInterval = interval;
+    } else {
+      delete safeSubData.autoUpdateInterval;
     }
-    safeSubData.url = urlStr;
   }
 
+  safeSubData.name = validateSubName(safeSubData.name);
+
   return safeSubData;
+}
+
+/**
+ * 校验并清洗 SUB_EDIT 入参：验证订阅 ID 存在性、名称长度、远程 URL 协议及自动更新周期范围
+ */
+export function sanitizeAndValidateSubEditPayload(
+  payload: unknown,
+  existingSubs: ProfileItem[]
+): { id: string; name: string; url?: string; autoUpdateInterval?: number } {
+  if (!isPlainObject(payload)) {
+    throw new Error('无效的编辑订阅参数');
+  }
+
+  const id = typeof payload.id === 'string' ? payload.id.trim() : '';
+  if (!id || id.length > 128) {
+    throw new Error('无效的订阅 ID');
+  }
+
+  const target = existingSubs.find((s) => s.id === id);
+  if (!target) {
+    throw new Error(`未找到 ID 为 ${id} 的订阅配置`);
+  }
+
+  const name = validateSubName(payload.name);
+
+  if (target.type === 'local') {
+    if (
+      payload.url !== undefined &&
+      payload.url !== null &&
+      String(payload.url).trim() !== ''
+    ) {
+      throw new Error('安全拦截: 本地订阅不允许设置远程 url 参数');
+    }
+    if (
+      payload.filePath !== undefined &&
+      payload.filePath !== null &&
+      String(payload.filePath).trim() !== ''
+    ) {
+      throw new Error('安全拦截: 不允许通过编辑入口修改本地 filePath 参数');
+    }
+    const interval = validateSubAutoUpdateInterval(payload.autoUpdateInterval);
+    if (interval !== undefined && interval !== 0) {
+      throw new Error('本地订阅不支持设置自动更新周期');
+    }
+    return { id, name };
+  }
+
+  const validatedUrl =
+    payload.url !== undefined ? validateRemoteSubUrl(payload.url) : undefined;
+  const validatedInterval = validateSubAutoUpdateInterval(payload.autoUpdateInterval);
+
+  return {
+    id,
+    name,
+    ...(validatedUrl !== undefined ? { url: validatedUrl } : {}),
+    ...(validatedInterval !== undefined ? { autoUpdateInterval: validatedInterval } : {}),
+  };
 }
 
 export function registerIpcHandlers(
@@ -514,6 +643,14 @@ export function registerIpcHandlers(
   ipcMain.handle(IPC_CHANNELS.SUB_ADD, async (_, subData: any) => {
     const safeSubData = sanitizeAndValidateSubAddPayload(subData, storageManager.getBaseDir());
     return await subscriptionManager.addSubscription(safeSubData);
+  });
+
+  ipcMain.handle(IPC_CHANNELS.SUB_EDIT, async (_, payload: unknown) => {
+    const safePayload = sanitizeAndValidateSubEditPayload(
+      payload,
+      storageManager.getSubscriptions()
+    );
+    return await subscriptionManager.editSubscription(safePayload);
   });
 
   ipcMain.handle(IPC_CHANNELS.SUB_DELETE, async (_, id: string) => {
