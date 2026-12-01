@@ -11,6 +11,23 @@ import {
 } from 'lucide-react';
 import type { LogItem } from '../../../shared/types';
 
+export const MAX_LOG_ITEMS = 1000;
+export const LOG_FLUSH_INTERVAL_MS = 150;
+
+export function mergeLogBatch(
+  prevLogs: LogItem[],
+  batch: LogItem[],
+  maxItems: number = MAX_LOG_ITEMS
+): LogItem[] {
+  if (batch.length === 0) return prevLogs;
+  if (maxItems <= 0) return [];
+  const next = [...prevLogs, ...batch];
+  if (next.length > maxItems) {
+    return next.slice(next.length - maxItems);
+  }
+  return next;
+}
+
 export const LogsPage: React.FC = () => {
   const [logs, setLogs] = useState<LogItem[]>([]);
   const [selectedLevel, setSelectedLevel] = useState<string>('ALL');
@@ -25,41 +42,76 @@ export const LogsPage: React.FC = () => {
   const containerRef = useRef<HTMLDivElement>(null);
   const isPausedRef = useRef<boolean>(false);
   const autoScrollRef = useRef<boolean>(true);
+  const logBufferRef = useRef<LogItem[]>([]);
+  const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearedBeforeInitRef = useRef<boolean>(false);
 
   isPausedRef.current = isPaused;
   autoScrollRef.current = autoScroll;
 
   // 1. 初始化拉取最近日志
   useEffect(() => {
+    let active = true;
+    clearedBeforeInitRef.current = false;
+
     if (window.nexlinkAPI?.core?.getLogs) {
       window.nexlinkAPI.core
         .getLogs()
         .then((initialLogs) => {
-          if (Array.isArray(initialLogs)) {
-            setLogs(initialLogs);
+          if (!active || clearedBeforeInitRef.current || !Array.isArray(initialLogs)) {
+            return;
           }
+          setLogs((prev) => {
+            if (prev.length === 0) {
+              return initialLogs.length > MAX_LOG_ITEMS
+                ? initialLogs.slice(initialLogs.length - MAX_LOG_ITEMS)
+                : initialLogs;
+            }
+            const seenIds = new Set(initialLogs.map((l) => l.id));
+            const newTail = prev.filter((l) => !seenIds.has(l.id));
+            return mergeLogBatch(initialLogs, newTail, MAX_LOG_ITEMS);
+          });
         })
         .catch(console.error);
     }
+
+    return () => {
+      active = false;
+    };
   }, []);
 
-  // 2. 实时订阅内核日志推送
+  // 2. 实时订阅内核日志推送（批量缓冲合并，降低高频刷屏下的重绘开销）
   useEffect(() => {
     if (!window.nexlinkAPI?.core?.onLog) return;
+
+    const scheduleFlush = () => {
+      if (flushTimerRef.current !== null) return;
+      flushTimerRef.current = setTimeout(() => {
+        flushTimerRef.current = null;
+        if (isPausedRef.current) return;
+        const batch = logBufferRef.current;
+        if (batch.length === 0) return;
+        logBufferRef.current = [];
+        setLogs((prev) => mergeLogBatch(prev, batch, MAX_LOG_ITEMS));
+      }, LOG_FLUSH_INTERVAL_MS);
+    };
 
     const unsub = window.nexlinkAPI.core.onLog((item: LogItem) => {
       if (isPausedRef.current) return;
 
-      setLogs((prev) => {
-        const next = [...prev, item];
-        if (next.length > 1000) {
-          return next.slice(next.length - 1000);
-        }
-        return next;
-      });
+      logBufferRef.current.push(item);
+      if (logBufferRef.current.length > MAX_LOG_ITEMS * 2) {
+        logBufferRef.current = logBufferRef.current.slice(-MAX_LOG_ITEMS);
+      }
+      scheduleFlush();
     });
 
     return () => {
+      if (flushTimerRef.current !== null) {
+        clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
+      logBufferRef.current = [];
       unsub();
     };
   }, []);
@@ -71,8 +123,32 @@ export const LogsPage: React.FC = () => {
     }
   }, [logs, autoScroll, isPaused]);
 
-  // 4. 清空日志
+  // 暂停 / 恢复切换
+  const handleTogglePause = () => {
+    const nextPaused = !isPaused;
+    isPausedRef.current = nextPaused;
+    setIsPaused(nextPaused);
+    if (nextPaused) {
+      if (flushTimerRef.current !== null) {
+        clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
+      if (logBufferRef.current.length > 0) {
+        const batch = logBufferRef.current;
+        logBufferRef.current = [];
+        setLogs((prev) => mergeLogBatch(prev, batch, MAX_LOG_ITEMS));
+      }
+    }
+  };
+
+  // 4. 清空日志（同时清空未刷入的缓冲区与定时器，防止旧日志回流）
   const handleClear = async () => {
+    clearedBeforeInitRef.current = true;
+    logBufferRef.current = [];
+    if (flushTimerRef.current !== null) {
+      clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
     setLogs([]);
     if (window.nexlinkAPI?.core?.clearLogs) {
       try {
@@ -143,7 +219,7 @@ export const LogsPage: React.FC = () => {
           {/* 暂停 / 继续按钮 */}
           <button
             type="button"
-            onClick={() => setIsPaused(!isPaused)}
+            onClick={handleTogglePause}
             className={`p-2 rounded-xl border transition-all cursor-pointer flex items-center gap-1.5 text-xs font-semibold ${
               isPaused
                 ? 'bg-amber-50 dark:bg-amber-500/10 border-amber-200 dark:border-amber-500/30 text-amber-600 dark:text-amber-400'
