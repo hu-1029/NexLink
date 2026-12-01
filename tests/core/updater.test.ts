@@ -351,7 +351,7 @@ describe('软件版本检测与自动更新管理器测试 (Updater Tests)', () 
     }
   });
 
-  test('12. Windows 应用内自动更新必须以静默覆盖升级参数 (--updated --force-run /S) 启动安装包，不弹首次安装向导', () => {
+  test('12. Windows 应用内自动更新应传递 --updated --force-run（不传 /S）并在 installer.nsh 跳过向导直达安装进度条后自动重开新版', () => {
     const updaterSrc = fs.readFileSync(path.resolve('src/main/services/updater.ts'), 'utf8');
     const installFnIdx = updaterSrc.indexOf('public async installUpdate(');
     assert.ok(installFnIdx > 0);
@@ -359,13 +359,23 @@ describe('软件版本检测与自动更新管理器测试 (Updater Tests)', () 
     assert.ok(endIdx > installFnIdx);
     const winExeBranch = updaterSrc.slice(installFnIdx, endIdx);
     assert.ok(
-      winExeBranch.includes("['--updated', '--force-run', '/S']"),
-      'Windows 安装包更新必须传递 --updated --force-run /S 静默原地升级并自动重开新版'
+      winExeBranch.includes("['--updated', '--force-run']"),
+      'Windows 安装包更新必须传递 --updated --force-run（不带 /S，保留安装进度条窗口）'
+    );
+    assert.strictEqual(
+      winExeBranch.includes("'/S'"),
+      false,
+      '不应传递 /S 静默隐藏全部界面，否则用户看不到安装进度条'
     );
     assert.strictEqual(
       winExeBranch.includes('shell?.openPath'),
       false,
       'Windows 安装包更新不应优先走无参 shell.openPath 触发首次安装向导'
     );
+
+    const nshSrc = fs.readFileSync(path.resolve('build/installer.nsh'), 'utf8');
+    assert.ok(nshSrc.includes('!macro customInstallMode'), '应通过 customInstallMode 在升级时跳过安装模式选择向导');
+    assert.ok(nshSrc.includes('SetAutoClose true'), '升级进度条跑满后应自动推进');
+    assert.ok(nshSrc.includes('!macro customFinishPage'), '应通过 customFinishPage 在自动升级完成进度条后自动重开新版');
   });
 });

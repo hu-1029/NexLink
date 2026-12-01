@@ -464,7 +464,7 @@ export const NodesPage: React.FC = () => {
                 loading={isTestingSpeed}
                 icon={<RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isTestingSpeed ? 'animate-spin' : ''}`} />}
                 title="仅测试全部节点网络延迟"
-                className="bg-[#4DC65D] hover:bg-[#43B953] active:bg-[#3AA849] text-white border border-[#4DC65D]/40 shadow-sm shadow-[#4DC65D]/25 whitespace-nowrap shrink-0 font-bold rounded-2xl h-10 px-4"
+                className="bg-emerald-50 hover:bg-emerald-100/80 active:bg-emerald-200/70 dark:bg-emerald-500/10 dark:hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-400 border border-emerald-500/30 dark:border-emerald-500/40 shadow-xs whitespace-nowrap shrink-0 font-bold rounded-2xl h-10 px-4"
               >
                 测试延迟
               </Button>

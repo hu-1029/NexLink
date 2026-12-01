@@ -3,9 +3,61 @@
 ; 允许用户在安装目录页直接选择磁盘根目录（如 D:\），随后由 electron-builder 的 instFilesPre 自动补全 \NexLink，杜绝按钮置灰
 AllowRootDirInstall true
 
+; 应用内自动升级 (--updated) 时自动沿用原安装范围，跳过“选择安装模式”向导页，直接进入安装进度条页
+!macro customInstallMode
+  !ifndef BUILD_UNINSTALLER
+    ${if} ${isUpdated}
+      ${if} $hasPerMachineInstallation == "1"
+      ${andIf} $hasPerUserInstallation == "0"
+        StrCpy $isForceMachineInstall "1"
+      ${else}
+        StrCpy $isForceCurrentInstall "1"
+      ${endIf}
+    ${endIf}
+  !endif
+!macroend
+
 !macro customInstall
   GetFullPathName $INSTDIR "$INSTDIR"
   StrCpy $appExe "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
+  ; 非静默自动升级模式下，进度条跑满后自动关闭安装页进入完成/重启流程
+  ${if} ${isUpdated}
+  ${andIf} ${isForceRun}
+    ${ifNot} ${Silent}
+      SetAutoClose true
+    ${endIf}
+  ${endIf}
+!macroend
+
+; 非静默自动升级 (--updated --force-run) 完成进度条后，跳过手动点击“完成”页，自动拉起新版并退出安装器
+!macro customFinishPage
+  !ifndef HIDE_RUN_AFTER_FINISH
+    Function StartApp
+      ${if} ${isUpdated}
+        StrCpy $1 "--updated"
+      ${else}
+        StrCpy $1 ""
+      ${endif}
+      ${StdUtils.ExecShellAsUser} $0 "$launchLink" "open" "$1"
+    FunctionEnd
+
+    !define MUI_FINISHPAGE_RUN
+    !define MUI_FINISHPAGE_RUN_FUNCTION "StartApp"
+  !endif
+
+  Function skipFinishPageOnAutoUpdate
+    ${if} ${isUpdated}
+    ${andIf} ${isForceRun}
+      ${ifNot} ${Silent}
+        HideWindow
+        !insertmacro StartApp
+        !insertmacro quitSuccess
+      ${endIf}
+    ${endIf}
+  FunctionEnd
+
+  !define MUI_PAGE_CUSTOMFUNCTION_PRE skipFinishPageOnAutoUpdate
+  !insertmacro MUI_PAGE_FINISH
 !macroend
 
 !macro customUnInstall

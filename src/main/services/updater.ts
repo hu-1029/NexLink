@@ -830,11 +830,10 @@ export class UpdateService {
           return { success: true };
         }
 
-        // 1. 以静默覆盖升级模式拉起 Windows NSIS 安装程序（原位覆盖安装目录并在完成后自动重开新版）
-        const child = spawn(targetPath, ['--updated', '--force-run', '/S'], {
+        // 1. 以跳过向导、保留安装进度条页的模式拉起 Windows NSIS 安装程序（原位覆盖安装目录并在进度条完成后自动重开新版）
+        const child = spawn(targetPath, ['--updated', '--force-run'], {
           detached: true,
           stdio: 'ignore',
-          windowsHide: true,
         });
 
         // 2. 监听子进程启动状态，设置 1000ms 观察窗口，捕获 UAC 拒绝或杀毒软件拦截
