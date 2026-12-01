@@ -540,7 +540,7 @@ export const SubscriptionsPage: React.FC = () => {
                     </div>
 
                     {/* 最后更新时间 */}
-                    <div className={`flex items-center justify-between ${sub.type === 'remote' ? 'py-2' : 'pt-2'}`}>
+                    <div className="flex items-center justify-between py-2">
                       <span className="text-slate-400 font-sans flex items-center gap-1.5">
                         <Clock className="w-3.5 h-3.5 text-slate-400" />
                         最后更新时间
@@ -552,7 +552,7 @@ export const SubscriptionsPage: React.FC = () => {
 
                     {/* 自动更新策略（仅远程订阅展示） */}
                     {sub.type === 'remote' && (
-                      <div className="flex items-center justify-between pt-2">
+                      <div className="flex items-center justify-between py-2">
                         <span className="text-slate-400 font-sans flex items-center gap-1.5">
                           <RefreshCw className="w-3.5 h-3.5 text-slate-400" />
                           自动更新策略
@@ -562,11 +562,29 @@ export const SubscriptionsPage: React.FC = () => {
                         </span>
                       </div>
                     )}
+
+                    {/* 订阅启用开关 */}
+                    <div
+                      className="flex items-center justify-between pt-2 select-none"
+                      title={isEnabled ? '点击停用此订阅源 (从出站节点池移除)' : '点击启用此订阅源'}
+                    >
+                      <span className="text-slate-400 font-sans">订阅状态</span>
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs text-slate-600 dark:text-slate-300 font-medium whitespace-nowrap">
+                          {isEnabled ? '已启用' : '已停用'}
+                        </span>
+                        <Switch
+                          checked={isEnabled}
+                          onChange={() => toggleSubscriptionEnabled(sub.id)}
+                          size="sm"
+                        />
+                      </div>
+                    </div>
                   </div>
                 </div>
 
                 {/* 卡片底部操作按钮 */}
-                <div className="mt-4 pt-3 border-t border-slate-100 dark:border-white/5 flex items-center justify-between gap-1 flex-nowrap">
+                <div className="mt-4 pt-3 border-t border-slate-100 dark:border-white/5 flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 shrink-0">
                     {(!isActive || !isEnabled) && !isError && (
                       <Button
@@ -588,13 +606,16 @@ export const SubscriptionsPage: React.FC = () => {
                         正在使用
                       </span>
                     )}
+                  </div>
+
+                  <div className="flex items-center gap-1 shrink-0 ml-auto">
                     <Button
                       variant="secondary"
                       size="sm"
                       onClick={() => handleCopyUrl(sub.url || sub.filePath)}
                       icon={<Copy className="w-3.5 h-3.5" />}
                       title="复制订阅 URL"
-                      className="h-[30px] px-2.5 text-xs rounded-xl"
+                      className="h-[30px] px-2 text-xs rounded-xl"
                     >
                       复制
                     </Button>
@@ -604,34 +625,17 @@ export const SubscriptionsPage: React.FC = () => {
                       onClick={() => handleOpenEditModal(sub)}
                       icon={<Edit3 className="w-3.5 h-3.5" />}
                       title="编辑订阅名称、地址与自动更新周期"
-                      className="h-[30px] px-2.5 text-xs rounded-xl"
+                      className="h-[30px] px-2 text-xs rounded-xl"
                     >
                       编辑
                     </Button>
-                  </div>
-
-                  <div className="flex items-center gap-1 shrink-0">
-                    <div
-                      className="flex items-center gap-1 mr-0.5 select-none shrink-0"
-                      title={isEnabled ? '点击停用此订阅源 (从出站节点池移除)' : '点击启用此订阅源'}
-                    >
-                      <span className="text-xs text-slate-500 font-medium shrink-0 whitespace-nowrap">
-                        {isEnabled ? '已启用' : '已停用'}
-                      </span>
-                      <Switch
-                        checked={isEnabled}
-                        onChange={() => toggleSubscriptionEnabled(sub.id)}
-                        size="sm"
-                      />
-                    </div>
-
                     <Button
                       variant="secondary"
                       size="sm"
                       onClick={() => updateSubscription(sub.id)}
                       loading={isUpdating}
                       icon={<RefreshCw className="w-3.5 h-3.5" />}
-                      className="h-[30px] px-2.5 text-xs rounded-xl"
+                      className="h-[30px] px-2 text-xs rounded-xl"
                     >
                       刷新
                     </Button>
@@ -651,7 +655,7 @@ export const SubscriptionsPage: React.FC = () => {
                         }
                       }}
                       icon={<Trash2 className="w-3.5 h-3.5" />}
-                      className="h-[30px] px-2.5 text-xs rounded-xl"
+                      className="h-[30px] px-2 text-xs rounded-xl"
                     >
                       删除
                     </Button>
