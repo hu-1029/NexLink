@@ -150,7 +150,7 @@ export function buildMihomoConfig(options: BuildConfigOptions): string {
     'mixed-port': mixedPort,
     'allow-lan': Boolean(settings.allowLan),
     mode: settings.mode || 'rule',
-    // 默认级别采用 warning，避免在 info/debug 下记录用户每次访问的域名与连接明细
+    // 日志级别默认采用 info（可通过系统设置随时切换为 warning/error 减少记录，或 debug 排查问题）
     'log-level': settings.logLevel || 'info',
     ipv6: false,
 

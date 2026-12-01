@@ -1907,6 +1907,38 @@ export class MihomoProcessManager {
     });
   }
 
+  /**
+   * 动态切换日志级别（通过 PATCH /configs 实时生效并重连日志流，不断开现有网络连接）
+   */
+  public setLogLevel(logLevel: 'debug' | 'info' | 'warning' | 'error'): Promise<boolean> {
+    return this.withLifecycleLock(async () => {
+      if (!this.currentStatus.running) {
+        return true;
+      }
+
+      const ok = await this.apiClient.changeLogLevel(logLevel);
+      if (!ok) {
+        return false;
+      }
+
+      this.attachLogStream(logLevel);
+
+      try {
+        if (this.configPath && fs.existsSync(this.configPath)) {
+          const currentYaml = fs.readFileSync(this.configPath, 'utf8');
+          const updatedYaml = currentYaml.replace(/^(\s*log-level:\s*).*$/m, `$1${logLevel}`);
+          if (updatedYaml !== currentYaml) {
+            fs.writeFileSync(this.configPath, updatedYaml, 'utf8');
+          }
+        }
+      } catch (err: any) {
+        console.warn('[MihomoProcess] 同步更新运行配置 log-level 提示:', err?.message || err);
+      }
+
+      return true;
+    });
+  }
+
   private attachLogStream(logLevel: string = 'info'): void {
     if (this.logStreamStopFn) {
       this.logStreamStopFn();

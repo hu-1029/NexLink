@@ -255,6 +255,27 @@ export class MihomoApiClient {
   }
 
   /**
+   * 9.1 动态热更新日志级别 (PATCH /configs，不断开现有连接)
+   */
+  async changeLogLevel(logLevel: 'debug' | 'info' | 'warning' | 'error'): Promise<boolean> {
+    try {
+      const res = await this.fetchWithTimeout(`${this.baseUrl}/configs`, {
+        method: 'PATCH',
+        body: JSON.stringify({ 'log-level': logLevel }),
+      });
+      if (res.ok || res.status === 204) {
+        return true;
+      }
+      const errBody = await res.text().catch(() => '');
+      console.warn(`[APIClient] changeLogLevel(${logLevel}) failed: status=${res.status}, body=${errBody}`);
+      return false;
+    } catch (err: any) {
+      console.warn(`[APIClient] changeLogLevel(${logLevel}) error:`, err?.message || err);
+      return false;
+    }
+  }
+
+  /**
    * 重新加载运行时配置文件 (平滑热更新，零断网、不重置现有连接)
    */
   async reloadConfigs(configPath: string, force: boolean = true): Promise<boolean> {

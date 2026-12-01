@@ -8,8 +8,9 @@ import {
   Trash2,
   Search,
   FileText,
+  Info,
 } from 'lucide-react';
-import type { LogItem } from '../../../shared/types';
+import type { AppSettings, LogItem } from '../../../shared/types';
 
 export const MAX_LOG_ITEMS = 1000;
 export const LOG_FLUSH_INTERVAL_MS = 150;
@@ -33,12 +34,18 @@ export function mergeLogBatch(
   return next;
 }
 
-export const LogsPage: React.FC = () => {
+interface LogsPageProps {
+  logLevel?: AppSettings['logLevel'];
+  onOpenSettings?: () => void;
+}
+
+export const LogsPage: React.FC<LogsPageProps> = ({ logLevel, onOpenSettings }) => {
   const [logs, setLogs] = useState<LogItem[]>([]);
   const [selectedLevel, setSelectedLevel] = useState<string>('ALL');
   const [filterText, setFilterText] = useState<string>('');
   const [caseSensitive, setCaseSensitive] = useState<boolean>(false);
   const [useRegex, setUseRegex] = useState<boolean>(false);
+  const [activeLogLevel, setActiveLogLevel] = useState<AppSettings['logLevel']>(logLevel || 'info');
 
   // 流式滚动控制
   const [isPaused, setIsPaused] = useState<boolean>(false);
@@ -53,6 +60,21 @@ export const LogsPage: React.FC = () => {
 
   isPausedRef.current = isPaused;
   autoScrollRef.current = autoScroll;
+
+  useEffect(() => {
+    if (logLevel) {
+      setActiveLogLevel(logLevel);
+      return;
+    }
+    if (window.nexlinkAPI?.system?.getSettings) {
+      window.nexlinkAPI.system
+        .getSettings()
+        .then((s) => {
+          if (s?.logLevel) setActiveLogLevel(s.logLevel);
+        })
+        .catch(() => {});
+    }
+  }, [logLevel]);
 
   // 1. 初始化拉取最近日志
   useEffect(() => {
@@ -335,6 +357,30 @@ export const LogsPage: React.FC = () => {
 
       {/* 主体日志视窗卡片 (严格呈现图2排版规范) */}
       <Card className="flex-1 p-0 bg-white dark:bg-[#13161f] shadow-sm border border-slate-200/80 dark:border-white/5 flex flex-col overflow-hidden">
+        {(activeLogLevel === 'warning' || activeLogLevel === 'error') && (
+          <div className="px-4 py-2.5 border-b border-amber-200/70 dark:border-amber-500/20 bg-amber-50/80 dark:bg-amber-500/10 flex items-center justify-between gap-2 text-xs text-amber-700 dark:text-amber-300">
+            <div className="flex items-center gap-2 min-w-0">
+              <Info className="w-3.5 h-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span>
+                {activeLogLevel === 'warning'
+                  ? '当前日志级别为「警告」，只显示警告及以上；如需更多信息请在'
+                  : '当前日志级别为「错误」，只显示错误日志；如需更多信息请在'}
+                {onOpenSettings ? (
+                  <button
+                    type="button"
+                    onClick={onOpenSettings}
+                    className="mx-1 font-bold underline underline-offset-2 hover:text-amber-800 dark:hover:text-amber-200 cursor-pointer"
+                  >
+                    系统设置
+                  </button>
+                ) : (
+                  '系统设置'
+                )}
+                中调整。
+              </span>
+            </div>
+          </div>
+        )}
         <div
           ref={containerRef}
           className="flex-1 overflow-y-auto p-4 space-y-3 font-mono text-[12.5px] leading-relaxed select-text"

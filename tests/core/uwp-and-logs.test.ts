@@ -92,4 +92,57 @@ describe('UWP 回环免流与系统日志专项测试', () => {
     assert.ok(appContent.includes('LogsPage'), 'App.tsx 必须引入 LogsPage 组件');
     assert.ok(appContent.includes("currentTab === 'logs'"), 'App.tsx 必须挂载 logs 页面路由');
   });
+
+  test('5. setLogLevel 走 PATCH /configs 实时热更新且不触发重启或 PUT /configs', async () => {
+    const http = await import('node:http');
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexlink_log_patch_'));
+    const requests: Array<{ method: string; url: string; body: string }> = [];
+
+    const server = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => {
+        body += chunk;
+      });
+      req.on('end', () => {
+        requests.push({ method: req.method || '', url: req.url || '', body });
+        if ((req.url || '').startsWith('/logs')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('');
+          return;
+        }
+        res.writeHead(204);
+        res.end();
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address() as { port: number };
+
+    try {
+      const proc = new MihomoProcessManager() as any;
+      proc.initialize(tempDir, tempDir);
+      proc.currentStatus.running = true;
+      proc.apiClient.updateEndpoint(addr.port, '');
+      fs.writeFileSync(proc.configPath, 'mixed-port: 7890\nlog-level: info\n', 'utf8');
+
+      const ok = await proc.setLogLevel('warning');
+      assert.strictEqual(ok, true);
+
+      const patchReq = requests.find((r) => r.method === 'PATCH' && r.url === '/configs');
+      assert.ok(patchReq, '必须向 /configs 发送 PATCH 请求');
+      assert.deepStrictEqual(JSON.parse(patchReq.body), { 'log-level': 'warning' });
+      assert.strictEqual(
+        requests.some((r) => r.method === 'PUT'),
+        false,
+        '不得触发全量 PUT /configs 重载'
+      );
+      const updatedYaml = fs.readFileSync(proc.configPath, 'utf8');
+      assert.ok(updatedYaml.includes('log-level: warning'));
+
+      proc.logStreamStopFn?.();
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

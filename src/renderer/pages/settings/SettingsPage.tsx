@@ -73,6 +73,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [silentStart, setSilentStart] = useState(settings?.silentStart || false);
   const [mixedPort, setMixedPort] = useState(settings?.mixedPort || 7890);
   const [apiPort, setApiPort] = useState(settings?.apiPort || 9097);
+  const [logLevel, setLogLevel] = useState<AppSettings['logLevel']>(settings?.logLevel || 'info');
   const [tunStack, setTunStack] = useState<'mixed' | 'gvisor' | 'system'>(settings?.tunStack || 'mixed');
   const [tunServiceStatus, setTunServiceStatus] = useState<TunServiceStatus | null>(null);
   const [wintunStatus, setWintunStatus] = useState<WintunDriverStatus | null>(null);
@@ -467,6 +468,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       if (typeof settings.silentStart === 'boolean') setSilentStart(settings.silentStart);
       if (settings.mixedPort) setMixedPort(settings.mixedPort);
       if (settings.apiPort) setApiPort(settings.apiPort);
+      if (settings.logLevel) setLogLevel(settings.logLevel);
       if (settings.tunStack) setTunStack(settings.tunStack);
       if (typeof settings.bypassList === 'string' && settings.bypassList.trim()) {
         setBypassList(settings.bypassList);
@@ -487,6 +489,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         .then((s: AppSettings) => {
           if (s.mixedPort) setMixedPort(s.mixedPort);
           if (s.apiPort) setApiPort(s.apiPort);
+          if (s.logLevel) setLogLevel(s.logLevel);
           if (typeof s.tunMode === 'boolean') setTunMode(s.tunMode);
           if (typeof s.autoLaunch === 'boolean') setAutoLaunch(s.autoLaunch);
           if (typeof s.silentStart === 'boolean') setSilentStart(s.silentStart);
@@ -1298,6 +1301,47 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 {mixedPort + 1 <= 65535 && mixedPort + 1 !== apiPort ? mixedPort + 1 : '集成于混合端口'}
               </div>
             </div>
+          </div>
+
+          <div className="p-3.5 rounded-2xl bg-black/[0.04] dark:bg-white/5 border border-black/[0.06] dark:border-white/10 flex flex-col gap-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                内核日志级别
+              </span>
+              <div className="inline-flex p-1 rounded-xl bg-black/[0.05] dark:bg-black/25 border border-black/[0.08] dark:border-white/10 gap-1">
+                {(
+                  [
+                    { value: 'debug', label: '调试' },
+                    { value: 'info', label: '信息' },
+                    { value: 'warning', label: '警告' },
+                    { value: 'error', label: '错误' },
+                  ] as const
+                ).map((item) => {
+                  const isActive = logLevel === item.value;
+                  return (
+                    <button
+                      key={item.value}
+                      type="button"
+                      onClick={() => {
+                        if (logLevel === item.value) return;
+                        setLogLevel(item.value);
+                        handleUpdate({ logLevel: item.value });
+                      }}
+                      className={`px-3 py-1 rounded-lg text-xs transition-all cursor-pointer ${
+                        isActive
+                          ? 'bg-blue-600 text-white shadow-xs font-bold'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-blue-600 font-semibold'
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+              信息和调试级别会记录访问的域名，仅保存在本机；日常使用建议选警告，排查问题时选信息或调试。
+            </p>
           </div>
         </Card>
 

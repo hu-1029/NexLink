@@ -37,6 +37,8 @@ export interface IpcHandlerOptions {
   ipcMainInstance?: Pick<Electron.IpcMain, 'handle' | 'removeHandler'>;
 }
 
+export const VALID_LOG_LEVELS = new Set(['debug', 'info', 'warning', 'error']);
+
 function isPlainObject(value: unknown): value is Record<string, any> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
@@ -93,6 +95,12 @@ export function resolveCoreLifecyclePayload(
       !['rule', 'global', 'direct'].includes(inputSettings.mode)
     ) {
       throw new Error(`非法的代理运行模式: ${String(inputSettings.mode)}`);
+    }
+    if (
+      inputSettings.logLevel !== undefined &&
+      (typeof inputSettings.logLevel !== 'string' || !VALID_LOG_LEVELS.has(inputSettings.logLevel))
+    ) {
+      throw new Error(`非法的日志级别: ${String(inputSettings.logLevel)}`);
     }
     if (inputSettings.tunMode !== undefined && typeof inputSettings.tunMode !== 'boolean') {
       throw new Error('无效的核心启动参数: tunMode 必须为布尔值');
@@ -724,6 +732,14 @@ export function registerIpcHandlers(
       if (targetMixedPort === targetApiPort) {
         throw new Error(`端口冲突: 混合代理端口与控制端口不能相同 (${targetMixedPort})`);
       }
+      if (
+        newSettings.logLevel !== undefined &&
+        (typeof newSettings.logLevel !== 'string' || !VALID_LOG_LEVELS.has(newSettings.logLevel))
+      ) {
+        throw new Error(
+          `非法的日志级别: ${String(newSettings.logLevel)}，仅允许 debug / info / warning / error`
+        );
+      }
 
       // 安全守卫（对标 Clash Verge 服务模式）：服务模式就绪或管理员身份均可直接开启 TUN，否则安全拦截
       if (newSettings.tunMode === true) {
@@ -740,7 +756,7 @@ export function registerIpcHandlers(
         }
       }
 
-      if (app.isPackaged && 'githubRepo' in newSettings) {
+      if (app?.isPackaged && 'githubRepo' in newSettings) {
         delete (newSettings as any).githubRepo;
       }
       const updated = storageManager.saveSettings(newSettings);
@@ -831,7 +847,6 @@ export function registerIpcHandlers(
         portChanged ||
         apiPortChanged ||
         dnsChanged ||
-        logLevelChanged ||
         customRulesChanged ||
         lanChanged ||
         chainsChanged;
@@ -866,6 +881,12 @@ export function registerIpcHandlers(
             storageManager.saveSettings(prevSettings);
             throw new Error(reloadRes.error || '配置热重载校验失败，已回滚设置');
           }
+        }
+      } else if (logLevelChanged && mihomoManager.getStatus().running) {
+        const patched = await mihomoManager.setLogLevel(updated.logLevel);
+        if (!patched) {
+          storageManager.saveSettings(prevSettings);
+          throw new Error('通过 PATCH /configs 实时更新内核日志级别失败，已回滚设置');
         }
       }
 

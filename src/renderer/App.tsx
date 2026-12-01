@@ -50,7 +50,7 @@ export const App: React.FC = () => {
   const [settings, setSettings] = useState<AppSettings>({
     theme: 'dark',
     systemProxy: false,
-    logLevel: 'warning',
+    logLevel: 'info',
     mixedPort: 7890,
     apiPort: 9097,
     tunMode: false,
@@ -583,7 +583,12 @@ export const App: React.FC = () => {
 
             {currentTab === 'test' && <TestPage />}
 
-            {currentTab === 'logs' && <LogsPage />}
+            {currentTab === 'logs' && (
+              <LogsPage
+                logLevel={settings.logLevel}
+                onOpenSettings={() => setCurrentTab('settings')}
+              />
+            )}
 
             {currentTab === 'settings' && (
               <SettingsPage

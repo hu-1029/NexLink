@@ -320,11 +320,18 @@ describe('Batch 1 IPC 边界与本地订阅沙箱安全防回归测试', () => {
     try {
       registerIpcHandlers(mockWindow, { ipcMainInstance: mockIpcMain });
       const subEditHandler = handlers.get(IPC_CHANNELS.SUB_EDIT);
-      assert.ok(subEditHandler);
+      const updateSettingsHandler = handlers.get(IPC_CHANNELS.SYS_UPDATE_SETTINGS);
+      assert.ok(subEditHandler && updateSettingsHandler);
       await assert.rejects(
         () => subEditHandler({}, { id: 'non-existent', name: 'test' }),
         /未找到 ID/
       );
+      await assert.rejects(
+        () => updateSettingsHandler({}, { logLevel: 'trace' }),
+        /非法的日志级别/
+      );
+      const savedWarning = await updateSettingsHandler({}, { logLevel: 'warning' });
+      assert.strictEqual(savedWarning.logLevel, 'warning');
     } finally {
       if (prevBaseDir) storageManager.initialize(prevBaseDir);
       fs.rmSync(baseDir, { recursive: true, force: true });
