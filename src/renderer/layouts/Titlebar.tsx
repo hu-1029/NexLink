@@ -1,12 +1,15 @@
 import React, { useState, useEffect } from 'react';
-import { Minus, Square, Copy, X, Sun, Moon, ShieldCheck } from 'lucide-react';
-import type { ThemeMode } from '../../shared/types';
+import { Minus, Square, Copy, X, Sun, Moon, ShieldCheck, Loader2 } from 'lucide-react';
+import type { CoreLifecycleState, ThemeMode } from '../../shared/types';
+import { getCoreStatusUiMeta, resolveCoreLifecycleState } from '../../shared/core-status';
+import { getCoreStatusStyles } from '../utils/coreStatusStyle';
 import appIcon from '@/assets/icon.png';
 
 interface TitlebarProps {
   theme: ThemeMode;
   onToggleTheme: () => void;
   coreRunning: boolean;
+  coreState?: CoreLifecycleState;
   systemProxy: boolean;
   appVersion?: string;
 }
@@ -15,9 +18,13 @@ export const Titlebar: React.FC<TitlebarProps> = ({
   theme,
   onToggleTheme,
   coreRunning,
+  coreState,
   systemProxy,
   appVersion,
 }) => {
+  const resolvedState = resolveCoreLifecycleState({ running: coreRunning, state: coreState });
+  const coreMeta = getCoreStatusUiMeta(resolvedState);
+  const coreStyles = getCoreStatusStyles(resolvedState);
   const [isMaximized, setIsMaximized] = useState(false);
 
   useEffect(() => {
@@ -61,17 +68,17 @@ export const Titlebar: React.FC<TitlebarProps> = ({
         <div className="flex items-center gap-2 ml-1">
           <span
             className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-medium transition-all ${
-              coreRunning
-                ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
-                : 'bg-slate-100 text-slate-500 dark:bg-white/5'
+              resolvedState === 'stopped'
+                ? 'bg-slate-100 text-slate-500 dark:bg-white/5'
+                : coreStyles.pillClass
             }`}
           >
-            <span
-              className={`w-1.5 h-1.5 rounded-full ${
-                coreRunning ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'
-              }`}
-            />
-            {coreRunning ? '核心运行中' : '未连接'}
+            {coreMeta.isTransitioning ? (
+              <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+            ) : (
+              <span className={`w-1.5 h-1.5 rounded-full ${coreStyles.dotClass}`} />
+            )}
+            {coreMeta.titlebarLabel}
           </span>
 
           {systemProxy && (

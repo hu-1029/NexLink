@@ -8,7 +8,11 @@ import {
   HelpCircle,
   Lock,
   ScrollText,
+  Loader2,
 } from 'lucide-react';
+import type { CoreLifecycleState } from '../../shared/types';
+import { getCoreStatusUiMeta, resolveCoreLifecycleState } from '../../shared/core-status';
+import { getCoreStatusStyles } from '../utils/coreStatusStyle';
 
 export type NavTab = 'dashboard' | 'subscriptions' | 'nodes' | 'profiles' | 'test' | 'logs' | 'settings';
 
@@ -18,6 +22,7 @@ interface SidebarProps {
   nodeCount?: number;
   subCount?: number;
   coreRunning?: boolean;
+  coreState?: CoreLifecycleState;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -26,7 +31,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
   nodeCount = 0,
   subCount = 0,
   coreRunning = false,
+  coreState,
 }) => {
+  const resolvedState = resolveCoreLifecycleState({ running: coreRunning, state: coreState });
+  const coreMeta = getCoreStatusUiMeta(resolvedState);
+  const coreStyles = getCoreStatusStyles(resolvedState);
   const navItems = [
     {
       id: 'dashboard' as NavTab,
@@ -125,7 +134,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       {/* 底部系统信息与驱动提示 */}
       <div
         onClick={() => onSelectTab('settings')}
-        title={`Mihomo (Clash Meta) 代理核心引擎，负责流量代理、分流与 TUN 虚拟网卡转发。当前：${coreRunning ? '运行中' : '已停止'}（点击前往系统设置）`}
+        title={`Mihomo (Clash Meta) 代理核心引擎，负责流量代理、分流与 TUN 虚拟网卡转发。当前：${coreMeta.sidebarTooltipStatus}（点击前往系统设置）`}
         className="group relative p-2.5 px-3 rounded-2xl bg-slate-50/90 dark:bg-white/[0.03] border border-slate-100 dark:border-white/5 hover:border-blue-500/30 flex items-center justify-between text-slate-500 transition-all cursor-pointer"
       >
         <div className="flex items-center gap-2">
@@ -135,9 +144,25 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">Mihomo 驱动</span>
         </div>
         <div className="flex items-center gap-1.5">
-          <span className={`w-1.5 h-1.5 rounded-full ${coreRunning ? 'bg-emerald-500 animate-pulse shadow-xs shadow-emerald-500/50' : 'bg-slate-400'}`} />
-          <span className={`text-[10px] font-bold ${coreRunning ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-500 dark:text-slate-400'}`}>
-            {coreRunning ? '在线' : '离线'}
+          {coreMeta.isTransitioning ? (
+            <Loader2 className={`w-3 h-3 animate-spin ${coreStyles.textClass}`} />
+          ) : (
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${
+                resolvedState === 'running'
+                  ? 'bg-emerald-500 animate-pulse shadow-xs shadow-emerald-500/50'
+                  : 'bg-slate-400'
+              }`}
+            />
+          )}
+          <span
+            className={`text-[10px] font-bold ${
+              resolvedState === 'stopped'
+                ? 'text-slate-500 dark:text-slate-400'
+                : coreStyles.textClass
+            }`}
+          >
+            {coreMeta.sidebarStatusLabel}
           </span>
         </div>
 

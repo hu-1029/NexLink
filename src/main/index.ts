@@ -14,6 +14,7 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { registerIpcHandlers } from './ipc';
 import { IPC_CHANNELS } from '../shared/ipc-events';
+import { getCoreStatusUiMeta, resolveCoreLifecycleState } from '../shared/core-status';
 import { mihomoManager } from './core/mihomo-process';
 import { storageManager } from './storage/store';
 import { subscriptionManager } from './subscription/manager';
@@ -185,6 +186,7 @@ export function updateTrayContextMenu(): void {
   if (!tray) return;
   const settings = storageManager.getSettings();
   const coreStatus = mihomoManager.getStatus();
+  const coreMeta = getCoreStatusUiMeta(resolveCoreLifecycleState(coreStatus), coreStatus.version);
 
   const contextMenu = Menu.buildFromTemplate([
     {
@@ -199,7 +201,7 @@ export function updateTrayContextMenu(): void {
     },
     { type: 'separator' },
     {
-      label: coreStatus.running ? '代理内核：运行中' : '代理内核：未启动',
+      label: coreMeta.trayMenuLabel,
       enabled: false,
     },
     {
@@ -363,8 +365,9 @@ export function updateTrayState(resourcesDir?: string, force: boolean = false): 
   const dir = resourcesDir || getResourcesDir();
   const settings = storageManager.getSettings();
   const coreStatus = mihomoManager.getStatus();
+  const coreState = resolveCoreLifecycleState(coreStatus);
   const isTun = coreStatus.running ? Boolean(coreStatus.tunActive) : Boolean(settings.tunMode);
-  const fingerprint = `${coreStatus.running}|${isTun}|${Boolean(settings.systemProxy)}|${coreStatus.mode || settings.mode || 'rule'}`;
+  const fingerprint = `${coreState}|${isTun}|${Boolean(settings.systemProxy)}|${coreStatus.mode || settings.mode || 'rule'}`;
   if (!force && fingerprint === lastTrayFingerprint) return;
   lastTrayFingerprint = fingerprint;
 
@@ -605,6 +608,9 @@ function createWindow(resourcesDir?: string): void {
 
   registerIpcHandlers(mainWindow, {
     onSettingsUpdated: () => {
+      updateTrayState(dir);
+    },
+    onCoreStatusUpdated: () => {
       updateTrayState(dir);
     },
   });

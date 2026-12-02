@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import type {
   AppSettings,
+  CoreLifecycleState,
   ThemeMode,
   TunServiceStatus,
   UwpAppItem,
@@ -35,6 +36,8 @@ import type {
   UpdateDownloadProgress,
   WintunDriverStatus,
 } from '../../../shared/types';
+import { getCoreStatusUiMeta, resolveCoreLifecycleState } from '../../../shared/core-status';
+import { getCoreStatusStyles } from '../../utils/coreStatusStyle';
 import { applyThemeColors, getDefaultColorsForTheme } from '../../utils/themeManager';
 
 interface SettingsPageProps {
@@ -44,6 +47,7 @@ interface SettingsPageProps {
   systemProxy: boolean;
   onToggleProxy: () => void;
   coreRunning: boolean;
+  coreLifecycleState?: CoreLifecycleState;
   onToggleCore: () => void;
   onRestartCore?: () => void;
   settings?: AppSettings;
@@ -60,6 +64,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   systemProxy,
   onToggleProxy,
   coreRunning,
+  coreLifecycleState,
   onToggleCore,
   onRestartCore,
   settings,
@@ -68,6 +73,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   onToggleTun,
   onUpdateSettings,
 }) => {
+  const resolvedCoreState = resolveCoreLifecycleState({
+    running: coreRunning,
+    state: coreLifecycleState,
+  });
+  const coreMeta = getCoreStatusUiMeta(resolvedCoreState);
+  const coreStyles = getCoreStatusStyles(resolvedCoreState);
   const [tunMode, setTunMode] = useState(settings?.tunMode || false);
   const [autoLaunch, setAutoLaunch] = useState(settings?.autoLaunch || false);
   const [silentStart, setSilentStart] = useState(settings?.silentStart || false);
@@ -1363,13 +1374,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     Mihomo Meta 核心
                   </span>
                   <span
-                    className={`text-[10px] px-2 py-0.5 rounded-full font-semibold font-mono border ${
-                      coreRunning
-                        ? 'bg-emerald-50 text-emerald-600 border-emerald-200/60 dark:bg-emerald-500/10 dark:text-emerald-400'
-                        : 'bg-amber-50 text-amber-600 border-amber-200/60 dark:bg-amber-500/10 dark:text-amber-400'
-                    }`}
+                    className={`text-[10px] px-2 py-0.5 rounded-full font-semibold font-mono border ${coreStyles.softBadgeClass}`}
                   >
-                    {coreRunning ? '运行中' : '已停止'}
+                    {coreMeta.settingsBadgeLabel}
                   </span>
                 </div>
                 <span className="text-xs font-mono text-slate-400 block mt-0.5">
@@ -1379,10 +1386,17 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               <Button
                 variant="secondary"
                 size="md"
+                disabled={coreMeta.isTransitioning}
                 onClick={coreRunning && onRestartCore ? onRestartCore : onToggleCore}
-                icon={<RefreshCw className="w-3.5 h-3.5" />}
+                icon={<RefreshCw className={`w-3.5 h-3.5 ${coreMeta.isTransitioning ? 'animate-spin' : ''}`} />}
               >
-                {coreRunning ? '重启核心' : '启动核心'}
+                {resolvedCoreState === 'starting'
+                  ? '启动中...'
+                  : resolvedCoreState === 'stopping'
+                    ? '关闭中...'
+                    : coreRunning
+                      ? '重启核心'
+                      : '启动核心'}
               </Button>
             </div>
 

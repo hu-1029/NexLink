@@ -1,4 +1,4 @@
-import React, { useState, useEffect, Suspense } from 'react';
+import React, { useState, useEffect, useRef, Suspense } from 'react';
 import { Titlebar } from './layouts/Titlebar';
 import { Sidebar, type NavTab } from './layouts/Sidebar';
 import { ToastContainer, showToast } from './components/common/Toast';
@@ -20,6 +20,7 @@ import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { ArrowUpCircle, CheckCircle2, Shield, RefreshCw, AlertCircle } from 'lucide-react';
 import type { UpdateDownloadProgress } from '../shared/types';
 import type { AppInfo, AppSettings, CoreStatus, ThemeMode } from '../shared/types';
+import { isCoreTransitioningState, resolveCoreLifecycleState } from '../shared/core-status';
 import { applyThemeColors, getDefaultColorsForTheme, resolveIsDark } from './utils/themeManager';
 
 function applyThemeToDocument(mode: ThemeMode, systemPrefersDark?: boolean): void {
@@ -40,12 +41,14 @@ export const App: React.FC = () => {
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
   const [coreStatus, setCoreStatus] = useState<CoreStatus>({
     running: false,
+    state: 'stopped',
     version: 'Mihomo Meta v1.19.32',
     mixedPort: 7890,
     apiPort: 9097,
     uptime: 0,
     mode: 'rule',
   });
+  const isCoreOpInFlightRef = useRef(false);
   const [systemProxy, setSystemProxy] = useState<boolean>(false);
   const [settings, setSettings] = useState<AppSettings>({
     theme: 'dark',
@@ -180,7 +183,14 @@ export const App: React.FC = () => {
       // 启动自适应重查，确保冷启动阶段核心拉起后界面即时从未启动秒变为运行中
       const checkTimers = [800, 1800, 3000].map((delay) =>
         setTimeout(() => {
-          window.nexlinkAPI?.core.getStatus().then(setCoreStatus).catch(() => {});
+          window.nexlinkAPI?.core
+            .getStatus()
+            .then((status) => {
+              if (!isCoreOpInFlightRef.current) {
+                setCoreStatus(status);
+              }
+            })
+            .catch(() => {});
         }, delay)
       );
 
@@ -245,7 +255,14 @@ export const App: React.FC = () => {
   // 切换到仪表盘时同步刷新核心状态（确保运行时长等动态指标实时准确）
   useEffect(() => {
     if (currentTab === 'dashboard' && window.nexlinkAPI?.core?.getStatus) {
-      window.nexlinkAPI.core.getStatus().then(setCoreStatus).catch(() => {});
+      window.nexlinkAPI.core
+        .getStatus()
+        .then((status) => {
+          if (!isCoreOpInFlightRef.current) {
+            setCoreStatus(status);
+          }
+        })
+        .catch(() => {});
     }
   }, [currentTab]);
 
@@ -444,70 +461,106 @@ export const App: React.FC = () => {
   };
 
   const handleToggleCore = async () => {
-    if (isCoreBusy) return;
+    const currentCoreState = resolveCoreLifecycleState(coreStatus);
+    if (isCoreBusy || isCoreTransitioningState(currentCoreState)) return;
     if (!window.nexlinkAPI?.core) {
-      setCoreStatus((prev) => ({ ...prev, running: !prev.running }));
+      setCoreStatus((prev) => {
+        const nextRunning = !prev.running;
+        return {
+          ...prev,
+          running: nextRunning,
+          state: nextRunning ? 'running' : 'stopped',
+          ...(nextRunning ? {} : { tunActive: false }),
+        };
+      });
       return;
     }
+    const isStoppingAction = coreStatus.running;
+    isCoreOpInFlightRef.current = true;
     setIsCoreBusy(true);
+    setCoreStatus((prev) => ({
+      ...prev,
+      running: false,
+      tunActive: false,
+      state: isStoppingAction ? 'stopping' : 'starting',
+    }));
     try {
-      if (coreStatus.running) {
+      if (isStoppingAction) {
         await window.nexlinkAPI.core.stop();
-        setCoreStatus((prev) => ({ ...prev, running: false, tunActive: false }));
+        const status = await window.nexlinkAPI.core.getStatus();
+        setCoreStatus(status);
       } else {
         const res = await window.nexlinkAPI.core.start({
           nodes: useProxyStore.getState().nodes,
           selectedNodeName: resolveSelectedOutboundName(),
         });
+        const status = await window.nexlinkAPI.core.getStatus();
+        setCoreStatus(status);
         if (!res.success) {
           showToast({ type: 'error', title: '核心启动失败', message: res.error || '请检查节点或端口配置' });
-        } else {
-          const status = await window.nexlinkAPI.core.getStatus();
-          setCoreStatus(status);
-          if (res.warning) {
-            showToast({
-              type: 'warning',
-              title: 'TUN 模式已安全降级',
-              message: res.warning,
-              durationMs: 5000,
-            });
-          }
+        } else if (res.warning) {
+          showToast({
+            type: 'warning',
+            title: 'TUN 模式已安全降级',
+            message: res.warning,
+            durationMs: 5000,
+          });
         }
       }
     } catch (err: any) {
+      const status = await window.nexlinkAPI.core.getStatus().catch(() => null);
+      if (status) {
+        setCoreStatus(status);
+      } else {
+        setCoreStatus((prev) => ({ ...prev, running: false, state: 'stopped', tunActive: false }));
+      }
       showToast({ type: 'error', title: '核心操作异常', message: err?.message || '未知错误' });
     } finally {
+      isCoreOpInFlightRef.current = false;
       setIsCoreBusy(false);
     }
   };
 
   const handleRestartCore = async () => {
-    if (isCoreBusy || !window.nexlinkAPI?.core) return;
+    const currentCoreState = resolveCoreLifecycleState(coreStatus);
+    if (isCoreBusy || isCoreTransitioningState(currentCoreState) || !window.nexlinkAPI?.core) return;
+    isCoreOpInFlightRef.current = true;
     setIsCoreBusy(true);
+    setCoreStatus((prev) => ({
+      ...prev,
+      running: false,
+      tunActive: false,
+      state: prev.running ? 'stopping' : 'starting',
+    }));
     try {
       const res = await window.nexlinkAPI.core.restart({
         nodes: useProxyStore.getState().nodes,
         selectedNodeName: resolveSelectedOutboundName(),
       });
+      const status = await window.nexlinkAPI.core.getStatus();
+      setCoreStatus(status);
       if (!res.success) {
         showToast({ type: 'error', title: '核心重启失败', message: res.error || '未知错误' });
+      } else if (res.warning) {
+        showToast({
+          type: 'warning',
+          title: '代理核心已重启（TUN 已降级）',
+          message: res.warning,
+          durationMs: 5000,
+        });
       } else {
-        const status = await window.nexlinkAPI.core.getStatus();
-        setCoreStatus(status);
-        if (res.warning) {
-          showToast({
-            type: 'warning',
-            title: '代理核心已重启（TUN 已降级）',
-            message: res.warning,
-            durationMs: 5000,
-          });
-        } else {
-          showToast({ type: 'success', title: '代理核心已重启', durationMs: 2500 });
-        }
+        showToast({ type: 'success', title: '代理核心已重启', durationMs: 2500 });
       }
     } catch (err: any) {
+      const status = await window.nexlinkAPI.core.getStatus().catch(() => null);
+      if (status) {
+        setCoreStatus(status);
+      } else {
+        setCoreStatus((prev) => ({ ...prev, running: false, state: 'stopped', tunActive: false }));
+      }
       showToast({ type: 'error', title: '核心重启异常', message: err?.message || '未知错误' });
     } finally {
+      isCoreOpInFlightRef.current = false;
       setIsCoreBusy(false);
     }
   };
@@ -530,6 +583,7 @@ export const App: React.FC = () => {
         theme={theme}
         onToggleTheme={handleToggleTheme}
         coreRunning={coreStatus.running}
+        coreState={coreStatus.state}
         systemProxy={systemProxy}
         appVersion={appInfo?.version}
       />
@@ -543,6 +597,7 @@ export const App: React.FC = () => {
           nodeCount={nodeCount}
           subCount={subCount}
           coreRunning={coreStatus.running}
+          coreState={coreStatus.state}
         />
 
         {/* 右侧主视窗内容区 */}
@@ -598,6 +653,7 @@ export const App: React.FC = () => {
                 systemProxy={systemProxy}
                 onToggleProxy={handleToggleSystemProxy}
                 coreRunning={coreStatus.running}
+                coreLifecycleState={coreStatus.state}
                 onToggleCore={handleToggleCore}
                 onRestartCore={handleRestartCore}
                 settings={settings}

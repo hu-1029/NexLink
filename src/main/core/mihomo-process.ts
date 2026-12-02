@@ -9,7 +9,8 @@ import crypto from 'crypto';
 import fs from 'fs';
 import net from 'net';
 import path from 'path';
-import type { AppSettings, CoreStatus, LogItem, ProxyNode, TrafficStats, TunServiceStatus } from '../../shared/types';
+import type { AppSettings, CoreLifecycleState, CoreStatus, LogItem, ProxyNode, TrafficStats, TunServiceStatus } from '../../shared/types';
+import { resolveCoreLifecycleState } from '../../shared/core-status';
 import { isCurrentProcessAdmin } from '../network/tun-checker';
 import { tunServiceManager } from '../network/service-manager';
 import { ensureWintunDriver, getWintunStatus, type WintunDriverStatus } from '../network/wintun-manager';
@@ -462,12 +463,38 @@ export class MihomoProcessManager {
   private apiClient: MihomoApiClient;
   private currentStatus: CoreStatus = {
     running: false,
+    state: 'stopped',
     version: 'Mihomo Meta v1.19.32',
     mixedPort: 7890,
     apiPort: 9097,
     uptime: 0,
     mode: 'rule',
   };
+
+  private setLifecycleState(
+    state: CoreLifecycleState,
+    extra?: Partial<CoreStatus>,
+    emit: boolean = true
+  ): void {
+    const prevState = resolveCoreLifecycleState(this.currentStatus);
+    this.currentStatus = {
+      ...this.currentStatus,
+      ...extra,
+      state,
+      running: state === 'running',
+      ...(state !== 'running' ? { tunActive: false } : {}),
+    };
+    if (state === 'starting') {
+      this.currentStatus.error = undefined;
+    }
+    if (state === 'stopped' || state === 'starting') {
+      this.startTime = 0;
+      this.currentStatus.uptime = 0;
+    }
+    if (emit && (prevState !== state || Boolean(extra))) {
+      this.onStatusCallback?.({ ...this.currentStatus });
+    }
+  }
 
   private apiSecret: string = '';
   private mihomoExePath: string = '';
@@ -999,6 +1026,10 @@ export class MihomoProcessManager {
 
     this.cleanupTunRoutesSync();
     this.currentStatus.running = false;
+    this.currentStatus.tunActive = false;
+    if (!this.isStopping && this.currentStatus.state !== 'starting') {
+      this.currentStatus.state = 'stopped';
+    }
   }
 
   /**
@@ -1023,6 +1054,7 @@ export class MihomoProcessManager {
 
     this.stopServiceWatchdog();
     this.isStopping = false;
+    this.setLifecycleState('starting');
     const { nodes, settings, selectedNodeName } = options;
     const mixedPort = settings.mixedPort || 7890;
     const apiPort = settings.apiPort || 9097;
@@ -1123,12 +1155,14 @@ export class MihomoProcessManager {
       if (!isMixedPortAvail) {
         const errorMsg = `代理端口 ${mixedPort} 及后续顺延端口均被占用，无法启动！\n请退出冲突软件后再开启核心。`;
         console.error('[MihomoProcess]', errorMsg);
+        this.setLifecycleState('stopped');
         return { success: false, error: errorMsg };
       }
 
       if (!isApiPortAvail) {
         const errorMsg = `控制端口 ${apiPort} 及后续顺延端口均被占用，无法启动！\n请退出冲突软件后再开启核心。`;
         console.error('[MihomoProcess]', errorMsg);
+        this.setLifecycleState('stopped');
         return { success: false, error: errorMsg };
       }
 
@@ -1159,6 +1193,7 @@ export class MihomoProcessManager {
       if (!validation.valid) {
         const errorMsg = `配置校验失败，已拒绝启动:\n${validation.error}`;
         console.error('[MihomoProcess]', errorMsg);
+        this.setLifecycleState('stopped');
         return { success: false, error: errorMsg };
       }
 
@@ -1183,6 +1218,7 @@ export class MihomoProcessManager {
           logPath: this.logPath,
         });
         if (!svcRes.ok) {
+          this.setLifecycleState('stopped');
           return {
             success: false,
             error: `通过虚拟网卡服务启动核心失败: ${svcRes.error || '未知错误'}`,
@@ -1295,9 +1331,9 @@ export class MihomoProcessManager {
 
           this.process = null;
           this.processStartedAt = undefined;
-          this.currentStatus.running = false;
-          this.currentStatus.tunActive = false;
-          this.onStatusCallback?.({ ...this.currentStatus });
+          if (resolveCoreLifecycleState(this.currentStatus) !== 'starting') {
+            this.setLifecycleState('stopped');
+          }
 
           const liveSystemProxy = storageManager.getBaseDir()
             ? Boolean(storageManager.getSettings().systemProxy)
@@ -1317,6 +1353,9 @@ export class MihomoProcessManager {
 
       for (let i = 0; i < 25; i++) {
         await new Promise((resolve) => setTimeout(resolve, 150));
+        if (this.runMode === 'sidecar' && !this.process) {
+          break;
+        }
         try {
           if (!apiReady) {
             const version = await this.apiClient.getVersion();
@@ -1338,7 +1377,7 @@ export class MihomoProcessManager {
 
       if (!apiReady) {
         console.error('[MihomoProcess] Mihomo 控制 API 响应超时，强制终止进程');
-        await this.stopInternal();
+        await this.stopCoreInternal({ skipStoppingEmit: true });
         return {
           success: false,
           error: `Mihomo 核心启动失败或控制端口响应超时 (127.0.0.1:${actualApiPort})。\n${lastStderrOutput || '请查看运行日志 logs/mihomo.log 了解详情。'}`,
@@ -1347,7 +1386,7 @@ export class MihomoProcessManager {
 
       if (!proxyPortReady) {
         console.error(`[MihomoProcess] Mihomo 代理端口 (127.0.0.1:${actualMixedPort}) 握手失败，停止核心`);
-        await this.stopInternal();
+        await this.stopCoreInternal({ skipStoppingEmit: true });
         return {
           success: false,
           error: `Mihomo 核心已拉起但代理端口未能成功监听 (127.0.0.1:${actualMixedPort})。\n可能该端口被外部程序抢占或安全软件拦截。\n${lastStderrOutput || '请查看运行日志 logs/mihomo.log 了解详情。'}`,
@@ -1361,6 +1400,7 @@ export class MihomoProcessManager {
       }
       this.currentStatus = {
         running: true,
+        state: 'running',
         version: this.currentStatus.version,
         mixedPort: actualMixedPort,
         apiPort: actualApiPort,
@@ -1430,7 +1470,7 @@ export class MihomoProcessManager {
       };
     } catch (err: any) {
       console.error('[MihomoProcess] 启动过程发生未捕获异常:', err.message);
-      await this.stopInternal();
+      await this.stopCoreInternal({ skipStoppingEmit: true });
       return {
         success: false,
         error: `启动异常: ${err.message}`,
@@ -1446,8 +1486,23 @@ export class MihomoProcessManager {
   }
 
   private async stopInternal(): Promise<boolean> {
+    return this.stopCoreInternal();
+  }
+
+  private async stopCoreInternal(options?: {
+    skipStoppingEmit?: boolean;
+    finalState?: 'stopped' | 'starting';
+  }): Promise<boolean> {
+    const wasActive =
+      this.currentStatus.running ||
+      Boolean(this.process) ||
+      Boolean(this.serviceCorePid);
+    const wasTunActive = Boolean(this.currentStatus.tunActive || this.tunActivatedInSession);
     this.isStopping = true;
     this.stopServiceWatchdog();
+    if (wasActive && !options?.skipStoppingEmit) {
+      this.setLifecycleState('stopping');
+    }
 
     // 1. 停止流量监听与日志监听
     if (this.trafficStopFn) {
@@ -1496,7 +1551,7 @@ export class MihomoProcessManager {
     // 4. 清算可能残留的孤儿进程与路由黑洞（跳过已由活跃句柄安全终止的同一 PID，杜绝重复终止）
     this.forceKillAllSync(killedLive ? proc?.pid : undefined);
 
-    if (this.currentStatus.tunActive || this.tunActivatedInSession) {
+    if (wasTunActive) {
       await tunServiceManager.cleanupRoutesViaService().catch(() => {});
       this.tunActivatedInSession = false;
     }
@@ -1516,9 +1571,8 @@ export class MihomoProcessManager {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
 
-    this.currentStatus.running = false;
-    this.currentStatus.tunActive = false;
-    this.onStatusCallback?.({ ...this.currentStatus });
+    this.isStopping = false;
+    this.setLifecycleState(options?.finalState ?? 'stopped');
     console.log('[MihomoProcess] Mihomo 核心已安全停止，端口已释放，代理已恢复');
     return true;
   }
@@ -1657,9 +1711,7 @@ export class MihomoProcessManager {
 
         const mixedPort = this.currentStatus.mixedPort || 7890;
         this.serviceCorePid = undefined;
-        this.currentStatus.running = false;
-        this.currentStatus.tunActive = false;
-        this.onStatusCallback?.({ ...this.currentStatus });
+        this.setLifecycleState('stopped');
 
         const liveProxy = this.serviceWatchdogHooks?.isSystemProxyEnabled
           ? this.serviceWatchdogHooks.isSystemProxyEnabled()
@@ -1702,8 +1754,14 @@ export class MihomoProcessManager {
     settings: AppSettings;
     selectedNodeName?: string;
   }): Promise<{ success: boolean; error?: string; warning?: string; tunDowngraded?: boolean }> {
-    await this.stopInternal();
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    const wasActive =
+      this.currentStatus.running ||
+      Boolean(this.process) ||
+      Boolean(this.serviceCorePid);
+    if (wasActive) {
+      await this.stopCoreInternal({ finalState: 'starting' });
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
     return this.startInternal(options);
   }
 
@@ -1871,7 +1929,8 @@ export class MihomoProcessManager {
     if (this.currentStatus.running && this.startTime > 0) {
       this.currentStatus.uptime = Math.floor((Date.now() - this.startTime) / 1000);
     }
-    return { ...this.currentStatus };
+    const state = resolveCoreLifecycleState(this.currentStatus);
+    return { ...this.currentStatus, state };
   }
 
   /**

@@ -193,8 +193,11 @@ export interface SystemProxyConfig {
   bypass: string;
 }
 
+export type CoreLifecycleState = 'stopped' | 'starting' | 'running' | 'stopping';
+
 export interface CoreStatus {
   running: boolean;
+  state?: CoreLifecycleState;
   version: string;
   mixedPort: number;
   apiPort: number;

@@ -33,6 +33,7 @@ import {
   RotateCcw,
   RotateCw,
   HelpCircle,
+  Loader2,
 } from 'lucide-react';
 import type {
   AppSettings,
@@ -40,6 +41,8 @@ import type {
   TrafficPeriodSummary,
   TrafficStats,
 } from '../../../shared/types';
+import { getCoreStatusUiMeta, resolveCoreLifecycleState } from '../../../shared/core-status';
+import { getCoreStatusStyles } from '../../utils/coreStatusStyle';
 
 function formatTrafficVolume(bytes: number): string {
   const safeBytes = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
@@ -765,8 +768,20 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     }
   };
 
+  const coreState = resolveCoreLifecycleState(coreStatus);
+  const coreMeta = getCoreStatusUiMeta(coreState, coreStatus.version);
+  const coreStyles = getCoreStatusStyles(coreState);
+
   // 当前出站节点信息展示 (无活动节点时展示真实状态，杜绝任何假 IP 占位)
-  const displayIP = activeNode?.server || (coreStatus.running ? '127.0.0.1' : '未连接');
+  const displayIP =
+    activeNode?.server ||
+    (coreStatus.running
+      ? '127.0.0.1'
+      : coreState === 'starting'
+        ? '启动中...'
+        : coreState === 'stopping'
+          ? '关闭中...'
+          : '未连接');
   const { countryCode: displayCountryCode } = getNodeCountry(activeNode || {});
 
   // 计算节点质量
@@ -787,17 +802,16 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         </h1>
 
         <div className="flex items-center gap-2">
-          {coreStatus.running ? (
-            <div className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 text-xs font-semibold border border-emerald-500/20">
-              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-              <span>核心正常运行 ({coreStatus.version})</span>
-            </div>
-          ) : (
-            <div className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-200/80 dark:bg-white/10 text-slate-500 text-xs font-semibold">
-              <span className="w-2 h-2 rounded-full bg-slate-400" />
-              <span>核心已停止</span>
-            </div>
-          )}
+          <div
+            className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold border transition-all ${coreStyles.pillClass}`}
+          >
+            {coreMeta.isTransitioning ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+            ) : (
+              <span className={`w-2 h-2 rounded-full ${coreStyles.dotClass}`} />
+            )}
+            <span>{coreMeta.dashboardBadgeLabel}</span>
+          </div>
         </div>
       </div>
 
@@ -812,17 +826,13 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
               <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-slate-100 dark:bg-white/5 text-slate-600 dark:text-slate-300">
                 <Activity className="w-3.5 h-3.5 text-slate-400" />
                 <span>状态</span>
-                <span
-                  className={`inline-flex items-center gap-1 font-semibold ${
-                    coreStatus.running ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'
-                  }`}
-                >
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full ${
-                      coreStatus.running ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'
-                    }`}
-                  />
-                  {coreStatus.running ? '运行中' : '已停止'}
+                <span className={`inline-flex items-center gap-1 font-semibold ${coreStyles.textClass}`}>
+                  {coreMeta.isTransitioning ? (
+                    <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                  ) : (
+                    <span className={`w-1.5 h-1.5 rounded-full ${coreStyles.dotClass}`} />
+                  )}
+                  {coreMeta.cardStatusLabel}
                 </span>
               </span>
 
@@ -880,10 +890,13 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
 
               <button
                 onClick={onToggleCore}
-                title={coreStatus.running ? '点击暂停核心' : '点击启动核心'}
-                className="relative z-10 w-14 h-14 rounded-[20px] bg-gradient-to-tr from-blue-600 to-blue-500 hover:from-blue-500 hover:to-blue-600 active:scale-95 text-white flex items-center justify-center shadow-md shadow-blue-500/30 transition-all duration-200 cursor-pointer"
+                disabled={coreMeta.isTransitioning}
+                title={coreMeta.actionButtonTitle}
+                className="relative z-10 w-14 h-14 rounded-[20px] bg-gradient-to-tr from-blue-600 to-blue-500 hover:from-blue-500 hover:to-blue-600 active:scale-95 text-white flex items-center justify-center shadow-md shadow-blue-500/30 transition-all duration-200 cursor-pointer disabled:opacity-80 disabled:cursor-wait disabled:active:scale-100"
               >
-                {coreStatus.running ? (
+                {coreMeta.isTransitioning ? (
+                  <Loader2 className="w-6 h-6 text-white animate-spin" />
+                ) : coreStatus.running ? (
                   <Pause className="w-6 h-6 fill-white text-white" />
                 ) : (
                   <Play className="w-6 h-6 fill-white text-white translate-x-0.5" />
@@ -1466,17 +1479,22 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
               {/* 3. 重启代理核心 */}
               <button
                 onClick={onRestartCore || onToggleCore}
-                className="group flex items-center gap-3 p-3 rounded-2xl bg-slate-50/80 hover:bg-blue-50/70 dark:bg-white/[0.03] dark:hover:bg-blue-500/10 text-left transition-all border border-slate-100/80 dark:border-white/5 shadow-2xs hover:border-blue-300 dark:hover:border-blue-500/40 active:scale-[0.98] cursor-pointer"
+                disabled={coreMeta.isTransitioning}
+                className="group flex items-center gap-3 p-3 rounded-2xl bg-slate-50/80 hover:bg-blue-50/70 dark:bg-white/[0.03] dark:hover:bg-blue-500/10 text-left transition-all border border-slate-100/80 dark:border-white/5 shadow-2xs hover:border-blue-300 dark:hover:border-blue-500/40 active:scale-[0.98] cursor-pointer disabled:opacity-70 disabled:cursor-wait"
               >
                 <div className="w-8 h-8 rounded-xl bg-blue-500/10 dark:bg-blue-500/20 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform">
-                  <RotateCw className="w-4 h-4 group-hover:rotate-180 transition-transform duration-300" />
+                  <RotateCw className={`w-4 h-4 ${coreMeta.isTransitioning ? 'animate-spin' : 'group-hover:rotate-180 transition-transform duration-300'}`} />
                 </div>
                 <div className="min-w-0 flex-1">
                   <div className="text-xs font-bold text-slate-800 dark:text-slate-100 group-hover:text-blue-600 dark:group-hover:text-blue-400 truncate">
                     重启代理核心
                   </div>
                   <div className="text-[10px] text-slate-400 truncate mt-0.5">
-                    平滑重启 Mihomo 内核
+                    {coreState === 'starting'
+                      ? '核心正在启动中...'
+                      : coreState === 'stopping'
+                        ? '核心正在关闭中...'
+                        : '平滑重启 Mihomo 内核'}
                   </div>
                 </div>
               </button>
@@ -1560,19 +1578,19 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                     </span>
                   </div>
                   <div className="text-[11px] text-slate-400 mt-0.5">
-                    {coreStatus.running ? '实时捕获当前网络出站请求流' : '核心未启动，暂无活动连接'}
+                    {coreMeta.connectionsSubtitle}
                   </div>
                 </div>
               </div>
 
               <span
-                className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
-                  coreStatus.running
-                    ? 'text-emerald-600 bg-emerald-50 dark:bg-emerald-500/10 dark:text-emerald-400 border border-emerald-200/50'
-                    : 'text-slate-400 bg-slate-100 dark:bg-white/5'
+                className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${
+                  coreState === 'stopped'
+                    ? 'text-slate-400 bg-slate-100 dark:bg-white/5 border-transparent'
+                    : coreStyles.softBadgeClass
                 }`}
               >
-                {coreStatus.running ? '规则分流中' : '未连接'}
+                {coreMeta.connectionsBadgeLabel}
               </span>
             </div>
 
@@ -1588,9 +1606,13 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             <div className="flex flex-col gap-1 overflow-y-auto max-h-[136px] text-xs pr-1">
               {connections.length === 0 ? (
                 <div className="py-4 text-center text-slate-400 text-[11px] font-sans">
-                  {coreStatus.running
+                  {coreState === 'running'
                     ? '当前暂无外部网络活动连接'
-                    : '代理核心处于关闭状态，未产生任何连接'}
+                    : coreState === 'starting'
+                      ? '核心正在启动，请稍候...'
+                      : coreState === 'stopping'
+                        ? '核心正在关闭并清理连接...'
+                        : '代理核心处于关闭状态，未产生任何连接'}
                 </div>
               ) : (
                 connections.map((conn, idx) => (

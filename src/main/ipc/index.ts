@@ -34,6 +34,7 @@ const networkTester = new NetworkTester(mihomoManager);
 
 export interface IpcHandlerOptions {
   onSettingsUpdated?: (settings: Partial<AppSettings>) => void;
+  onCoreStatusUpdated?: (status: CoreStatus) => void;
   ipcMainInstance?: Pick<Electron.IpcMain, 'handle' | 'removeHandler'>;
 }
 
@@ -346,6 +347,7 @@ export function registerIpcHandlers(
       }
     },
     (status) => {
+      options?.onCoreStatusUpdated?.(status);
       if (!mainWindow.isDestroyed()) {
         mainWindow.webContents.send(IPC_CHANNELS.CORE_GET_STATUS, status);
       }
