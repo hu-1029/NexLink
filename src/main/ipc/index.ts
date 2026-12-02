@@ -764,6 +764,16 @@ export function registerIpcHandlers(
       const updated = storageManager.saveSettings(newSettings);
       options?.onSettingsUpdated?.(newSettings);
 
+      const wasAutoUpdateEnabled =
+        prevSettings.autoUpdate !== false && prevSettings.autoCheckUpdate !== false;
+      const isNowAutoUpdateEnabled =
+        updated.autoUpdate !== false && updated.autoCheckUpdate !== false;
+      if (!wasAutoUpdateEnabled && isNowAutoUpdateEnabled && !mainWindow.isDestroyed()) {
+        updateService.startAutoCheck(mainWindow, 500);
+      } else if (wasAutoUpdateEnabled && !isNowAutoUpdateEnabled) {
+        updateService.stopAutoCheck();
+      }
+
       // 开机自启动与静默启动系统级联动生效
       if (
         typeof newSettings.autoLaunch === 'boolean' ||

@@ -704,10 +704,6 @@ export async function bootstrap(): Promise<void> {
     createWindow(resourcesDir);
     createTray(resourcesDir);
 
-    if (mainWindow) {
-      updateService.startAutoCheck(mainWindow);
-    }
-
     // 随后自动启动 Mihomo 内核与系统代理联动
     try {
       const settings = storageManager.getSettings();
@@ -736,6 +732,11 @@ export async function bootstrap(): Promise<void> {
       }
     } catch (err: any) {
       console.error('[NexLink] 代理内核自启动异常:', err.message);
+    }
+
+    // 在核心与系统代理/TUN 就绪后再启动后台自动更新调度器（首检 + 失败重试 + 周期巡检）
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      updateService.startAutoCheck(mainWindow, 1500);
     }
 
     app?.on('activate', () => {

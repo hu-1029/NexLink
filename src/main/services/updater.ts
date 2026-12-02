@@ -231,13 +231,23 @@ export function extractSha256FromText(text: string, assetName?: string): string 
   return undefined;
 }
 
+export const DEFAULT_AUTO_CHECK_INTERVAL_MS = 30 * 60 * 1000;
+export const DEFAULT_AUTO_CHECK_RETRY_DELAYS_MS = [15_000, 60_000];
+
 export class UpdateService {
   private abortController: AbortController | null = null;
   private isDownloading = false;
+  private isAutoChecking = false;
   private downloadedFilePath: string | null = null;
   private downloadedFileVerified = false;
+  private downloadedVersion: string | null = null;
   private latestUpdateInfo: UpdateInfo | null = null;
   private autoCheckTimer: NodeJS.Timeout | null = null;
+  private autoCheckRetryTimer: NodeJS.Timeout | null = null;
+  private autoCheckPeriodicTimer: NodeJS.Timeout | null = null;
+  private autoCheckWindow: Electron.BrowserWindow | null = null;
+  private autoCheckActive = false;
+  private autoRetryCount = 0;
   private beforeQuitCallback?: (() => Promise<void> | void) | null = null;
 
   public setBeforeQuitCallback(cb: () => Promise<void> | void): void {
@@ -596,6 +606,7 @@ export class UpdateService {
 
     this.isDownloading = true;
     this.downloadedFileVerified = false;
+    this.downloadedVersion = null;
     this.abortController = new AbortController();
 
     const maxBytes = downloadOptions?.maxBytes ?? 300 * 1024 * 1024; // 300MB 安装包安全上限
@@ -723,6 +734,7 @@ export class UpdateService {
       // 校验通过，锁定受信任的下载包路径
       this.downloadedFilePath = tempFilePath;
       this.downloadedFileVerified = true;
+      this.downloadedVersion = this.latestUpdateInfo?.latestVersion || null;
       this.isDownloading = false;
 
       if (this.latestUpdateInfo) {
@@ -743,6 +755,7 @@ export class UpdateService {
     } catch (err: any) {
       this.isDownloading = false;
       this.downloadedFileVerified = false;
+      this.downloadedVersion = null;
       try {
         if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath);
       } catch (_e) {
@@ -918,61 +931,183 @@ export class UpdateService {
   }
 
   /**
-   * 启动后台自动检测调度器
+   * 执行单次后台自动检测与下载，支持网络失败自动重试与同版本防重复下载
    */
-  public startAutoCheck(mainWindow: Electron.BrowserWindow, delayMs = 3500): void {
-    if (this.autoCheckTimer) {
-      clearTimeout(this.autoCheckTimer);
-      this.autoCheckTimer = null;
+  public async runAutoCheckOnce(
+    mainWindow: Electron.BrowserWindow,
+    options?: {
+      checkFn?: () => Promise<UpdateInfo>;
+      downloadFn?: (
+        downloadUrl: string,
+        onProgress: (progress: UpdateDownloadProgress) => void
+      ) => Promise<{ success: boolean; filePath?: string; actualSha256?: string; error?: string }>;
+      retryDelaysMs?: number[];
+      scheduleRetry?: boolean;
+    }
+  ): Promise<'disabled' | 'skipped' | 'up-to-date' | 'downloaded' | 'already-downloaded' | 'error'> {
+    const settings = storageManager.getSettings();
+    const isAutoUpdateEnabled = settings.autoUpdate !== false && settings.autoCheckUpdate !== false;
+    if (!isAutoUpdateEnabled) {
+      console.log('[UpdateService] 用户已关闭自动更新，跳过后台自动检测与下载');
+      return 'disabled';
     }
 
-    // 启动延时自检，避开核心与 UI 首屏渲染峰值
-    this.autoCheckTimer = setTimeout(async () => {
-      const settings = storageManager.getSettings();
-      const isAutoUpdateEnabled = settings.autoUpdate !== false && settings.autoCheckUpdate !== false;
-      if (!isAutoUpdateEnabled) {
-        console.log('[UpdateService] 用户已关闭自动更新，跳过后台自动检测与下载');
+    if (this.isAutoChecking || this.isDownloading) {
+      return 'skipped';
+    }
+
+    const retryDelays = options?.retryDelaysMs ?? DEFAULT_AUTO_CHECK_RETRY_DELAYS_MS;
+    const scheduleRetry = (reason: string) => {
+      if (options?.scheduleRetry === false) return;
+      if (!this.autoCheckActive && options?.scheduleRetry !== true) return;
+      if (this.autoRetryCount >= retryDelays.length) return;
+      const delay = retryDelays[this.autoRetryCount++];
+      if (this.autoCheckRetryTimer) {
+        clearTimeout(this.autoCheckRetryTimer);
+      }
+      console.log(`[UpdateService] ${reason}，将在 ${Math.round(delay / 1000)} 秒后自动重试检测更新`);
+      this.autoCheckRetryTimer = setTimeout(() => {
+        this.autoCheckRetryTimer = null;
+        const targetWin = this.autoCheckWindow || mainWindow;
+        if (targetWin && !targetWin.isDestroyed()) {
+          void this.runAutoCheckOnce(targetWin, options);
+        }
+      }, delay);
+      this.autoCheckRetryTimer.unref?.();
+    };
+
+    this.isAutoChecking = true;
+    try {
+      console.log('[UpdateService] 正在执行后台版本自检...');
+      const info = await (options?.checkFn ? options.checkFn() : this.checkUpdate());
+
+      if (mainWindow.isDestroyed()) {
+        return 'skipped';
+      }
+
+      if (!info.hasUpdate) {
+        if (info.error) {
+          scheduleRetry(`检查更新异常 (${info.error})`);
+          return 'error';
+        }
+        this.autoRetryCount = 0;
+        return 'up-to-date';
+      }
+
+      this.autoRetryCount = 0;
+
+      if (info.error || !info.downloadUrl || !info.expectedSha256) {
+        mainWindow.webContents.send(IPC_CHANNELS.APP_UPDATE_STATUS, {
+          status: 'error',
+          error: info.error || '未获取到官方 SHA-256 校验值，已暂停自动更新',
+          updateInfo: info,
+        });
+        return 'error';
+      }
+
+      // 若同版本安装包已在本次会话下载并通过校验，跳过重复下载与弹窗打扰
+      if (
+        this.getDownloadedFilePath() &&
+        this.downloadedVersion &&
+        info.latestVersion &&
+        this.downloadedVersion === info.latestVersion
+      ) {
+        return 'already-downloaded';
+      }
+
+      console.log(`[UpdateService] 检测到新版本发布: v${info.latestVersion}，自动在后台静默下载安装包...`);
+      mainWindow.webContents.send(IPC_CHANNELS.APP_UPDATE_STATUS, {
+        status: 'available',
+        updateInfo: info,
+      });
+
+      const sendProgress = (progress: UpdateDownloadProgress) => {
+        if (!mainWindow.isDestroyed()) {
+          mainWindow.webContents.send(IPC_CHANNELS.APP_UPDATE_STATUS, progress);
+        }
+      };
+
+      const dlRes = options?.downloadFn
+        ? await options.downloadFn(info.downloadUrl, sendProgress)
+        : await this.downloadUpdate(info.downloadUrl, sendProgress);
+
+      if (!dlRes.success) {
+        scheduleRetry(`后台下载更新失败 (${dlRes.error || '未知错误'})`);
+        return 'error';
+      }
+
+      if (info.latestVersion) {
+        this.downloadedVersion = info.latestVersion;
+      }
+      return 'downloaded';
+    } catch (err: any) {
+      console.warn('[UpdateService] 后台自动更新流程提示:', err.message);
+      scheduleRetry(`后台更新检测异常 (${err?.message || '未知错误'})`);
+      return 'error';
+    } finally {
+      this.isAutoChecking = false;
+    }
+  }
+
+  /**
+   * 启动后台自动检测调度器（首次延迟自检 + 失败重试 + 后台定时周期巡检）
+   */
+  public startAutoCheck(
+    mainWindow: Electron.BrowserWindow,
+    delayMs = 1500,
+    intervalMs = DEFAULT_AUTO_CHECK_INTERVAL_MS
+  ): void {
+    this.stopAutoCheck();
+    this.autoCheckWindow = mainWindow;
+    this.autoCheckActive = true;
+    this.autoRetryCount = 0;
+
+    const triggerScheduledCheck = () => {
+      if (!this.autoCheckActive || !this.autoCheckWindow || this.autoCheckWindow.isDestroyed()) {
+        this.stopAutoCheck();
         return;
       }
-
-      console.log('[UpdateService] 正在执行启动后台版本自检...');
-      try {
-        const info = await this.checkUpdate();
-        if (info.hasUpdate && !mainWindow.isDestroyed()) {
-          if (info.error || !info.downloadUrl || !info.expectedSha256) {
-            mainWindow.webContents.send(IPC_CHANNELS.APP_UPDATE_STATUS, {
-              status: 'error',
-              error: info.error || '未获取到官方 SHA-256 校验值，已暂停自动更新',
-              updateInfo: info,
-            });
-            return;
-          }
-          console.log(`[UpdateService] 检测到新版本发布: v${info.latestVersion}，自动在后台静默下载安装包...`);
-          mainWindow.webContents.send(IPC_CHANNELS.APP_UPDATE_STATUS, {
-            status: 'available',
-            updateInfo: info,
-          });
-
-          // 自动更新模式下，后台静默下载更新包；下载完成后前端接收 'downloaded' 状态自动弹窗提醒用户安装
-          await this.downloadUpdate(info.downloadUrl, (progress) => {
-            if (!mainWindow.isDestroyed()) {
-              mainWindow.webContents.send(IPC_CHANNELS.APP_UPDATE_STATUS, progress);
-            }
-          });
-        }
-      } catch (err: any) {
-        console.warn('[UpdateService] 后台自动更新流程提示:', err.message);
+      if (this.autoCheckRetryTimer) {
+        clearTimeout(this.autoCheckRetryTimer);
+        this.autoCheckRetryTimer = null;
       }
+      void this.runAutoCheckOnce(this.autoCheckWindow);
+    };
+
+    // 启动延时自检，避开核心与 UI 首屏渲染峰值
+    this.autoCheckTimer = setTimeout(() => {
+      this.autoCheckTimer = null;
+      triggerScheduledCheck();
     }, delayMs);
+    this.autoCheckTimer.unref?.();
+
+    // 后台周期巡检，确保长期挂载托盘期间也能及时感知新版本发布
+    if (intervalMs > 0) {
+      this.autoCheckPeriodicTimer = setInterval(() => {
+        triggerScheduledCheck();
+      }, intervalMs);
+      this.autoCheckPeriodicTimer.unref?.();
+    }
   }
 
   /**
    * 停止调度器
    */
   public stopAutoCheck(): void {
+    this.autoCheckActive = false;
+    this.autoCheckWindow = null;
+    this.autoRetryCount = 0;
     if (this.autoCheckTimer) {
       clearTimeout(this.autoCheckTimer);
       this.autoCheckTimer = null;
+    }
+    if (this.autoCheckRetryTimer) {
+      clearTimeout(this.autoCheckRetryTimer);
+      this.autoCheckRetryTimer = null;
+    }
+    if (this.autoCheckPeriodicTimer) {
+      clearInterval(this.autoCheckPeriodicTimer);
+      this.autoCheckPeriodicTimer = null;
     }
   }
 }

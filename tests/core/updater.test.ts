@@ -10,7 +10,7 @@ import {
   isValidGithubReleaseUrl,
   extractSha256FromText,
 } from '../../src/main/services/updater';
-import { StorageManager } from '../../src/main/storage/store';
+import { DEFAULT_SETTINGS, StorageManager, storageManager } from '../../src/main/storage/store';
 
 describe('软件版本检测与自动更新管理器测试 (Updater Tests)', () => {
   const updater = new UpdateService();
@@ -377,5 +377,143 @@ describe('软件版本检测与自动更新管理器测试 (Updater Tests)', () 
     assert.ok(nshSrc.includes('!macro customInstallMode'), '应通过 customInstallMode 在升级时跳过安装模式选择向导');
     assert.ok(nshSrc.includes('SetAutoClose true'), '升级进度条跑满后应自动推进');
     assert.ok(nshSrc.includes('!macro customFinishPage'), '应通过 customFinishPage 在自动升级完成进度条后自动重开新版');
+  });
+
+  test('13. 后台自动更新支持失败重试、同版本防重复下载与周期性巡检', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexlink_autocheck_test_'));
+    const origBaseDir = storageManager.getBaseDir();
+    storageManager.initialize(tmpDir);
+    storageManager.saveSettings({
+      ...DEFAULT_SETTINGS,
+      autoUpdate: true,
+      autoCheckUpdate: true,
+    });
+
+    const svc = new UpdateService();
+    const sentEvents: any[] = [];
+    const mockWin = {
+      isDestroyed: () => false,
+      webContents: {
+        send: (_ch: string, payload: any) => {
+          sentEvents.push(payload);
+        },
+      },
+    } as any;
+
+    const payload = Buffer.from('AUTO_UPDATE_INSTALLER_PAYLOAD');
+    const validSha = crypto.createHash('sha256').update(payload).digest('hex');
+
+    try {
+      // 1) 关闭自动更新时直接跳过
+      storageManager.saveSettings({ autoUpdate: false, autoCheckUpdate: false });
+      const disabledOutcome = await svc.runAutoCheckOnce(mockWin, {
+        checkFn: async () => {
+          throw new Error('should not be called');
+        },
+      });
+      assert.strictEqual(disabledOutcome, 'disabled');
+
+      // 2) 开启后首次检查因网络波动失败，自动在重试窗口后再次检查并完成静默下载
+      storageManager.saveSettings({ autoUpdate: true, autoCheckUpdate: true });
+      let checkCount = 0;
+      const firstOutcome = await svc.runAutoCheckOnce(mockWin, {
+        scheduleRetry: true,
+        retryDelaysMs: [30],
+        checkFn: async () => {
+          checkCount++;
+          if (checkCount === 1) {
+            return {
+              hasUpdate: false,
+              currentVersion: '0.1.6',
+              error: '连接更新服务器超时',
+            };
+          }
+          const okInfo = {
+            hasUpdate: true,
+            currentVersion: '0.1.6',
+            latestVersion: '0.2.0',
+            downloadUrl: 'https://github.com/hu-1029/NexLink/releases/download/v0.2.0/Windows-NexLink-Setup.exe',
+            assetName: 'Windows-NexLink-Setup.exe',
+            assetSize: payload.length,
+            expectedSha256: validSha,
+          };
+          (svc as any).latestUpdateInfo = okInfo;
+          return okInfo;
+        },
+        downloadFn: async (url, onProgress) => {
+          return await svc.downloadUpdate(url, onProgress, {
+            fetchFn: (async () => new Response(payload, { status: 200 })) as unknown as typeof fetch,
+          });
+        },
+      });
+      assert.strictEqual(firstOutcome, 'error');
+
+      // 等待 30ms 重试触发并完成下载
+      await new Promise((r) => setTimeout(r, 150));
+      assert.strictEqual(checkCount, 2, '网络异常失败后必须自动触发延迟重试');
+      assert.ok(
+        sentEvents.some((e) => e.status === 'downloaded' && e.updateInfo?.latestVersion === '0.2.0'),
+        '重试成功后必须触发 downloaded 弹窗事件'
+      );
+
+      // 3) 同一版本已在会话内下载校验完成时，后续周期巡检不得重复下载或重复弹窗
+      sentEvents.length = 0;
+      const dupOutcome = await svc.runAutoCheckOnce(mockWin, {
+        checkFn: async () => ({
+          hasUpdate: true,
+          currentVersion: '0.1.6',
+          latestVersion: '0.2.0',
+          downloadUrl: 'https://github.com/hu-1029/NexLink/releases/download/v0.2.0/Windows-NexLink-Setup.exe',
+          assetName: 'Windows-NexLink-Setup.exe',
+          assetSize: payload.length,
+          expectedSha256: validSha,
+        }),
+        downloadFn: async () => {
+          throw new Error('不应重复下载同版本更新包');
+        },
+      });
+      assert.strictEqual(dupOutcome, 'already-downloaded');
+      assert.strictEqual(sentEvents.length, 0);
+
+      // 4) startAutoCheck 必须支持定时周期调度，且 stopAutoCheck 可干净终止
+      const svc2 = new UpdateService();
+      let periodicRuns = 0;
+      svc2.runAutoCheckOnce = async () => {
+        periodicRuns++;
+        return 'up-to-date';
+      };
+      svc2.startAutoCheck(mockWin, 15, 40);
+      await new Promise((r) => setTimeout(r, 120));
+      svc2.stopAutoCheck();
+      const runsAtStop = periodicRuns;
+      assert.ok(runsAtStop >= 2, `期望至少触发 2 次（首检 + 周期巡检），实际为 ${runsAtStop}`);
+      await new Promise((r) => setTimeout(r, 80));
+      assert.strictEqual(periodicRuns, runsAtStop, 'stopAutoCheck 后不得再继续触发巡检');
+    } finally {
+      svc.stopAutoCheck();
+      const downloaded = svc.getDownloadedFilePath();
+      if (downloaded && fs.existsSync(downloaded)) {
+        fs.unlinkSync(downloaded);
+      }
+      if (origBaseDir) {
+        storageManager.initialize(origBaseDir);
+      }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('14. 主进程应在内核就绪后再启动自动更新调度，并在开关重开时重新调度', () => {
+    const mainSrc = fs.readFileSync(path.resolve('src/main/index.ts'), 'utf8');
+    const mihomoStartIdx = mainSrc.indexOf('await mihomoManager.start(');
+    const autoCheckIdx = mainSrc.indexOf('updateService.startAutoCheck(');
+    assert.ok(mihomoStartIdx > 0 && autoCheckIdx > 0);
+    assert.ok(
+      autoCheckIdx > mihomoStartIdx,
+      'updateService.startAutoCheck 应在 mihomoManager.start 完成后再启动，避免首检撞上代理未就绪'
+    );
+
+    const ipcSrc = fs.readFileSync(path.resolve('src/main/ipc/index.ts'), 'utf8');
+    assert.ok(ipcSrc.includes('updateService.startAutoCheck('), '设置页开启自动更新时应立即重新启动调度');
+    assert.ok(ipcSrc.includes('updateService.stopAutoCheck()'), '设置页关闭自动更新时应停止调度器');
   });
 });

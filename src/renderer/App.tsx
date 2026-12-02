@@ -652,6 +652,7 @@ export const App: React.FC = () => {
                 settings={settings}
                 appVersion={appInfo?.version}
                 coreVersion={coreStatus.version}
+                downloadedUpdate={downloadedUpdate}
                 onToggleTun={handleToggleTun}
                 onUpdateSettings={handleUpdateSettings}
               />
