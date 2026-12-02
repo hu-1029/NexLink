@@ -81,8 +81,30 @@ export const App: React.FC = () => {
   // 初始化从 Electron 主进程获取系统与核心状态，加载持久化数据
   useEffect(() => {
     if (window.nexlinkAPI) {
+      // 先订阅核心状态推送，再主动拉取一次当前快照，避免订阅空窗期漏状态
+      const unsubStatus = window.nexlinkAPI.core.onStatus((status) => {
+        setCoreStatus((prev) => {
+          if (status.error && status.error !== prev.error) {
+            showToast({
+              type: 'error',
+              title: '代理核心运行异常',
+              message: status.error,
+              durationMs: 6000,
+            });
+          }
+          return status;
+        });
+      });
+
       window.nexlinkAPI.getAppInfo().then(setAppInfo).catch(console.error);
-      window.nexlinkAPI.core.getStatus().then(setCoreStatus).catch(console.error);
+      window.nexlinkAPI.core
+        .getStatus()
+        .then((status) => {
+          if (!isCoreOpInFlightRef.current) {
+            setCoreStatus(status);
+          }
+        })
+        .catch(console.error);
 
       // 加载本地持久化数据 (订阅、节点、设置、状态)
       window.nexlinkAPI.storage
@@ -166,34 +188,6 @@ export const App: React.FC = () => {
         }
       });
 
-      const unsubStatus = window.nexlinkAPI.core.onStatus((status) => {
-        setCoreStatus((prev) => {
-          if (status.error && status.error !== prev.error) {
-            showToast({
-              type: 'error',
-              title: '代理核心运行异常',
-              message: status.error,
-              durationMs: 6000,
-            });
-          }
-          return status;
-        });
-      });
-
-      // 启动自适应重查，确保冷启动阶段核心拉起后界面即时从未启动秒变为运行中
-      const checkTimers = [800, 1800, 3000].map((delay) =>
-        setTimeout(() => {
-          window.nexlinkAPI?.core
-            .getStatus()
-            .then((status) => {
-              if (!isCoreOpInFlightRef.current) {
-                setCoreStatus(status);
-              }
-            })
-            .catch(() => {});
-        }, delay)
-      );
-
       const unsubUpdate = window.nexlinkAPI?.updater?.onUpdateStatus?.((status) => {
         if (status.status === 'downloaded') {
           console.log('[App] 自动下载更新完毕，弹出安装确认弹窗:', status);
@@ -205,7 +199,6 @@ export const App: React.FC = () => {
       return () => {
         unsubStatus?.();
         unsubSync?.();
-        checkTimers.forEach(clearTimeout);
         unsubUpdate?.();
       };
     }
