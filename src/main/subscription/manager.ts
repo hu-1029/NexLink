@@ -23,13 +23,16 @@ export class SubscriptionManager {
   private onDataChangedCallback?: () => void;
   private storage: StorageManager;
   private mihomo: MihomoProcessManager;
+  private fetcher: typeof fetchSubscription;
 
   constructor(
     storage: StorageManager = storageManager,
-    mihomo: MihomoProcessManager = mihomoManager
+    mihomo: MihomoProcessManager = mihomoManager,
+    fetcher: typeof fetchSubscription = fetchSubscription
   ) {
     this.storage = storage;
     this.mihomo = mihomo;
+    this.fetcher = fetcher;
   }
 
   public setOnDataChanged(callback: () => void) {
@@ -181,12 +184,39 @@ export class SubscriptionManager {
     }
   }
 
+  private mutateSubscriptionInStorage(
+    id: string,
+    mutator: (sub: ProfileItem) => ProfileItem
+  ): boolean {
+    const subs = this.storage.getSubscriptions();
+    let found = false;
+    const nextSubs = subs.map((s) => {
+      if (s.id !== id) return s;
+      found = true;
+      return mutator({ ...s });
+    });
+    if (!found) return false;
+    this.storage.saveSubscriptions(nextSubs);
+    return true;
+  }
+
   /**
    * 更新单个订阅源
    */
-  public async updateSubscription(id: string): Promise<{ success: boolean; error?: string }> {
+  public async updateSubscription(
+    id: string,
+    options?: { skipSync?: boolean }
+  ): Promise<{ success: boolean; error?: string }> {
     const existingTask = this.inFlightUpdates.get(id);
-    if (existingTask) return existingTask;
+    if (existingTask) {
+      const existingRes = await existingTask;
+      if (!options?.skipSync && existingRes.success) {
+        await this.reaggregateAndSyncCore();
+      }
+      return existingRes;
+    }
+
+    const skipSync = Boolean(options?.skipSync);
 
     const task = (async () => {
       const initialSubs = this.storage.getSubscriptions();
@@ -196,8 +226,10 @@ export class SubscriptionManager {
       }
 
       const fetchSnapshot = { ...initialTarget };
-      initialTarget.status = 'updating';
-      this.storage.saveSubscriptions([...initialSubs]);
+      this.mutateSubscriptionInStorage(id, (sub) => ({
+        ...sub,
+        status: 'updating',
+      }));
       this.onDataChangedCallback?.();
 
       const coreStatus = this.mihomo.getStatus();
@@ -208,7 +240,7 @@ export class SubscriptionManager {
           (currentSettings.dns?.enhancedMode || 'fake-ip') === 'fake-ip'
       );
 
-      const fetchResult = await fetchSubscription(fetchSnapshot, {
+      const fetchResult = await this.fetcher(fetchSnapshot, {
         allowedBaseDir: this.storage.getBaseDir(),
         allowFakeIpRange,
       });
@@ -217,31 +249,38 @@ export class SubscriptionManager {
       const pad = (n: number) => String(n).padStart(2, '0');
       const localTimeStr = `${dateObj.getFullYear()}-${pad(dateObj.getMonth() + 1)}-${pad(dateObj.getDate())} ${pad(dateObj.getHours())}:${pad(dateObj.getMinutes())}`;
 
-      // 重新读取最新订阅列表，防止异步拉取期间的新增/删除操作被旧快照覆盖 (Lost Update)
-      const latestSubs = this.storage.getSubscriptions();
-      const latestTarget = latestSubs.find((s) => s.id === id);
-      if (!latestTarget) {
-        return { success: false, error: '订阅在更新期间已被删除' };
-      }
-      latestTarget.lastCheckAt = now;
-
+      // 重新读取最新订阅列表并只替换目标订阅，防止并发更新时互相覆写 (Lost Update)
       if (fetchResult.success) {
-        latestTarget.status = 'ok';
-        latestTarget.nodeCount = fetchResult.nodes.length;
-        latestTarget.lastUpdateAt = now;
-        latestTarget.updatedAt = localTimeStr;
-        latestTarget.errorMessage = undefined;
-        latestTarget.userInfo = fetchResult.userInfo;
-        latestTarget.nodes = fetchResult.nodes;
+        const saved = this.mutateSubscriptionInStorage(id, (sub) => ({
+          ...sub,
+          lastCheckAt: now,
+          status: 'ok',
+          nodeCount: fetchResult.nodes.length,
+          lastUpdateAt: now,
+          updatedAt: localTimeStr,
+          errorMessage: undefined,
+          userInfo: fetchResult.userInfo,
+          nodes: fetchResult.nodes,
+        }));
+        if (!saved) {
+          return { success: false, error: '订阅在更新期间已被删除' };
+        }
 
-        this.storage.saveSubscriptions([...latestSubs]);
-        await this.reaggregateAndSyncCore();
+        if (!skipSync) {
+          await this.reaggregateAndSyncCore();
+        }
         this.onDataChangedCallback?.();
         return { success: true };
       } else {
-        latestTarget.status = 'error';
-        latestTarget.errorMessage = fetchResult.error || '拉取订阅失败';
-        this.storage.saveSubscriptions([...latestSubs]);
+        const saved = this.mutateSubscriptionInStorage(id, (sub) => ({
+          ...sub,
+          lastCheckAt: now,
+          status: 'error',
+          errorMessage: fetchResult.error || '拉取订阅失败',
+        }));
+        if (!saved) {
+          return { success: false, error: '订阅在更新期间已被删除' };
+        }
         this.onDataChangedCallback?.();
         return { success: false, error: fetchResult.error };
       }
@@ -256,13 +295,38 @@ export class SubscriptionManager {
   }
 
   /**
-   * 更新所有启用的订阅源
+   * 批量更新所有启用的订阅源（受控 3 并发拉取，全部完成后统一执行 1 次聚合与热重载）
    */
   public async updateAllSubscriptions(): Promise<void> {
-    const subs = [...this.storage.getSubscriptions()];
-    for (const sub of subs) {
-      if (sub.enabled === false) continue;
-      await this.updateSubscription(sub.id);
+    const targetIds = this.storage
+      .getSubscriptions()
+      .filter((s) => s.enabled !== false)
+      .map((s) => s.id);
+    if (targetIds.length === 0) return;
+
+    const CONCURRENCY = 3;
+    let cursor = 0;
+    let succeededCount = 0;
+    const workerCount = Math.min(CONCURRENCY, targetIds.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (cursor < targetIds.length) {
+        const subId = targetIds[cursor++];
+        try {
+          const res = await this.updateSubscription(subId, { skipSync: true });
+          if (res.success) {
+            succeededCount++;
+          }
+        } catch (err: any) {
+          console.warn(`[SubscriptionManager] 批量更新订阅 ${subId} 异常:`, err?.message || err);
+        }
+      }
+    });
+
+    await Promise.all(workers);
+
+    if (succeededCount > 0) {
+      await this.reaggregateAndSyncCore();
+      this.onDataChangedCallback?.();
     }
   }
 

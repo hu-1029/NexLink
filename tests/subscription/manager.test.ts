@@ -295,4 +295,81 @@ describe('订阅生命周期管理 SubscriptionManager 单元测试', () => {
     }
     assert.ok(true);
   });
+
+  it('8. P1-10：updateAllSubscriptions 采用受控 3 并发拉取且结束后仅触发 1 次聚合与核心热重载，单条更新保持立即重载', async () => {
+    const batchDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexlink_test_batch_sub_'));
+    const batchStorage = new StorageManager(batchDir);
+
+    let inFlightFetches = 0;
+    let maxConcurrentFetches = 0;
+    let reloadCount = 0;
+    const fetchedIds: string[] = [];
+
+    const mockBatchMihomo = {
+      getStatus: () => ({ running: true }),
+      hotReloadOrRestart: async () => {
+        reloadCount++;
+        return { success: true };
+      },
+    } as unknown as MihomoProcessManager;
+
+    const mockFetcher = async (profile: any) => {
+      inFlightFetches++;
+      maxConcurrentFetches = Math.max(maxConcurrentFetches, inFlightFetches);
+      fetchedIds.push(profile.id);
+      await new Promise((r) => setTimeout(r, 35));
+      inFlightFetches--;
+
+      if (profile.id === 'sub-fail') {
+        return { success: false, nodes: [], error: '模拟拉取失败' };
+      }
+      return {
+        success: true,
+        nodes: [
+          {
+            id: `node-${profile.id}`,
+            name: `Node-${profile.id}`,
+            type: 'vless' as const,
+            server: `${profile.id}.example.com`,
+            port: 443,
+            subscriptionId: profile.id,
+          },
+        ],
+      };
+    };
+
+    try {
+      batchStorage.saveSubscriptions([
+        { id: 'sub-1', name: 'S1', type: 'remote', url: 'https://example.com/1', nodeCount: 0, updatedAt: '', status: 'ok', enabled: true },
+        { id: 'sub-2', name: 'S2', type: 'remote', url: 'https://example.com/2', nodeCount: 0, updatedAt: '', status: 'ok', enabled: true },
+        { id: 'sub-3', name: 'S3', type: 'remote', url: 'https://example.com/3', nodeCount: 0, updatedAt: '', status: 'ok', enabled: true },
+        { id: 'sub-4', name: 'S4', type: 'remote', url: 'https://example.com/4', nodeCount: 0, updatedAt: '', status: 'ok', enabled: true },
+        { id: 'sub-fail', name: 'SFail', type: 'remote', url: 'https://example.com/fail', nodeCount: 0, updatedAt: '', status: 'ok', enabled: true },
+        { id: 'sub-disabled', name: 'SOff', type: 'remote', url: 'https://example.com/off', nodeCount: 0, updatedAt: '', status: 'ok', enabled: false },
+      ]);
+
+      const batchMgr = new SubscriptionManager(batchStorage, mockBatchMihomo, mockFetcher as any);
+      await batchMgr.updateAllSubscriptions();
+
+      assert.strictEqual(maxConcurrentFetches, 3, `受控并发数应为 3，实际为 ${maxConcurrentFetches}`);
+      assert.strictEqual(fetchedIds.includes('sub-disabled'), false, '停用订阅不应参与批量更新');
+      assert.strictEqual(reloadCount, 1, '5 条启用订阅批量更新结束后应只统一热重载 1 次');
+
+      const subsAfterBatch = batchStorage.getSubscriptions();
+      for (const id of ['sub-1', 'sub-2', 'sub-3', 'sub-4']) {
+        const sub = subsAfterBatch.find((s) => s.id === id);
+        assert.strictEqual(sub?.status, 'ok');
+        assert.strictEqual(sub?.nodeCount, 1);
+      }
+      assert.strictEqual(subsAfterBatch.find((s) => s.id === 'sub-fail')?.status, 'error');
+      assert.strictEqual(batchStorage.getNodes().length, 4);
+
+      // 验证单条 updateSubscription(id) 默认 skipSync = false，立即触发 1 次聚合热重载
+      reloadCount = 0;
+      await batchMgr.updateSubscription('sub-1');
+      assert.strictEqual(reloadCount, 1, '单条更新必须保持立即热重载行为');
+    } finally {
+      fs.rmSync(batchDir, { recursive: true, force: true });
+    }
+  });
 });
