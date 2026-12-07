@@ -622,4 +622,132 @@ describe('软件版本检测与自动更新管理器测试 (Updater Tests)', () 
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test('16. P1-9：取消后立刻重下不互相删文件，且流读取空闲卡死触发 stallTimeoutMs 自动释放锁', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexlink_p1_9_test_'));
+    const origBaseDir = storageManager.getBaseDir();
+    storageManager.initialize(tmpDir);
+
+    const payload = Buffer.from('P1_9_ATOMIC_INSTALLER_PAYLOAD_BYTES');
+    const validSha = crypto.createHash('sha256').update(payload).digest('hex');
+    const uniqueAssetName = `NexLink-P1-9-Test-${Date.now()}.exe`;
+    const releasesResp = [
+      {
+        tag_name: 'v9.9.10',
+        name: 'NexLink v9.9.10',
+        draft: false,
+        prerelease: false,
+        html_url: 'https://github.com/hu-1029/NexLink/releases/tag/v9.9.10',
+        body: 'P1-9 test release',
+        assets: [
+          {
+            name: uniqueAssetName,
+            browser_download_url: `https://github.com/hu-1029/NexLink/releases/download/v9.9.10/${uniqueAssetName}`,
+            size: payload.length,
+            digest: `sha256:${validSha}`,
+          },
+        ],
+      },
+    ];
+
+    let savedInstallerPath: string | null = null;
+    try {
+      const svc = new UpdateService();
+      const info = await svc.checkUpdate({
+        repo: 'hu-1029/NexLink',
+        fetchFn: (async () => new Response(JSON.stringify(releasesResp), { status: 200 })) as unknown as typeof fetch,
+      });
+      assert.strictEqual(info.hasUpdate, true);
+
+      // 1) 取消后立刻重新下载：Task 1 写入首段分块后卡住，cancelDownload() 后立刻启动 Task 2
+      let task1Controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+      const dl1Promise = svc.downloadUpdate(undefined, undefined, {
+        stallTimeoutMs: 5000,
+        fetchFn: (async () => {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              task1Controller = controller;
+              controller.enqueue(new Uint8Array(Buffer.from('PARTIAL_1_')));
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { 'content-length': String(payload.length) },
+          });
+        }) as unknown as typeof fetch,
+      });
+
+      // 等待 Task 1 已打开 .part.1 文件流并进入读等待
+      await new Promise((r) => setTimeout(r, 40));
+      assert.ok(task1Controller !== null);
+      assert.strictEqual(svc.cancelDownload(), true);
+
+      // 取消后立刻启动 Task 2，不应被 Task 1 的收尾清理误删最终文件或锁
+      const dl2 = await svc.downloadUpdate(undefined, undefined, {
+        stallTimeoutMs: 5000,
+        fetchFn: (async () => new Response(payload, { status: 200 })) as unknown as typeof fetch,
+      });
+      const dl1 = await dl1Promise;
+
+      assert.strictEqual(dl1.success, false);
+      assert.strictEqual(dl2.success, true, `重下应当成功: ${dl2.error}`);
+      savedInstallerPath = dl2.filePath || null;
+      assert.ok(savedInstallerPath && fs.existsSync(savedInstallerPath), '最终安装包必须完好存在于磁盘');
+      assert.deepStrictEqual(fs.readFileSync(savedInstallerPath), payload);
+      assert.strictEqual(svc.getState()?.status, 'downloaded', 'Task 1 的取消收尾绝不能污染 Task 2 的 downloaded 状态');
+
+      // 清理第一轮成品安装包以便测试空闲超时场景
+      fs.unlinkSync(savedInstallerPath);
+      savedInstallerPath = null;
+
+      // 2) 流读取空闲卡死触发 stallTimeoutMs，自动报错并释放 isDownloading 锁
+      const svcStall = new UpdateService();
+      await svcStall.checkUpdate({
+        repo: 'hu-1029/NexLink',
+        fetchFn: (async () => new Response(JSON.stringify(releasesResp), { status: 200 })) as unknown as typeof fetch,
+      });
+
+      const stallRes = await svcStall.downloadUpdate(undefined, undefined, {
+        stallTimeoutMs: 50,
+        fetchFn: (async () => {
+          const stalledStream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new Uint8Array(Buffer.from('STALL_FIRST_CHUNK_')));
+              // 故意不 close 也不再 enqueue，触发 50ms 空闲超时
+            },
+          });
+          return new Response(stalledStream, {
+            status: 200,
+            headers: { 'content-length': String(payload.length) },
+          });
+        }) as unknown as typeof fetch,
+      });
+
+      assert.strictEqual(stallRes.success, false);
+      assert.match(stallRes.error || '', /空闲超时/);
+
+      // 验证 isDownloading 锁已释放，紧接着再次发起正常下载应能顺利完成
+      const retryRes = await svcStall.downloadUpdate(undefined, undefined, {
+        stallTimeoutMs: 5000,
+        fetchFn: (async () => new Response(payload, { status: 200 })) as unknown as typeof fetch,
+      });
+      assert.strictEqual(retryRes.success, true, `空闲超时释放锁后重试应当成功: ${retryRes.error}`);
+      savedInstallerPath = retryRes.filePath || null;
+      assert.ok(savedInstallerPath && fs.existsSync(savedInstallerPath));
+
+      const tempDir = path.dirname(savedInstallerPath);
+      const leftoverParts = fs
+        .readdirSync(tempDir)
+        .filter((f) => f.startsWith(`${path.basename(savedInstallerPath)}.part.`));
+      assert.strictEqual(leftoverParts.length, 0, '不应残留任何 .part 临时文件');
+    } finally {
+      if (savedInstallerPath && fs.existsSync(savedInstallerPath)) {
+        fs.unlinkSync(savedInstallerPath);
+      }
+      if (origBaseDir) {
+        storageManager.initialize(origBaseDir);
+      }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

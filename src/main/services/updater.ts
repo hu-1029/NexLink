@@ -277,6 +277,8 @@ interface PendingUpdateMeta {
 export class UpdateService {
   private abortController: AbortController | null = null;
   private isDownloading = false;
+  private downloadTaskSeq = 0;
+  private activeDownloadTaskId = 0;
   private isAutoChecking = false;
   private downloadedFilePath: string | null = null;
   private downloadedFileVerified = false;
@@ -716,10 +718,15 @@ export class UpdateService {
               a.name.toLowerCase() === 'shasums256.txt')
         );
         if (shaAsset?.browser_download_url && validateFn(shaAsset.browser_download_url)) {
+          const shaAbortController = new AbortController();
+          const shaTimer = setTimeout(() => shaAbortController.abort(), 10_000);
           try {
             const shaRes = await fetchWithSafeRedirects(
               shaAsset.browser_download_url,
-              { headers: { 'User-Agent': 'NexLink-Desktop-Client' } },
+              {
+                headers: { 'User-Agent': 'NexLink-Desktop-Client' },
+                signal: shaAbortController.signal,
+              },
               { fetchFn: options?.fetchFn, validateUrl: options?.validateUrl }
             );
             if (shaRes.ok) {
@@ -738,6 +745,8 @@ export class UpdateService {
           } catch (_err) {
             void _err;
             shaAssetFetchFailed = true;
+          } finally {
+            clearTimeout(shaTimer);
           }
         }
       }
@@ -853,6 +862,7 @@ export class UpdateService {
       fetchFn?: typeof fetch;
       validateUrl?: (url: string) => boolean;
       maxBytes?: number;
+      stallTimeoutMs?: number;
     }
   ): Promise<{ success: boolean; filePath?: string; actualSha256?: string; error?: string }> {
     // 安全防护：优先使用主进程 checkUpdate 校验并缓存的下载地址
@@ -921,23 +931,59 @@ export class UpdateService {
       return { success: false, error: '已有更新正在下载中，请勿重复操作' };
     }
 
+    const myTaskId = ++this.downloadTaskSeq;
+    this.activeDownloadTaskId = myTaskId;
+    const isCurrentTask = () => this.activeDownloadTaskId === myTaskId;
+
+    const taskAbortController = new AbortController();
     this.isDownloading = true;
     this.downloadedFileVerified = false;
     this.downloadedVersion = null;
     this.downloadedSha256 = null;
-    this.abortController = new AbortController();
+    this.abortController = taskAbortController;
 
     const emitProgress = (progress: UpdateDownloadProgress) => {
+      if (!isCurrentTask()) return;
       this.currentState = progress;
       onProgress?.(progress);
     };
 
     const maxBytes = downloadOptions?.maxBytes ?? 300 * 1024 * 1024; // 300MB 安装包安全上限
+    const stallTimeoutMs = downloadOptions?.stallTimeoutMs ?? 30_000;
     const tempDir = Electron.app?.getPath ? Electron.app.getPath('temp') : os.tmpdir();
     const rawFileName =
       this.latestUpdateInfo?.assetName || `NexLink-Update-${Date.now()}.exe`;
     const safeFileName = path.basename(rawFileName).replace(/[^a-zA-Z0-9._-]/g, '_') || `NexLink-Update-${Date.now()}.exe`;
     const tempFilePath = path.join(tempDir, safeFileName);
+    const partFilePath = `${tempFilePath}.part.${myTaskId}`;
+
+    let fileStream: fs.WriteStream | null = null;
+    let stallTimer: ReturnType<typeof setTimeout> | null = null;
+    let stallTimedOut = false;
+
+    const clearStallTimer = () => {
+      if (stallTimer !== null) {
+        clearTimeout(stallTimer);
+        stallTimer = null;
+      }
+    };
+
+    const closeAndRemovePartFile = async () => {
+      const stream = fileStream;
+      fileStream = null;
+      if (stream && !stream.closed && !stream.destroyed) {
+        await new Promise<void>((resolve) => {
+          stream.once('close', () => resolve());
+          stream.destroy();
+          setTimeout(resolve, 200);
+        });
+      }
+      try {
+        if (fs.existsSync(partFilePath)) fs.unlinkSync(partFilePath);
+      } catch (_e) {
+        void _e;
+      }
+    };
 
     try {
       emitProgress({
@@ -955,7 +1001,7 @@ export class UpdateService {
           headers: {
             'User-Agent': 'NexLink-Desktop-Client',
           },
-          signal: this.abortController.signal,
+          signal: taskAbortController.signal,
         },
         { fetchFn: downloadOptions?.fetchFn, validateUrl }
       );
@@ -971,9 +1017,10 @@ export class UpdateService {
       }
 
       const totalBytes = contentLength || this.latestUpdateInfo?.assetSize || 0;
-      const fileStream = fs.createWriteStream(tempFilePath);
+      fileStream = fs.createWriteStream(partFilePath);
+      const activeStream = fileStream;
       let streamError: Error | null = null;
-      fileStream.on('error', (err) => {
+      activeStream.on('error', (err) => {
         streamError = err;
       });
       const sha256Hash = crypto.createHash('sha256');
@@ -988,22 +1035,88 @@ export class UpdateService {
       let lastTransferred = 0;
       let currentSpeed = 0;
 
+      const readWithStallTimeout = async () => {
+        if (taskAbortController.signal.aborted) {
+          throw Object.assign(new Error('The operation was aborted'), { name: 'AbortError' });
+        }
+        return await new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
+          clearStallTimer();
+          let settled = false;
+
+          const cleanup = () => {
+            clearStallTimer();
+            taskAbortController.signal.removeEventListener('abort', onAbort);
+          };
+
+          const onAbort = () => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reader.cancel().catch(() => {});
+            reject(Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }));
+          };
+
+          taskAbortController.signal.addEventListener('abort', onAbort, { once: true });
+
+          if (stallTimeoutMs > 0) {
+            stallTimer = setTimeout(() => {
+              if (settled) return;
+              settled = true;
+              stallTimedOut = true;
+              cleanup();
+              taskAbortController.abort();
+              reader.cancel().catch(() => {});
+              reject(new Error('下载连接空闲超时，请重试'));
+            }, stallTimeoutMs);
+          }
+
+          reader.read().then(
+            (res) => {
+              cleanup();
+              if (!settled) {
+                settled = true;
+                resolve(res);
+              }
+            },
+            (err) => {
+              cleanup();
+              if (!settled) {
+                settled = true;
+                reject(err);
+              }
+            }
+          );
+        });
+      };
+
       while (true) {
-        const { done, value } = await reader.read();
+        const { done, value } = await readWithStallTimeout();
         if (done) break;
+        if (!isCurrentTask() || taskAbortController.signal.aborted) {
+          await reader.cancel().catch(() => {});
+          throw Object.assign(new Error('The operation was aborted'), { name: 'AbortError' });
+        }
 
         if (streamError) throw streamError;
         const buffer = Buffer.from(value);
         transferred += buffer.length;
         if (transferred > maxBytes) {
           await reader.cancel().catch(() => {});
-          fileStream.destroy();
+          activeStream.destroy();
           throw new Error('更新包下载体积超过安全上限，已主动中止');
         }
-        if (!fileStream.write(buffer)) {
+        if (!activeStream.write(buffer)) {
           await new Promise<void>((resolve, reject) => {
-            fileStream.once('drain', resolve);
-            fileStream.once('error', reject);
+            const onDrain = () => {
+              activeStream.removeListener('error', onErr);
+              resolve();
+            };
+            const onErr = (err: Error) => {
+              activeStream.removeListener('drain', onDrain);
+              reject(err);
+            };
+            activeStream.once('drain', onDrain);
+            activeStream.once('error', onErr);
           });
         }
         sha256Hash.update(buffer);
@@ -1028,31 +1141,47 @@ export class UpdateService {
         }
       }
 
+      clearStallTimer();
+
       await new Promise<void>((resolve, reject) => {
-        fileStream.end(() => resolve());
-        fileStream.on('error', reject);
+        activeStream.end(() => resolve());
+        activeStream.once('error', reject);
       });
+      fileStream = null;
+
+      if (!isCurrentTask() || taskAbortController.signal.aborted) {
+        await closeAndRemovePartFile();
+        return { success: false, error: '用户已取消下载' };
+      }
 
       // 计算下载所得文件的真实 SHA256 哈希并强制比对 expectedSha256 (Fail-Closed)
       const actualSha256 = sha256Hash.digest('hex').toLowerCase();
       if (actualSha256 !== expectedSha256) {
-        try {
-          if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath);
-        } catch (_e) {
-          void _e;
-        }
-        this.downloadedFilePath = null;
-        this.downloadedFileVerified = false;
-        this.downloadedSha256 = null;
-        this.isDownloading = false;
-
+        await closeAndRemovePartFile();
         const hashMismatchError = `更新包完整性校验失败：文件 SHA256 散列值不匹配 (预期: ${expectedSha256.slice(0, 10)}..., 实际: ${actualSha256.slice(0, 10)}...)，文件可能已损坏或遭遇恶意篡改。`;
-        emitProgress({
-          status: 'error',
-          error: hashMismatchError,
-          updateInfo: this.latestUpdateInfo || undefined,
-        });
+        if (isCurrentTask()) {
+          this.downloadedFilePath = null;
+          this.downloadedFileVerified = false;
+          this.downloadedSha256 = null;
+          this.isDownloading = false;
+          this.activeDownloadTaskId = 0;
+          emitProgress({
+            status: 'error',
+            error: hashMismatchError,
+            updateInfo: this.latestUpdateInfo || undefined,
+          });
+        }
         return { success: false, error: hashMismatchError };
+      }
+
+      // 校验通过后，将 .part 临时文件原子重命名为最终目标文件（不破坏既有合法包）
+      try {
+        fs.renameSync(partFilePath, tempFilePath);
+      } catch {
+        if (fs.existsSync(tempFilePath)) {
+          fs.unlinkSync(tempFilePath);
+        }
+        fs.renameSync(partFilePath, tempFilePath);
       }
 
       // 校验通过，锁定受信任的下载包路径并持久化元数据（确保重启或“稍后安装”后状态不丢失）
@@ -1061,6 +1190,7 @@ export class UpdateService {
       this.downloadedVersion = this.latestUpdateInfo?.latestVersion || null;
       this.downloadedSha256 = actualSha256;
       this.isDownloading = false;
+      this.activeDownloadTaskId = 0;
 
       if (this.latestUpdateInfo) {
         this.latestUpdateInfo.actualSha256 = actualSha256;
@@ -1068,7 +1198,7 @@ export class UpdateService {
 
       this.persistPendingUpdateMeta();
 
-      emitProgress({
+      const downloadedProgress: UpdateDownloadProgress = {
         status: 'downloaded',
         percent: 100,
         transferred,
@@ -1076,30 +1206,46 @@ export class UpdateService {
         speed: 0,
         savePath: tempFilePath,
         updateInfo: this.latestUpdateInfo || undefined,
-      });
+      };
+      this.currentState = downloadedProgress;
+      onProgress?.(downloadedProgress);
 
       return { success: true, filePath: tempFilePath, actualSha256 };
     } catch (err: any) {
-      this.isDownloading = false;
-      this.downloadedFileVerified = false;
-      this.downloadedVersion = null;
-      this.downloadedSha256 = null;
-      try {
-        if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath);
-      } catch (_e) {
-        void _e;
+      clearStallTimer();
+      await closeAndRemovePartFile();
+
+      const errorMsg = stallTimedOut
+        ? '下载连接空闲超时，请重试'
+        : err?.name === 'AbortError'
+          ? '用户已取消下载'
+          : (err?.message || '更新下载失败');
+
+      const wasCurrentTask = isCurrentTask();
+      const isLatestTask = myTaskId === this.downloadTaskSeq;
+      if (wasCurrentTask) {
+        this.isDownloading = false;
+        this.activeDownloadTaskId = 0;
       }
 
-      const errorMsg =
-        err.name === 'AbortError' ? '用户已取消下载' : (err.message || '更新下载失败');
+      // 仅当本任务仍为最新一次下载（未被后续新任务取代）时才更新共享状态，避免滞后的旧任务抹掉新任务已下载完成的包
+      if (wasCurrentTask || (isLatestTask && this.activeDownloadTaskId === 0)) {
+        this.downloadedFileVerified = false;
+        this.downloadedVersion = null;
+        this.downloadedSha256 = null;
 
-      emitProgress({
-        status: 'error',
-        error: errorMsg,
-        updateInfo: this.latestUpdateInfo || undefined,
-      });
+        const errProgress: UpdateDownloadProgress = {
+          status: 'error',
+          error: errorMsg,
+          updateInfo: this.latestUpdateInfo || undefined,
+        };
+        this.currentState = errProgress;
+        onProgress?.(errProgress);
+      }
 
       return { success: false, error: errorMsg };
+    } finally {
+      clearStallTimer();
     }
   }
 
@@ -1108,8 +1254,11 @@ export class UpdateService {
    */
   public cancelDownload(): boolean {
     if (this.abortController && this.isDownloading) {
-      this.abortController.abort();
+      const controller = this.abortController;
+      this.activeDownloadTaskId = 0;
       this.isDownloading = false;
+      this.abortController = null;
+      controller.abort();
       return true;
     }
     return false;
