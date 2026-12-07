@@ -34,7 +34,7 @@ export function computeSparklineRatios(points: number[]): number[] {
  * 现代轻量级 SVG 平滑波浪走势图 (Bézier Smooth Sparkline)
  * 无外部重型图表库依赖，零开销，平滑渲染网速波浪曲线
  */
-export const SparklineChart: React.FC<SparklineChartProps> = ({
+export const SparklineChart: React.FC<SparklineChartProps> = React.memo(({
   data,
   color = '#3b82f6',
   height = 68,
@@ -104,4 +104,6 @@ export const SparklineChart: React.FC<SparklineChartProps> = ({
       </svg>
     </div>
   );
-};
+});
+
+SparklineChart.displayName = 'SparklineChart';

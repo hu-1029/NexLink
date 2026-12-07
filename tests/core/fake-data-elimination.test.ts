@@ -67,19 +67,26 @@ describe('虚假数据与逻辑缺陷专项消除验证测试 (Fake Data Elimina
       path.resolve(rootDir, 'src/renderer/pages/dashboard/DashboardPage.tsx'),
       'utf8'
     );
+    const coreMetricsPath = path.resolve(
+      rootDir,
+      'src/renderer/pages/dashboard/CoreMetricsStrip.tsx'
+    );
+    const combinedCode = fs.existsSync(coreMetricsPath)
+      ? `${dashboardCode}\n${fs.readFileSync(coreMetricsPath, 'utf8')}`
+      : dashboardCode;
     assert.strictEqual(
-      dashboardCode.includes('165.8'),
+      combinedCode.includes('165.8'),
       false,
       'DashboardPage 仍然写死 165.8 MB 静态内存数据'
     );
     assert.strictEqual(
-      dashboardCode.includes("style={{ width: '77%' }}"),
+      combinedCode.includes("style={{ width: '77%' }}"),
       false,
       'DashboardPage 仍然写死 77% 应用内存比例'
     );
     assert.ok(
-      dashboardCode.includes('memoryStats.totalMB'),
-      'DashboardPage 必须基于真实的 memoryStats 进行动态渲染'
+      combinedCode.includes('memoryStats.totalMB'),
+      'DashboardPage / CoreMetricsStrip 必须基于真实的 memoryStats 进行动态渲染'
     );
   });
 
