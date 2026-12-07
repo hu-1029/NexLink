@@ -262,6 +262,9 @@ export const NodesPage: React.FC = () => {
   const enabledSubIds = new Set(
     subscriptions.filter((s) => s.enabled !== false).map((s) => s.id)
   );
+  const enabledNodeCount = nodes.filter(
+    (node) => !node.subscriptionId || enabledSubIds.has(node.subscriptionId)
+  ).length;
 
   // 过滤与搜索
   const filteredNodes = nodes.filter((node) => {
@@ -546,7 +549,7 @@ export const NodesPage: React.FC = () => {
                 : 'bg-white dark:bg-[#181c26] text-slate-600 dark:text-slate-400 border border-slate-900/[0.04] dark:border-white/5 hover:bg-slate-50'
             }`}
           >
-            全部已启用 ({nodes.length})
+            全部已启用 ({enabledNodeCount})
           </button>
 
           {subscriptions.map((sub) => {

@@ -1177,7 +1177,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                 {activeSub?.name || '代理配置'}
               </span>
               <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-white/5 text-slate-500 font-medium">
-                远程
+                {activeSub?.type === 'local' ? '本地' : '远程'}
               </span>
             </div>
           </div>

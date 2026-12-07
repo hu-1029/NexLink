@@ -23,6 +23,7 @@ interface SidebarProps {
   subCount?: number;
   coreRunning?: boolean;
   coreState?: CoreLifecycleState;
+  hasReadyUpdate?: boolean;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -32,6 +33,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   subCount = 0,
   coreRunning = false,
   coreState,
+  hasReadyUpdate = false,
 }) => {
   const resolvedState = resolveCoreLifecycleState({ running: coreRunning, state: coreState });
   const coreMeta = getCoreStatusUiMeta(resolvedState);
@@ -125,6 +127,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 >
                   {item.badge}
                 </span>
+              )}
+
+              {item.id === 'settings' && hasReadyUpdate && (
+                <span
+                  title="有新版本已就绪，点击前往安装"
+                  className="absolute right-3 w-2 h-2 rounded-full bg-emerald-500 animate-pulse shadow-xs shadow-emerald-500/50"
+                />
               )}
             </button>
           );

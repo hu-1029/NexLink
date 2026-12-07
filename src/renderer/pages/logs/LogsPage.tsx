@@ -180,33 +180,36 @@ export const LogsPage: React.FC<LogsPageProps> = ({ logLevel, onOpenSettings }) 
     }
   };
 
-  // 5. 过滤日志（预编译正则避免循环内重复创建 RegExp）
-  const filteredLogs = useMemo(() => {
+  // 5. 过滤日志（预编译正则避免循环内重复创建 RegExp，并反馈无效正则语法）
+  const { filteredLogs, regexError } = useMemo(() => {
     const trimmedFilter = filterText.trim();
     let compiledRegex: RegExp | null = null;
+    let nextRegexError: string | null = null;
     if (useRegex && trimmedFilter) {
       try {
         compiledRegex = new RegExp(trimmedFilter, caseSensitive ? '' : 'i');
       } catch {
         compiledRegex = null;
+        nextRegexError = '正则表达式语法无效';
       }
     }
     const needle = caseSensitive ? filterText : filterText.toLowerCase();
     const targetLevel = selectedLevel.toLowerCase();
 
-    return logs.filter((log) => {
+    const matched = logs.filter((log) => {
       if (selectedLevel !== 'ALL' && targetLevel !== log.level.toLowerCase()) {
         return false;
       }
       if (!trimmedFilter) return true;
       if (useRegex) {
-        return compiledRegex ? compiledRegex.test(log.message) || compiledRegex.test(log.level) : true;
+        return compiledRegex ? compiledRegex.test(log.message) || compiledRegex.test(log.level) : false;
       }
       const hay = caseSensitive
         ? `${log.message} ${log.level}`
         : `${log.message} ${log.level}`.toLowerCase();
       return hay.includes(needle);
     });
+    return { filteredLogs: matched, regexError: nextRegexError };
   }, [logs, selectedLevel, filterText, caseSensitive, useRegex]);
 
   // 日志徽章样式映射 (严格对齐 Clash Verge Rev)
@@ -298,15 +301,24 @@ export const LogsPage: React.FC<LogsPageProps> = ({ logLevel, onOpenSettings }) 
           </div>
 
           {/* 搜索过滤输入框 */}
-          <div className="relative flex-1 flex items-center">
+          <div className="relative flex-1 flex items-center gap-2">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 pointer-events-none" />
             <input
               type="text"
               value={filterText}
               onChange={(e) => setFilterText(e.target.value)}
               placeholder="过滤条件"
-              className="w-full pl-9 pr-3 py-1.5 rounded-xl bg-slate-100/80 dark:bg-white/5 border border-slate-200 dark:border-white/10 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+              className={`w-full pl-9 pr-3 py-1.5 rounded-xl bg-slate-100/80 dark:bg-white/5 border text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 ${
+                regexError
+                  ? 'border-rose-500/70 focus:ring-rose-500/20'
+                  : 'border-slate-200 dark:border-white/10 focus:ring-blue-500/20'
+              }`}
             />
+            {regexError && (
+              <span className="text-[11px] font-medium text-rose-500 whitespace-nowrap shrink-0">
+                {regexError}
+              </span>
+            )}
           </div>
         </div>
 

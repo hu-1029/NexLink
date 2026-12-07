@@ -237,13 +237,21 @@ export const ProfilesPage: React.FC = () => {
     }
   };
 
-  // 自动同步 DNS 变更
-  const applyDnsChange = async (newDnsConfig: {
-    enable: boolean;
-    enhancedMode: 'fake-ip' | 'redir-host';
-    nameservers: string[];
-    fallbacks: string[];
-  }) => {
+  // 自动同步 DNS 变更（失败时完整回滚本地状态并弹窗提示）
+  const applyDnsChange = async (
+    newDnsConfig: {
+      enable: boolean;
+      enhancedMode: 'fake-ip' | 'redir-host';
+      nameservers: string[];
+      fallbacks: string[];
+    },
+    prevDnsConfig: {
+      enable: boolean;
+      enhancedMode: 'fake-ip' | 'redir-host';
+      nameservers: string[];
+      fallbacks: string[];
+    }
+  ) => {
     try {
       if (window.nexlinkAPI?.system) {
         await window.nexlinkAPI.system.updateSettings({
@@ -254,52 +262,74 @@ export const ProfilesPage: React.FC = () => {
         }
       }
     } catch (err: any) {
+      setDnsEnable(prevDnsConfig.enable);
+      setEnhancedMode(prevDnsConfig.enhancedMode);
+      setNameservers(prevDnsConfig.nameservers);
+      setFallbacks(prevDnsConfig.fallbacks);
       console.error('更新 DNS 失败:', err);
+      showToast({
+        type: 'error',
+        title: '保存 DNS 配置失败',
+        message: err?.message || '应用 DNS 配置或热重载失败，已自动回滚原配置',
+      });
     }
   };
 
+  const getDnsSnapshot = () => ({
+    enable: dnsEnable,
+    enhancedMode,
+    nameservers: [...nameservers],
+    fallbacks: [...fallbacks],
+  });
+
   const handleToggleDns = (val: boolean) => {
+    const prev = getDnsSnapshot();
     setDnsEnable(val);
-    applyDnsChange({ enable: val, enhancedMode, nameservers, fallbacks });
+    void applyDnsChange({ ...prev, enable: val }, prev);
   };
 
   const handleChangeEnhancedMode = (mode: 'fake-ip' | 'redir-host') => {
+    const prev = getDnsSnapshot();
     setEnhancedMode(mode);
-    applyDnsChange({ enable: dnsEnable, enhancedMode: mode, nameservers, fallbacks });
+    void applyDnsChange({ ...prev, enhancedMode: mode }, prev);
   };
 
   const handleAddNameserver = () => {
     const val = newNsInput.trim();
     if (!val) return;
     if (!nameservers.includes(val)) {
+      const prev = getDnsSnapshot();
       const updated = [...nameservers, val];
       setNameservers(updated);
       setNewNsInput('');
-      applyDnsChange({ enable: dnsEnable, enhancedMode, nameservers: updated, fallbacks });
+      void applyDnsChange({ ...prev, nameservers: updated }, prev);
     }
   };
 
   const handleDeleteNameserver = (idx: number) => {
+    const prev = getDnsSnapshot();
     const updated = nameservers.filter((_, i) => i !== idx);
     setNameservers(updated);
-    applyDnsChange({ enable: dnsEnable, enhancedMode, nameservers: updated, fallbacks });
+    void applyDnsChange({ ...prev, nameservers: updated }, prev);
   };
 
   const handleAddFallback = () => {
     const val = newFbInput.trim();
     if (!val) return;
     if (!fallbacks.includes(val)) {
+      const prev = getDnsSnapshot();
       const updated = [...fallbacks, val];
       setFallbacks(updated);
       setNewFbInput('');
-      applyDnsChange({ enable: dnsEnable, enhancedMode, nameservers, fallbacks: updated });
+      void applyDnsChange({ ...prev, fallbacks: updated }, prev);
     }
   };
 
   const handleDeleteFallback = (idx: number) => {
+    const prev = getDnsSnapshot();
     const updated = fallbacks.filter((_, i) => i !== idx);
     setFallbacks(updated);
-    applyDnsChange({ enable: dnsEnable, enhancedMode, nameservers, fallbacks: updated });
+    void applyDnsChange({ ...prev, fallbacks: updated }, prev);
   };
 
   const handleCopyYaml = () => {

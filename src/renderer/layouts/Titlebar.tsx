@@ -1,36 +1,64 @@
 import React, { useState, useEffect } from 'react';
-import { Minus, Square, Copy, X, Sun, Moon, ShieldCheck, Loader2 } from 'lucide-react';
+import { Minus, Square, Copy, X, Sun, Moon, ShieldCheck, Loader2, ArrowUpCircle } from 'lucide-react';
 import type { CoreLifecycleState, ThemeMode } from '../../shared/types';
 import { getCoreStatusUiMeta, resolveCoreLifecycleState } from '../../shared/core-status';
 import { getCoreStatusStyles } from '../utils/coreStatusStyle';
+import { resolveIsDark } from '../utils/themeManager';
 import appIcon from '@/assets/icon.png';
 
 interface TitlebarProps {
   theme: ThemeMode;
+  systemDark?: boolean;
   onToggleTheme: () => void;
   coreRunning: boolean;
   coreState?: CoreLifecycleState;
   systemProxy: boolean;
   appVersion?: string;
+  hasReadyUpdate?: boolean;
+  readyUpdateVersion?: string;
+  onOpenUpdateModal?: () => void;
 }
 
 export const Titlebar: React.FC<TitlebarProps> = ({
   theme,
+  systemDark,
   onToggleTheme,
   coreRunning,
   coreState,
   systemProxy,
   appVersion,
+  hasReadyUpdate,
+  readyUpdateVersion,
+  onOpenUpdateModal,
 }) => {
   const resolvedState = resolveCoreLifecycleState({ running: coreRunning, state: coreState });
   const coreMeta = getCoreStatusUiMeta(resolvedState);
   const coreStyles = getCoreStatusStyles(resolvedState);
+  const isDark = resolveIsDark(theme, systemDark);
   const [isMaximized, setIsMaximized] = useState(false);
 
   useEffect(() => {
-    if (window.nexlinkAPI?.window) {
-      window.nexlinkAPI.window.isMaximized().then(setIsMaximized).catch(() => {});
-    }
+    const syncMaximized = () => {
+      if (window.nexlinkAPI?.window) {
+        window.nexlinkAPI.window.isMaximized().then(setIsMaximized).catch(() => {});
+      }
+    };
+    syncMaximized();
+
+    let resizeTimer: ReturnType<typeof setTimeout> | null = null;
+    const handleResize = () => {
+      if (resizeTimer) return;
+      resizeTimer = setTimeout(() => {
+        resizeTimer = null;
+        syncMaximized();
+      }, 120);
+    };
+
+    window.addEventListener('resize', handleResize);
+    return () => {
+      window.removeEventListener('resize', handleResize);
+      if (resizeTimer) clearTimeout(resizeTimer);
+    };
   }, []);
 
   const handleMinimize = () => {
@@ -62,6 +90,17 @@ export const Titlebar: React.FC<TitlebarProps> = ({
               </span>
             )}
           </span>
+          {hasReadyUpdate && (
+            <button
+              type="button"
+              onClick={onOpenUpdateModal}
+              title="点击查看并安装已下载的新版本"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 transition-colors cursor-pointer"
+            >
+              <ArrowUpCircle className="w-3 h-3 shrink-0" />
+              <span>{readyUpdateVersion ? `新版 v${readyUpdateVersion} 就绪` : '新版已就绪'}</span>
+            </button>
+          )}
         </div>
 
         {/* 状态徽章 */}
@@ -95,10 +134,10 @@ export const Titlebar: React.FC<TitlebarProps> = ({
         {/* 主题切换 */}
         <button
           onClick={onToggleTheme}
-          title={theme === 'dark' ? '切换浅色模式' : '切换深色模式'}
+          title={isDark ? '切换浅色模式' : '切换深色模式'}
           className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-white/5 transition-colors mr-1"
         >
-          {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+          {isDark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
         </button>
 
         {/* 最小化 */}

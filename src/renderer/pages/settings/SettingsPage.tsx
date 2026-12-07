@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Card } from '../../components/common/Card';
 import { Modal } from '../../components/common/Modal';
 import { Button } from '../../components/common/Button';
@@ -692,6 +692,18 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     }
   };
 
+  const colorSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingColorPatchRef = useRef<Partial<AppSettings>>({});
+
+  useEffect(() => {
+    return () => {
+      if (colorSaveTimerRef.current) {
+        clearTimeout(colorSaveTimerRef.current);
+        colorSaveTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const handleUpdate = (patch: Partial<AppSettings>) => {
     if (onUpdateSettings) {
       onUpdateSettings(patch);
@@ -700,26 +712,45 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     }
   };
 
+  const scheduleColorUpdate = (patch: Partial<AppSettings>) => {
+    pendingColorPatchRef.current = { ...pendingColorPatchRef.current, ...patch };
+    if (colorSaveTimerRef.current) {
+      clearTimeout(colorSaveTimerRef.current);
+    }
+    colorSaveTimerRef.current = setTimeout(() => {
+      const merged = pendingColorPatchRef.current;
+      pendingColorPatchRef.current = {};
+      colorSaveTimerRef.current = null;
+      if (Object.keys(merged).length > 0) {
+        handleUpdate(merged);
+      }
+    }, 300);
+  };
+
   const handleBgChange = (newBg: string) => {
     setBgColor(newBg);
     applyThemeColors(newBg, fgColor);
-    handleUpdate({ customBg: newBg });
+    scheduleColorUpdate({ customBg: newBg });
   };
 
   const handleFgChange = (newFg: string) => {
     setFgColor(newFg);
     applyThemeColors(bgColor, newFg);
-    handleUpdate({ customFg: newFg });
+    scheduleColorUpdate({ customFg: newFg });
   };
 
   const handleSelectThemeMode = (mode: ThemeMode) => {
+    if (colorSaveTimerRef.current) {
+      clearTimeout(colorSaveTimerRef.current);
+      colorSaveTimerRef.current = null;
+    }
+    pendingColorPatchRef.current = {};
     const def = getDefaultColorsForTheme(mode);
     setBgColor(def.bg);
     setFgColor(def.fg);
     applyThemeColors(def.bg, def.fg);
     if (onSelectTheme) {
       onSelectTheme(mode);
-      handleUpdate({ customBg: def.bg, customFg: def.fg });
     } else {
       onToggleTheme();
       handleUpdate({ theme: mode, customBg: def.bg, customFg: def.fg });
@@ -737,7 +768,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             <span>系统设置</span>
           </h1>
           <span className="text-xs px-2.5 py-0.5 rounded-full bg-blue-50 dark:bg-blue-500/10 text-blue-600 dark:text-blue-400 font-semibold tabular-nums">
-            {coreVersion || 'Mihomo Meta v1.19.32'}
+            {installedCoreVersion
+              ? `Mihomo Meta ${installedCoreVersion}`
+              : coreState.bundledVersion
+              ? `Mihomo Meta ${coreState.bundledVersion}`
+              : coreVersion || 'Mihomo Meta'}
           </span>
         </div>
         <p className="text-xs text-slate-400 mt-1">
@@ -842,7 +877,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     Mihomo 内核版本更新
                   </span>
                   <span className="text-xs font-mono text-slate-400 block mt-0.5">
-                    当前版本: {installedCoreVersion || 'v1.19.29'}
+                    当前版本: {installedCoreVersion || coreState.bundledVersion || coreVersion || 'Mihomo'}
                   </span>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
@@ -857,7 +892,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       title={
                         coreState.hasBackup
                           ? `回退到上一版备份 (${coreState.backupVersion || '上一版'})`
-                          : `还原为软件内置稳定版 (${coreState.bundledVersion || 'v1.19.29'})`
+                          : `还原为软件内置稳定版 (${coreState.bundledVersion || '内置稳定版'})`
                       }
                     >
                       {isRollingBackCore ? '回退中...' : '回退'}
@@ -1328,7 +1363,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 value={mixedPort}
                 onChange={(e) => setMixedPort(Number(e.target.value))}
                 onBlur={() => {
-                  if (mixedPort < 1 || mixedPort > 65535) {
+                  const fallbackMixedPort = settings?.mixedPort || 7890;
+                  if (!Number.isInteger(mixedPort) || mixedPort < 1 || mixedPort > 65535) {
+                    setMixedPort(fallbackMixedPort);
                     showToast({
                       type: 'error',
                       title: '端口无效',
@@ -1337,6 +1374,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     return;
                   }
                   if (mixedPort === apiPort) {
+                    setMixedPort(fallbackMixedPort);
                     showToast({
                       type: 'error',
                       title: '端口冲突',
@@ -1361,7 +1399,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 value={apiPort}
                 onChange={(e) => setApiPort(Number(e.target.value))}
                 onBlur={() => {
-                  if (apiPort < 1 || apiPort > 65535) {
+                  const fallbackApiPort = settings?.apiPort || 9097;
+                  if (!Number.isInteger(apiPort) || apiPort < 1 || apiPort > 65535) {
+                    setApiPort(fallbackApiPort);
                     showToast({
                       type: 'error',
                       title: '端口无效',
@@ -1370,6 +1410,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     return;
                   }
                   if (apiPort === mixedPort) {
+                    setApiPort(fallbackApiPort);
                     showToast({
                       type: 'error',
                       title: '端口冲突',
@@ -1427,7 +1468,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   </span>
                 </div>
                 <span className="text-xs font-mono text-slate-400 block mt-0.5">
-                  {installedCoreVersion ? `Mihomo Meta ${installedCoreVersion}` : (coreVersion || 'Mihomo Meta v1.19.29')} with_gvisor
+                  {installedCoreVersion
+                    ? `Mihomo Meta ${installedCoreVersion}`
+                    : coreState.bundledVersion
+                    ? `Mihomo Meta ${coreState.bundledVersion}`
+                    : coreVersion || 'Mihomo Meta'}{' '}
+                  with_gvisor
                 </span>
               </div>
               <Button
@@ -1745,21 +1791,40 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             >
               稍后下载
             </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              onClick={() => {
-                setIsDownloadPromptOpen(false);
-                const url = pendingUpdateInfo?.downloadUrl || updateResult?.downloadUrl;
-                if (url) {
-                  handleStartDownload(url);
-                }
-              }}
-              className="text-xs px-3.5 py-1.5 bg-blue-600 hover:bg-blue-500 text-white font-bold flex items-center gap-1.5 cursor-pointer"
-            >
-              <Download className="w-3.5 h-3.5" />
-              立即下载
-            </Button>
+            {(() => {
+              const promptDownloadUrl = pendingUpdateInfo?.downloadUrl || updateResult?.downloadUrl;
+              const promptReleaseUrl =
+                pendingUpdateInfo?.htmlUrl ||
+                updateResult?.htmlUrl ||
+                'https://github.com/hu-1029/NexLink/releases';
+              return promptDownloadUrl ? (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => {
+                    setIsDownloadPromptOpen(false);
+                    handleStartDownload(promptDownloadUrl);
+                  }}
+                  className="text-xs px-3.5 py-1.5 bg-blue-600 hover:bg-blue-500 text-white font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  立即下载
+                </Button>
+              ) : (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => {
+                    setIsDownloadPromptOpen(false);
+                    handleOpenUrl(promptReleaseUrl);
+                  }}
+                  className="text-xs px-3.5 py-1.5 bg-blue-600 hover:bg-blue-500 text-white font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  前往 Release 页面
+                </Button>
+              );
+            })()}
           </div>
         }
       >
@@ -1773,7 +1838,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 检测到 NexLink 新版本: v{pendingUpdateInfo?.latestVersion || updateResult?.latestVersion}
               </h4>
               <p className="text-xs text-slate-400 mt-0.5">
-                当前运行版本为 v{pendingUpdateInfo?.currentVersion || updateResult?.currentVersion || '0.1.0'}。是否立即开始下载新版本安装包？
+                {(() => {
+                  const curVer =
+                    pendingUpdateInfo?.currentVersion || updateResult?.currentVersion || appVersion;
+                  return `当前运行版本为 ${curVer ? `v${curVer}` : '当前版本'}。`;
+                })()}
+                {pendingUpdateInfo?.downloadUrl || updateResult?.downloadUrl
+                  ? '是否立即开始下载新版本安装包？'
+                  : '暂未找到适配当前形态的自动更新包，请前往 Release 页面手动查看。'}
               </p>
             </div>
           </div>

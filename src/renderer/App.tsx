@@ -42,7 +42,7 @@ export const App: React.FC = () => {
   const [coreStatus, setCoreStatus] = useState<CoreStatus>({
     running: false,
     state: 'stopped',
-    version: 'Mihomo Meta v1.19.32',
+    version: '',
     mixedPort: 7890,
     apiPort: 9097,
     uptime: 0,
@@ -453,6 +453,11 @@ export const App: React.FC = () => {
         setSystemProxy(prev);
         setSettings((s) => ({ ...s, systemProxy: prev }));
         console.error('切换系统代理失败:', err);
+        showToast({
+          type: 'error',
+          title: '切换系统代理失败',
+          message: err?.message || '设置系统代理时发生异常，已恢复原状态',
+        });
       }
     }
   };
@@ -575,11 +580,32 @@ export const App: React.FC = () => {
   };
 
   const handleSetMode = async (mode: 'rule' | 'global' | 'direct') => {
+    const prevMode = coreStatus.mode;
     setCoreStatus((prev) => ({ ...prev, mode }));
     if (window.nexlinkAPI?.core) {
-      await window.nexlinkAPI.core.setMode(mode);
+      try {
+        const ok = await window.nexlinkAPI.core.setMode(mode);
+        if (ok === false) {
+          setCoreStatus((prev) => ({ ...prev, mode: prevMode }));
+          showToast({
+            type: 'error',
+            title: '切换代理模式失败',
+            message: '未能将代理模式同步至核心，已恢复原模式',
+          });
+        }
+      } catch (err: any) {
+        setCoreStatus((prev) => ({ ...prev, mode: prevMode }));
+        showToast({
+          type: 'error',
+          title: '切换代理模式失败',
+          message: err?.message || '请确认代理核心运行状态后重试',
+        });
+      }
     }
   };
+
+  const hasReadyUpdate = downloadedUpdate?.status === 'downloaded';
+  const readyUpdateVersion = downloadedUpdate?.updateInfo?.latestVersion;
 
   return (
     <div
@@ -590,11 +616,15 @@ export const App: React.FC = () => {
       {/* 现代 Windows 无边框原生标题栏 */}
       <Titlebar
         theme={theme}
+        systemDark={systemDark}
         onToggleTheme={handleToggleTheme}
         coreRunning={coreStatus.running}
         coreState={coreStatus.state}
         systemProxy={systemProxy}
         appVersion={appInfo?.version}
+        hasReadyUpdate={hasReadyUpdate}
+        readyUpdateVersion={readyUpdateVersion}
+        onOpenUpdateModal={() => setIsUpdateModalOpen(true)}
       />
 
       {/* 主体工作区 */}
@@ -607,6 +637,7 @@ export const App: React.FC = () => {
           subCount={subCount}
           coreRunning={coreStatus.running}
           coreState={coreStatus.state}
+          hasReadyUpdate={hasReadyUpdate}
         />
 
         {/* 右侧主视窗内容区 */}
