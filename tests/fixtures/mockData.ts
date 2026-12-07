@@ -3,7 +3,7 @@
  * [NOTICE]: 本文件全部为明确标记的 [模拟演示] 数据，仅用于无真实节点时供视觉排版测试。
  */
 
-import type { ProfileItem, ProxyNode } from '../../shared/types';
+import type { ProfileItem, ProxyNode } from '../../src/shared/types';
 
 export const MOCK_NOTICE = '【模拟演示数据】当前展示均为模拟占位节点，未测速且核心未接入代理网络';
 

@@ -13,6 +13,10 @@ import https from 'https';
 import os from 'os';
 import path from 'path';
 import { promisify } from 'util';
+import {
+  DEFAULT_CORE_VERSION,
+  resolveSelectedNodeName,
+} from '../../shared/constants';
 import { mihomoManager } from '../core/mihomo-process';
 import { tunServiceManager, verifyMihomoInstallSource } from '../network/service-manager';
 import { isCurrentProcessAdmin } from '../network/tun-checker';
@@ -981,9 +985,7 @@ export class CoreUpdaterService {
           const settings = storageManager.getSettings();
           const nodes = storageManager.getNodes();
           const state = storageManager.getState();
-          const selectedNodeName =
-            state.selectedNodeName ||
-            (state.activeNodeId ? nodes.find((n) => n.id === state.activeNodeId)?.name : undefined);
+          const selectedNodeName = resolveSelectedNodeName(nodes, state);
           await mihomoManager.start({
             nodes,
             settings,
@@ -1047,11 +1049,11 @@ export class CoreUpdaterService {
     const backupVersion = hasBackup ? mihomoManager.getInstalledCoreVersion(backupExe) || undefined : undefined;
 
     return {
-      currentVersion: mihomoManager.getInstalledCoreVersion() || 'v1.19.29',
+      currentVersion: mihomoManager.getInstalledCoreVersion() || DEFAULT_CORE_VERSION,
       isUsingCustomCore,
       hasBackup,
       backupVersion,
-      bundledVersion: mihomoManager.getInstalledCoreVersion(bundledExe) || 'v1.19.29',
+      bundledVersion: mihomoManager.getInstalledCoreVersion(bundledExe) || DEFAULT_CORE_VERSION,
     };
   }
 
@@ -1082,7 +1084,7 @@ export class CoreUpdaterService {
         return {
           success: true,
           updated: false,
-          currentVersion: mihomoManager.getInstalledCoreVersion() || 'v1.19.29',
+          currentVersion: mihomoManager.getInstalledCoreVersion() || DEFAULT_CORE_VERSION,
           message: '当前已是内置稳定内核，无需回退',
         };
       }
@@ -1118,7 +1120,7 @@ export class CoreUpdaterService {
       }
 
       mihomoManager.setMihomoExePath(restoredPath);
-      const restoredVer = mihomoManager.getInstalledCoreVersion(restoredPath) || 'v1.19.29';
+      const restoredVer = mihomoManager.getInstalledCoreVersion(restoredPath) || DEFAULT_CORE_VERSION;
       const restoredSha256 = (await computeFileSha256Stream(restoredPath)).toUpperCase();
 
       let serviceSynced = true;
@@ -1140,9 +1142,7 @@ export class CoreUpdaterService {
           const settings = storageManager.getSettings();
           const nodes = storageManager.getNodes();
           const state = storageManager.getState();
-          const selectedNodeName =
-            state.selectedNodeName ||
-            (state.activeNodeId ? nodes.find((n) => n.id === state.activeNodeId)?.name : undefined);
+          const selectedNodeName = resolveSelectedNodeName(nodes, state);
           await mihomoManager.start({ nodes, settings, selectedNodeName });
         } catch (restartErr: any) {
           console.warn('[CoreUpdater] 回退后重启核心失败:', restartErr?.message || restartErr);

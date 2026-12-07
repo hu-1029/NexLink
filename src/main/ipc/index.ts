@@ -1,5 +1,6 @@
 import * as Electron from 'electron';
 import { IPC_CHANNELS } from '../../shared/ipc-events';
+import { resolveSelectedNodeName } from '../../shared/constants';
 import type {
   AppInfo,
   AppSettings,
@@ -136,10 +137,7 @@ export function resolveCoreLifecyclePayload(
     } as AppSettings;
   }
 
-  const selectedNodeName =
-    raw.selectedNodeName ||
-    state.selectedNodeName ||
-    (state.activeNodeId ? nodes.find((n) => n.id === state.activeNodeId)?.name : undefined);
+  const selectedNodeName = resolveSelectedNodeName(nodes, state, raw.selectedNodeName);
 
   return { nodes, settings, selectedNodeName };
 }
@@ -491,6 +489,22 @@ export function registerIpcHandlers(
   );
 
   ipcMain.handle(
+    IPC_CHANNELS.CORE_HOT_RELOAD,
+    async (
+      _,
+      payload: { nodes?: ProxyNode[]; settings?: AppSettings; selectedNodeName?: string }
+    ): Promise<{ success: boolean; error?: string; warning?: string; tunDowngraded?: boolean }> => {
+      const reloadOptions = resolveCoreLifecyclePayload(
+        payload,
+        storageManager.getSettings(),
+        storageManager.getNodes(),
+        storageManager.getState()
+      );
+      return await mihomoManager.hotReloadOrRestart(reloadOptions);
+    }
+  );
+
+  ipcMain.handle(
     IPC_CHANNELS.CORE_SET_MODE,
     async (_, mode: 'rule' | 'global' | 'direct'): Promise<boolean> => {
       storageManager.saveSettings({ mode });
@@ -504,9 +518,7 @@ export function registerIpcHandlers(
     if (!content) {
       const state = storageManager.getState();
       const nodes = storageManager.getNodes();
-      const selectedNodeName =
-        state.selectedNodeName ||
-        (state.activeNodeId ? nodes.find((n) => n.id === state.activeNodeId)?.name : undefined);
+      const selectedNodeName = resolveSelectedNodeName(nodes, state);
 
       content = buildMihomoConfig({
         nodes,
@@ -864,9 +876,7 @@ export function registerIpcHandlers(
       if (shouldUpdateCore && isCoreRunning) {
         const nodes = storageManager.getNodes();
         const state = storageManager.getState();
-        const selectedNodeName =
-          state.selectedNodeName ||
-          (state.activeNodeId ? nodes.find((n) => n.id === state.activeNodeId)?.name : undefined);
+        const selectedNodeName = resolveSelectedNodeName(nodes, state);
 
         if (needHardRestart) {
           console.log('[IPC] 检测到核心监听端口变更，执行安全重启核心...');
@@ -1011,9 +1021,7 @@ export function registerIpcHandlers(
       // 服务安装完成后若核心正在运行，平滑迁移到服务模式，使后续开关 TUN 零重启秒开
       const nodes = storageManager.getNodes();
       const state = storageManager.getState();
-      const selectedNodeName =
-        state.selectedNodeName ||
-        (state.activeNodeId ? nodes.find((n) => n.id === state.activeNodeId)?.name : undefined);
+      const selectedNodeName = resolveSelectedNodeName(nodes, state);
       await mihomoManager.restart({
         nodes,
         settings: storageManager.getSettings(),
@@ -1040,9 +1048,7 @@ export function registerIpcHandlers(
     if (wasRunning) {
       const nodes = storageManager.getNodes();
       const state = storageManager.getState();
-      const selectedNodeName =
-        state.selectedNodeName ||
-        (state.activeNodeId ? nodes.find((n) => n.id === state.activeNodeId)?.name : undefined);
+      const selectedNodeName = resolveSelectedNodeName(nodes, state);
       await mihomoManager.start({
         nodes,
         settings: storageManager.getSettings(),

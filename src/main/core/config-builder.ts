@@ -5,6 +5,13 @@
 
 import YAML from 'yaml';
 import type { AppSettings, ProxyNode } from '../../shared/types';
+import {
+  PROXY_GROUP_AUTO,
+  PROXY_GROUP_CHAIN,
+  PROXY_GROUP_FALLBACK,
+  PROXY_GROUP_SELECT,
+  RESERVED_PROXY_GROUP_NAMES,
+} from '../../shared/constants';
 import { proxyNodeToMihomo } from '../../services/converter/mihomo-generator';
 import { isValidPort, isValidServer } from '../../services/node/node-utils';
 
@@ -29,17 +36,7 @@ export function buildMihomoConfig(options: BuildConfigOptions): string {
   const rawProxies: Record<string, any>[] = [];
   const nodeNames: string[] = [];
   const nodeMap = new Map<string, string>(); // nodeId -> uniqueNodeName
-  const usedNames = new Set<string>([
-    'DIRECT',
-    'REJECT',
-    'REJECT-DROP',
-    'PASS',
-    'GLOBAL',
-    '🚀 节点选择',
-    '⚡ 自动选择',
-    '🐟 漏网之鱼',
-    '🔗 链式代理',
-  ]);
+  const usedNames = new Set<string>(RESERVED_PROXY_GROUP_NAMES);
 
   for (const node of nodes) {
     if (!node.server || !node.port || !isValidServer(node.server) || !isValidPort(node.port)) {
@@ -118,12 +115,12 @@ export function buildMihomoConfig(options: BuildConfigOptions): string {
   // 构建标准策略组
   const proxyGroups: Record<string, any>[] = [
     {
-      name: '🚀 节点选择',
+      name: PROXY_GROUP_SELECT,
       type: 'select',
-      proxies: [...orderedSelectableProxies, '⚡ 自动选择', 'DIRECT'],
+      proxies: [...orderedSelectableProxies, PROXY_GROUP_AUTO, 'DIRECT'],
     },
     {
-      name: '⚡ 自动选择',
+      name: PROXY_GROUP_AUTO,
       type: 'url-test',
       url: 'http://cp.cloudflare.com/generate_204',
       interval: 120,
@@ -132,16 +129,16 @@ export function buildMihomoConfig(options: BuildConfigOptions): string {
       proxies: [...fallbackList],
     },
     {
-      name: '🐟 漏网之鱼',
+      name: PROXY_GROUP_FALLBACK,
       type: 'select',
-      proxies: ['🚀 节点选择', 'DIRECT'],
+      proxies: [PROXY_GROUP_SELECT, 'DIRECT'],
     },
   ];
 
   // 若存在有效的链式代理，额外提供一个聚合选择组并追加各 relay 组
   if (validChainNames.length > 0) {
     proxyGroups.push({
-      name: '🔗 链式代理',
+      name: PROXY_GROUP_CHAIN,
       type: 'select',
       proxies: [...validChainNames],
     });

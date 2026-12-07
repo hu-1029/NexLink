@@ -47,6 +47,12 @@ export const nexlinkAPI = {
       selectedNodeName?: string;
     }): Promise<{ success: boolean; error?: string; warning?: string; tunDowngraded?: boolean }> =>
       ipcRenderer.invoke(IPC_CHANNELS.CORE_RESTART, payload),
+    hotReload: (payload?: {
+      nodes?: ProxyNode[];
+      settings?: AppSettings;
+      selectedNodeName?: string;
+    }): Promise<{ success: boolean; error?: string; warning?: string; tunDowngraded?: boolean }> =>
+      ipcRenderer.invoke(IPC_CHANNELS.CORE_HOT_RELOAD, payload),
     setMode: (mode: 'rule' | 'global' | 'direct'): Promise<boolean> =>
       ipcRenderer.invoke(IPC_CHANNELS.CORE_SET_MODE, mode),
     getRuntimeConfig: (): Promise<string> => ipcRenderer.invoke(IPC_CHANNELS.CORE_GET_CONFIG),

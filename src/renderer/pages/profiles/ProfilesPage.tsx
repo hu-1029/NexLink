@@ -62,6 +62,15 @@ export const ProfilesPage: React.FC = () => {
   const [copied, setCopied] = useState<boolean>(false);
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [saveSuccessNotice, setSaveSuccessNotice] = useState<string | null>(null);
+  const saveNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (saveNoticeTimerRef.current) clearTimeout(saveNoticeTimerRef.current);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -146,7 +155,11 @@ export const ProfilesPage: React.FC = () => {
       });
     } finally {
       setIsSaving(false);
-      setTimeout(() => setSaveSuccessNotice(null), 3500);
+      if (saveNoticeTimerRef.current) clearTimeout(saveNoticeTimerRef.current);
+      saveNoticeTimerRef.current = setTimeout(() => {
+        saveNoticeTimerRef.current = null;
+        setSaveSuccessNotice(null);
+      }, 3500);
     }
   };
 
@@ -336,7 +349,11 @@ export const ProfilesPage: React.FC = () => {
     if (!runtimeYaml) return;
     navigator.clipboard.writeText(runtimeYaml);
     setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopied(false);
+    }, 2000);
   };
 
   return (

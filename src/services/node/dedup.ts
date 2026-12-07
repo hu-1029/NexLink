@@ -3,6 +3,7 @@
  */
 
 import type { ProxyNode } from '../../shared/types';
+import { RESERVED_PROXY_GROUP_NAMES } from '../../shared/constants';
 import { generateDeterministicNodeId } from './node-utils';
 
 /**
@@ -76,17 +77,7 @@ export function getNodeFingerprint(node: ProxyNode): string {
  */
 export function deduplicateNodes(nodes: ProxyNode[], existingNodes: ProxyNode[] = []): ProxyNode[] {
   const seenFingerprints = new Set<string>();
-  const seenNames = new Set<string>([
-    'DIRECT',
-    'REJECT',
-    'REJECT-DROP',
-    'PASS',
-    'GLOBAL',
-    '🚀 节点选择',
-    '⚡ 自动选择',
-    '🐟 漏网之鱼',
-    '🔗 链式代理',
-  ]);
+  const seenNames = new Set<string>(RESERVED_PROXY_GROUP_NAMES);
 
   // 预装入已有节点的指纹与名称
   for (const n of existingNodes) {

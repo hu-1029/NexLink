@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, Info, AlertTriangle, X } from 'lucide-react';
 
 export type ToastType = 'success' | 'error' | 'warning' | 'info';
@@ -34,20 +34,28 @@ export function showToast(input: Omit<ToastItem, 'id'>): void {
 
 export const ToastContainer: React.FC = () => {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const timersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
   useEffect(() => {
+    const timers = timersRef.current;
     const onToast: ToastListener = (item) => {
+      const existing = timers.get(item.id);
+      if (existing) clearTimeout(existing);
       setToasts((prev) => [...prev.slice(-2), item]);
       const ms = item.durationMs ?? 4500;
       if (ms > 0) {
-        setTimeout(() => {
+        const timer = setTimeout(() => {
+          timers.delete(item.id);
           setToasts((prev) => prev.filter((t) => t.id !== item.id));
         }, ms);
+        timers.set(item.id, timer);
       }
     };
     listeners.add(onToast);
     return () => {
       listeners.delete(onToast);
+      timers.forEach((timer) => clearTimeout(timer));
+      timers.clear();
     };
   }, []);
 
@@ -87,7 +95,14 @@ export const ToastContainer: React.FC = () => {
           </div>
           <button
             type="button"
-            onClick={() => setToasts((prev) => prev.filter((item) => item.id !== t.id))}
+            onClick={() => {
+              const timer = timersRef.current.get(t.id);
+              if (timer) {
+                clearTimeout(timer);
+                timersRef.current.delete(t.id);
+              }
+              setToasts((prev) => prev.filter((item) => item.id !== t.id));
+            }}
             className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 p-0.5 rounded-lg cursor-pointer shrink-0"
             aria-label="关闭提示"
           >

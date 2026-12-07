@@ -14,6 +14,7 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { registerIpcHandlers } from './ipc';
 import { IPC_CHANNELS } from '../shared/ipc-events';
+import { resolveSelectedNodeName } from '../shared/constants';
 import { getCoreStatusUiMeta, resolveCoreLifecycleState } from '../shared/core-status';
 import { mihomoManager } from './core/mihomo-process';
 import { storageManager } from './storage/store';
@@ -282,9 +283,7 @@ export function updateTrayContextMenu(): void {
         if (mihomoManager.getStatus().running) {
           const nodes = storageManager.getNodes();
           const state = storageManager.getState();
-          const selectedNodeName =
-            state.selectedNodeName ||
-            (state.activeNodeId ? nodes.find((n) => n.id === state.activeNodeId)?.name : undefined);
+          const selectedNodeName = resolveSelectedNodeName(nodes, state);
           await mihomoManager.hotReloadOrRestart({
             nodes,
             settings: storageManager.getSettings(),
@@ -709,9 +708,7 @@ export async function bootstrap(): Promise<void> {
       const settings = storageManager.getSettings();
       const nodes = storageManager.getNodes();
       const state = storageManager.getState();
-      const selectedNodeName =
-        state.selectedNodeName ||
-        (state.activeNodeId ? nodes.find((n) => n.id === state.activeNodeId)?.name : undefined);
+      const selectedNodeName = resolveSelectedNodeName(nodes, state);
 
       console.log('[NexLink] 正在自动启动代理内核...', {
         nodeCount: nodes.length,

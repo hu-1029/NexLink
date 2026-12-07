@@ -1,6 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Card } from '../../components/common/Card';
-import { Modal } from '../../components/common/Modal';
 import { Button } from '../../components/common/Button';
 import { Switch } from '../../components/common/Switch';
 import { showToast } from '../../components/common/Toast';
@@ -15,11 +14,6 @@ import {
   Sun,
   Zap,
   AppWindow,
-  CheckSquare,
-  Square,
-  Search,
-  Check,
-  ShieldCheck,
   ArrowUpCircle,
   Download,
   ExternalLink,
@@ -31,14 +25,15 @@ import type {
   CoreLifecycleState,
   ThemeMode,
   TunServiceStatus,
-  UwpAppItem,
-  UpdateInfo,
   UpdateDownloadProgress,
   WintunDriverStatus,
 } from '../../../shared/types';
 import { getCoreStatusUiMeta, resolveCoreLifecycleState } from '../../../shared/core-status';
 import { getCoreStatusStyles } from '../../utils/coreStatusStyle';
 import { applyThemeColors, getDefaultColorsForTheme } from '../../utils/themeManager';
+import { useAppUpdater } from './useAppUpdater';
+import { UwpExemptModal } from './UwpExemptModal';
+import { DownloadPromptModal } from './DownloadPromptModal';
 
 interface SettingsPageProps {
   theme: ThemeMode;
@@ -93,14 +88,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [isServiceBusy, setIsServiceBusy] = useState(false);
   const [isWintunBusy, setIsWintunBusy] = useState(false);
   const [tunActionMsg, setTunActionMsg] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
-  // Windows UWP 回环免流状态管理
+  // Windows UWP 回环免流弹窗开关
   const [isUwpModalOpen, setIsUwpModalOpen] = useState(false);
-  const [uwpApps, setUwpApps] = useState<UwpAppItem[]>([]);
-  const [uwpLoading, setUwpLoading] = useState(false);
-  const [uwpSearch, setUwpSearch] = useState('');
-  const [selectedSids, setSelectedSids] = useState<Set<string>>(new Set());
-  const [uwpMessage, setUwpMessage] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
-  const [isSavingUwp, setIsSavingUwp] = useState(false);
+  const tunRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // 内核版本与在线更新状态
   const [installedCoreVersion, setInstalledCoreVersion] = useState<string>('');
@@ -208,164 +198,41 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     }
   };
 
-  // 软件更新管理状态
-  const [autoUpdate, setAutoUpdate] = useState(
-    settings?.autoUpdate !== false && settings?.autoCheckUpdate !== false
-  );
-  const [lastCheckUpdateAt, setLastCheckUpdateAt] = useState(settings?.lastCheckUpdateAt || 0);
-  const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
-  const [updateResult, setUpdateResult] = useState<UpdateInfo | null>(
-    downloadedUpdate?.updateInfo || null
-  );
-  const [downloadProgress, setDownloadProgress] = useState<UpdateDownloadProgress | null>(
-    downloadedUpdate || null
-  );
-  const [isDownloading, setIsDownloading] = useState(
-    Boolean(downloadedUpdate?.status === 'downloading')
-  );
-  const [isDownloaded, setIsDownloaded] = useState(
-    Boolean(downloadedUpdate?.status === 'downloaded')
-  );
-  const [updateError, setUpdateError] = useState<string | null>(null);
-  const [isDownloadPromptOpen, setIsDownloadPromptOpen] = useState(false);
-  const [pendingUpdateInfo, setPendingUpdateInfo] = useState<UpdateInfo | null>(null);
-
-  const loadUwpApps = async () => {
-    if (!window.nexlinkAPI?.system?.getUwpApps) return;
-    setUwpLoading(true);
-    try {
-      const res = await window.nexlinkAPI.system.getUwpApps();
-      if (Array.isArray(res)) {
-        setUwpApps(res);
-        const exempts = new Set<string>();
-        res.forEach((app: UwpAppItem) => {
-          if (app.isExempt) exempts.add(app.sid);
-        });
-        setSelectedSids(exempts);
-      }
-    } catch (err) {
-      console.error('获取 UWP 应用列表失败:', err);
-    } finally {
-      setUwpLoading(false);
+  const handleUpdate = (patch: Partial<AppSettings>) => {
+    if (onUpdateSettings) {
+      onUpdateSettings(patch);
+    } else if (window.nexlinkAPI?.system) {
+      window.nexlinkAPI.system.updateSettings(patch).catch(console.error);
     }
   };
+
+  // 软件更新管理 (抽离至 useAppUpdater)
+  const {
+    autoUpdate,
+    setAutoUpdate,
+    lastCheckUpdateAt,
+    isCheckingUpdate,
+    updateResult,
+    downloadProgress,
+    isDownloading,
+    isDownloaded,
+    updateError,
+    isDownloadPromptOpen,
+    setIsDownloadPromptOpen,
+    pendingUpdateInfo,
+    handleCheckUpdate,
+    handleStartDownload,
+    handleCancelDownload,
+    handleInstallUpdate,
+    handleOpenUrl,
+  } = useAppUpdater({
+    settings,
+    downloadedUpdate,
+    onPersistPatch: handleUpdate,
+  });
 
   const handleOpenUwpModal = () => {
     setIsUwpModalOpen(true);
-    loadUwpApps();
-  };
-
-  const toggleUwpSelect = (sid: string) => {
-    setSelectedSids((prev) => {
-      const next = new Set(prev);
-      if (next.has(sid)) next.delete(sid);
-      else next.add(sid);
-      return next;
-    });
-  };
-
-  const filteredUwpApps = uwpApps.filter((app) => {
-    const q = uwpSearch.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      app.displayName.toLowerCase().includes(q) ||
-      app.packageFamilyName.toLowerCase().includes(q) ||
-      app.sid.toLowerCase().includes(q)
-    );
-  });
-
-  const handleSelectAllFiltered = () => {
-    setSelectedSids((prev) => {
-      const next = new Set(prev);
-      filteredUwpApps.forEach((a) => next.add(a.sid));
-      return next;
-    });
-  };
-
-  const handleDeselectAllFiltered = () => {
-    setSelectedSids((prev) => {
-      const next = new Set(prev);
-      filteredUwpApps.forEach((a) => next.delete(a.sid));
-      return next;
-    });
-  };
-
-  const handleInvertFiltered = () => {
-    setSelectedSids((prev) => {
-      const next = new Set(prev);
-      filteredUwpApps.forEach((a) => {
-        if (next.has(a.sid)) next.delete(a.sid);
-        else next.add(a.sid);
-      });
-      return next;
-    });
-  };
-
-  const handleExemptAll = async () => {
-    if (!window.nexlinkAPI?.system?.exemptAllUwp) return;
-    setIsSavingUwp(true);
-    try {
-      const res = await window.nexlinkAPI.system.exemptAllUwp();
-      if (res.success) {
-        setUwpMessage({ text: '已一键全部豁免 Windows UWP 应用回环访问', type: 'success' });
-        await loadUwpApps();
-      } else {
-        setUwpMessage({ text: `操作失败: ${res.error || '未知错误'}`, type: 'error' });
-      }
-    } catch (err: any) {
-      setUwpMessage({ text: `操作失败: ${err.message}`, type: 'error' });
-    } finally {
-      setIsSavingUwp(false);
-      setTimeout(() => setUwpMessage(null), 3500);
-    }
-  };
-
-  const handleClearAll = async () => {
-    if (!window.nexlinkAPI?.system?.clearAllUwp) return;
-    const ok = await confirmDialog({
-      title: '清空 UWP 回环豁免',
-      message: '确定要清空所有 UWP 应用的回环豁免吗？所有 UWP 沙盒应用将恢复默认网络隔离。',
-      confirmText: '清空豁免',
-      danger: true,
-    });
-    if (!ok) return;
-    setIsSavingUwp(true);
-    try {
-      const res = await window.nexlinkAPI.system.clearAllUwp();
-      if (res.success) {
-        setUwpMessage({ text: '已清空所有应用豁免', type: 'success' });
-        await loadUwpApps();
-      } else {
-        setUwpMessage({ text: `操作失败: ${res.error || '未知错误'}`, type: 'error' });
-      }
-    } catch (err: any) {
-      setUwpMessage({ text: `操作失败: ${err.message}`, type: 'error' });
-    } finally {
-      setIsSavingUwp(false);
-      setTimeout(() => setUwpMessage(null), 3500);
-    }
-  };
-
-  const handleSaveUwp = async () => {
-    if (!window.nexlinkAPI?.system?.saveUwpApps) return;
-    setIsSavingUwp(true);
-    try {
-      const res = await window.nexlinkAPI.system.saveUwpApps(Array.from(selectedSids));
-      if (res.success) {
-        setUwpMessage({ text: 'UWP 应用回环豁免设置已保存并生效！', type: 'success' });
-        await loadUwpApps();
-        setTimeout(() => {
-          setIsUwpModalOpen(false);
-          setUwpMessage(null);
-        }, 900);
-      } else {
-        setUwpMessage({ text: `保存失败: ${res.error || '未知错误'}`, type: 'error' });
-      }
-    } catch (err: any) {
-      setUwpMessage({ text: `保存失败: ${err.message}`, type: 'error' });
-    } finally {
-      setIsSavingUwp(false);
-    }
   };
 
 
@@ -399,6 +266,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     return () => {
       window.removeEventListener('focus', onInfraChanged);
       window.removeEventListener('nexlink:tun-infra-changed', onInfraChanged);
+      if (tunRefreshTimerRef.current) {
+        clearTimeout(tunRefreshTimerRef.current);
+        tunRefreshTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -415,7 +286,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       }
       await refreshTunInfraStatus();
       if (res.success) {
-        setTimeout(() => {
+        if (tunRefreshTimerRef.current) clearTimeout(tunRefreshTimerRef.current);
+        tunRefreshTimerRef.current = setTimeout(() => {
+          tunRefreshTimerRef.current = null;
           void refreshTunInfraStatus();
         }, 400);
       }
@@ -494,12 +367,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       if (typeof settings.bypassList === 'string' && settings.bypassList.trim()) {
         setBypassList(settings.bypassList);
       }
-      if (typeof settings.autoUpdate === 'boolean') {
-        setAutoUpdate(settings.autoUpdate);
-      } else if (typeof settings.autoCheckUpdate === 'boolean') {
-        setAutoUpdate(settings.autoCheckUpdate);
-      }
-      if (settings.lastCheckUpdateAt) setLastCheckUpdateAt(settings.lastCheckUpdateAt);
     }
   }, [settings]);
 
@@ -518,169 +385,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         .catch(console.error);
     }
   }, [settings]);
-
-  const applyUpdateProgressState = (status: UpdateDownloadProgress | null | undefined) => {
-    if (!status) return;
-    setDownloadProgress(status);
-    if (status.status === 'downloaded') {
-      setIsDownloaded(true);
-      setIsDownloading(false);
-      setUpdateError(null);
-      if (status.updateInfo) {
-        setUpdateResult(status.updateInfo);
-      }
-    } else if (status.status === 'downloading') {
-      setIsDownloading(true);
-      setUpdateError(null);
-      if (status.updateInfo) {
-        setUpdateResult(status.updateInfo);
-      }
-    } else if (status.status === 'available') {
-      setIsDownloading(false);
-      setUpdateError(null);
-      if (status.updateInfo) {
-        setUpdateResult(status.updateInfo);
-      }
-    } else if (status.status === 'not-available') {
-      setIsDownloading(false);
-      setIsDownloaded(false);
-      setUpdateError(null);
-      if (status.updateInfo) {
-        setUpdateResult(status.updateInfo);
-      }
-    } else if (status.status === 'error') {
-      setIsDownloading(false);
-      setUpdateError(status.error || '下载更新包失败');
-    }
-  };
-
-  useEffect(() => {
-    applyUpdateProgressState(downloadedUpdate);
-  }, [downloadedUpdate]);
-
-  // 挂载时主动向主进程拉取当前更新状态快照（确保“稍后安装”、切回设置页、重启恢复后立即可见已下载新版与立即安装按钮）
-  useEffect(() => {
-    let active = true;
-    window.nexlinkAPI?.updater
-      ?.getState?.()
-      .then((state) => {
-        if (active && state) {
-          applyUpdateProgressState(state);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  // 监听后台更新事件与下载进度
-  useEffect(() => {
-    if (!window.nexlinkAPI?.updater?.onUpdateStatus) return;
-    const unsub = window.nexlinkAPI.updater.onUpdateStatus((status) => {
-      applyUpdateProgressState(status);
-      if (
-        status.status === 'downloaded' ||
-        status.status === 'error' ||
-        status.status === 'available'
-      ) {
-        setLastCheckUpdateAt(Date.now());
-      }
-    });
-    return () => unsub?.();
-  }, []);
-
-  const handleCheckUpdate = async (isManual = true) => {
-    void isManual;
-    if (!window.nexlinkAPI?.updater) return;
-    setIsCheckingUpdate(true);
-    setUpdateError(null);
-    try {
-      const res = await window.nexlinkAPI.updater.checkUpdate();
-      setUpdateResult(res);
-      const now = Date.now();
-      setLastCheckUpdateAt(now);
-      handleUpdate({ lastCheckUpdateAt: now });
-      if (res.error) {
-        setUpdateError(res.error);
-      } else if (res.hasUpdate) {
-        // 先核对主进程是否已下载好该版本安装包，避免已下载时被重复下载或清空就绪状态
-        const latestState = await window.nexlinkAPI.updater.getState?.().catch(() => null);
-        if (
-          latestState?.status === 'downloaded' &&
-          latestState.updateInfo?.latestVersion === res.latestVersion
-        ) {
-          applyUpdateProgressState(latestState);
-          return;
-        }
-        setPendingUpdateInfo(res);
-        if (!res.downloadUrl) {
-          setUpdateError(`发现新版本 v${res.latestVersion}，暂未找到适配当前形态的更新包，请前往发布页查看`);
-          setIsDownloadPromptOpen(true);
-        } else if (!autoUpdate) {
-          // 未开启自动更新：弹窗提示用户发现新版本，询问是否立即下载
-          setIsDownloadPromptOpen(true);
-        } else {
-          // 已开启自动更新：自动在后台开始下载
-          handleStartDownload(res.downloadUrl);
-        }
-      } else {
-        setIsDownloaded(false);
-      }
-    } catch (err: any) {
-      setUpdateError(err.message || '检查更新失败');
-    } finally {
-      setIsCheckingUpdate(false);
-    }
-  };
-
-  const handleStartDownload = async (customUrl?: string) => {
-    const url = customUrl || pendingUpdateInfo?.downloadUrl || updateResult?.downloadUrl;
-    if (!window.nexlinkAPI?.updater || !url) return;
-    setIsDownloading(true);
-    setIsDownloaded(false);
-    setUpdateError(null);
-    try {
-      const res = await window.nexlinkAPI.updater.downloadUpdate(url);
-      if (!res.success) {
-        setUpdateError(res.error || '下载失败');
-        setIsDownloading(false);
-      } else if (res.filePath) {
-        setIsDownloaded(true);
-        setIsDownloading(false);
-      }
-    } catch (err: any) {
-      setUpdateError(err.message || '下载更新包异常');
-      setIsDownloading(false);
-    }
-  };
-
-  const handleCancelDownload = async () => {
-    if (!window.nexlinkAPI?.updater) return;
-    await window.nexlinkAPI.updater.cancelDownload();
-    setIsDownloading(false);
-  };
-
-  const handleInstallUpdate = async () => {
-    if (!window.nexlinkAPI?.updater) return;
-    try {
-      const res = await window.nexlinkAPI.updater.installUpdate();
-      if (res && !res.success) {
-        setUpdateError(res.error || '启动安装程序失败');
-      }
-    } catch (err: any) {
-      setUpdateError(err.message || '启动安装程序异常');
-    }
-  };
-
-  const handleOpenUrl = (url: string) => {
-    if (!/^https?:\/\//i.test(url)) return;
-    if (window.nexlinkAPI?.updater?.openUrl) {
-      window.nexlinkAPI.updater.openUrl(url).catch(console.error);
-    } else {
-      window.open(url, '_blank', 'noopener,noreferrer');
-    }
-  };
 
   const handleToggleTun = async (val: boolean) => {
     setTunMode(val);
@@ -706,14 +410,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       }
     };
   }, []);
-
-  const handleUpdate = (patch: Partial<AppSettings>) => {
-    if (onUpdateSettings) {
-      onUpdateSettings(patch);
-    } else if (window.nexlinkAPI?.system) {
-      window.nexlinkAPI.system.updateSettings(patch).catch(console.error);
-    }
-  };
 
   const scheduleColorUpdate = (patch: Partial<AppSettings>) => {
     pendingColorPatchRef.current = { ...pendingColorPatchRef.current, ...patch };
@@ -1613,273 +1309,18 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         </Card>
       </div>
       {/* Windows UWP 回环免流配置弹窗 */}
-      <Modal
-        isOpen={isUwpModalOpen}
-        onClose={() => setIsUwpModalOpen(false)}
-        title="Windows UWP 沙盒应用回环免流管理"
-        maxWidth="2xl"
-        footer={
-          <div className="flex items-center justify-between w-full">
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={loadUwpApps}
-              disabled={uwpLoading || isSavingUwp}
-              className="text-xs flex items-center gap-1.5"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${uwpLoading ? 'animate-spin' : ''}`} />
-              重新扫描应用
-            </Button>
-            <div className="flex items-center gap-2">
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => setIsUwpModalOpen(false)}
-                className="text-xs"
-              >
-                取消
-              </Button>
-              <Button
-                variant="primary"
-                size="sm"
-                onClick={handleSaveUwp}
-                disabled={isSavingUwp}
-                className="text-xs flex items-center gap-1.5"
-              >
-                {isSavingUwp ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
-                保存并生效
-              </Button>
-            </div>
-          </div>
-        }
-      >
-        <div className="flex flex-col gap-3 select-none">
-          {/* 说明卡片 */}
-          <div className="p-3 rounded-xl bg-blue-500/10 border border-blue-500/20 text-xs text-blue-700 dark:text-blue-300 flex items-start gap-2.5">
-            <ShieldCheck className="w-4 h-4 text-blue-500 shrink-0 mt-0.5" />
-            <div className="leading-relaxed">
-              Windows 系统对所有 Microsoft Store 及 UWP 应用强制实施 AppContainer 沙盒隔离，默认禁止访问本地 127.0.0.1 端口。勾选需要访问代理的应用，或直接点击下方“一键全部豁免”即可解决无法联网的问题。
-            </div>
-          </div>
-
-          {/* 快捷批量操作条 */}
-          <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-100 dark:bg-white/5 border border-slate-200 dark:border-white/10">
-            <div className="flex items-center gap-2">
-              <Button
-                variant="primary"
-                size="sm"
-                onClick={handleExemptAll}
-                disabled={isSavingUwp}
-                className="text-xs px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white font-bold"
-              >
-                一键全部豁免 (推荐)
-              </Button>
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={handleClearAll}
-                disabled={isSavingUwp}
-                className="text-xs px-2.5 py-1 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 border-rose-200 dark:border-rose-500/20"
-              >
-                清空豁免
-              </Button>
-            </div>
-            <div className="text-xs text-slate-500 dark:text-slate-400 font-medium">
-              共 <span className="font-bold text-slate-700 dark:text-slate-200">{uwpApps.length}</span> 个应用，已生效豁免 <span className="font-bold text-emerald-600 dark:text-emerald-400">{uwpApps.filter((a) => a.isExempt).length}</span> 个 (待保存已勾选 {selectedSids.size} 个)
-            </div>
-          </div>
-
-          {/* 搜索与多选控制栏 */}
-          <div className="flex items-center justify-between gap-3">
-            <div className="relative flex-1">
-              <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-              <input
-                type="text"
-                value={uwpSearch}
-                onChange={(e) => setUwpSearch(e.target.value)}
-                placeholder="搜索应用名称或包名..."
-                className="w-full pl-9 pr-3 py-1.5 text-xs rounded-xl bg-slate-100 dark:bg-white/5 border border-slate-200 dark:border-white/10 text-inherit focus:outline-none focus:ring-2 focus:ring-blue-500/30"
-              />
-            </div>
-            <div className="flex items-center gap-1.5 shrink-0 text-xs">
-              <button
-                type="button"
-                onClick={handleSelectAllFiltered}
-                className="px-2 py-1 rounded-lg text-slate-600 dark:text-slate-400 hover:text-blue-600 hover:bg-slate-200/60 dark:hover:bg-white/10 font-medium transition-colors cursor-pointer"
-              >
-                全选
-              </button>
-              <button
-                type="button"
-                onClick={handleDeselectAllFiltered}
-                className="px-2 py-1 rounded-lg text-slate-600 dark:text-slate-400 hover:text-blue-600 hover:bg-slate-200/60 dark:hover:bg-white/10 font-medium transition-colors cursor-pointer"
-              >
-                全不选
-              </button>
-              <button
-                type="button"
-                onClick={handleInvertFiltered}
-                className="px-2 py-1 rounded-lg text-slate-600 dark:text-slate-400 hover:text-blue-600 hover:bg-slate-200/60 dark:hover:bg-white/10 font-medium transition-colors cursor-pointer"
-              >
-                反选
-              </button>
-            </div>
-          </div>
-
-          {/* 提示信息 */}
-          {uwpMessage && (
-            <div
-              className={`p-2.5 rounded-xl text-xs font-semibold text-center animate-in fade-in ${
-                uwpMessage.type === 'success'
-                  ? 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-500/20'
-                  : 'bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-500/20'
-              }`}
-            >
-              {uwpMessage.text}
-            </div>
-          )}
-
-          {/* 应用列表展示区 */}
-          <div className="max-h-[360px] overflow-y-auto rounded-xl border border-slate-200/80 dark:border-white/10 divide-y divide-slate-100 dark:divide-white/5 bg-slate-50/50 dark:bg-black/20">
-            {uwpLoading ? (
-              <div className="py-12 flex flex-col items-center justify-center gap-2 text-slate-400">
-                <RefreshCw className="w-5 h-5 animate-spin text-blue-500" />
-                <span className="text-xs">正在极速扫描已安装的 UWP 应用...</span>
-              </div>
-            ) : filteredUwpApps.length === 0 ? (
-              <div className="py-12 text-center text-xs text-slate-400">
-                {uwpSearch ? '未找到匹配的 UWP 应用' : '暂未扫描到 UWP 应用'}
-              </div>
-            ) : (
-              filteredUwpApps.map((app) => {
-                const isChecked = selectedSids.has(app.sid);
-                return (
-                  <div
-                    key={app.sid}
-                    onClick={() => toggleUwpSelect(app.sid)}
-                    className={`flex items-center justify-between p-2.5 transition-colors cursor-pointer select-none hover:bg-blue-500/[0.04] ${
-                      isChecked ? 'bg-blue-500/[0.06] dark:bg-blue-500/10' : ''
-                    }`}
-                  >
-                    <div className="flex items-center gap-3 min-w-0 pr-3">
-                      <div className="shrink-0 text-blue-600 dark:text-blue-400">
-                        {isChecked ? (
-                          <CheckSquare className="w-4.5 h-4.5" />
-                        ) : (
-                          <Square className="w-4.5 h-4.5 text-slate-400" />
-                        )}
-                      </div>
-                      <div className="min-w-0">
-                        <div className="text-xs font-bold text-slate-800 dark:text-slate-100 truncate">
-                          {app.displayName}
-                        </div>
-                        <div className="text-[11px] font-mono text-slate-400 truncate mt-0.5" title={app.packageFamilyName}>
-                          {app.packageFamilyName}
-                        </div>
-                      </div>
-                    </div>
-                    <div className="shrink-0 flex items-center gap-1.5">
-                      {app.isExempt ? (
-                        <span className="text-[10.5px] px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-bold border border-emerald-200/50 dark:border-emerald-500/20">
-                          已豁免
-                        </span>
-                      ) : (
-                        <span className="text-[10.5px] px-2 py-0.5 rounded-full bg-slate-100 dark:bg-white/5 text-slate-400 font-medium">
-                          隔离中
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                );
-              })
-            )}
-          </div>
-        </div>
-      </Modal>
+      <UwpExemptModal isOpen={isUwpModalOpen} onClose={() => setIsUwpModalOpen(false)} />
 
       {/* 未开启自动更新时，手动检查更新发现新版本的确认下载弹窗 */}
-      <Modal
+      <DownloadPromptModal
         isOpen={isDownloadPromptOpen}
         onClose={() => setIsDownloadPromptOpen(false)}
-        title="发现新版本"
-        maxWidth="md"
-        footer={
-          <div className="flex items-center gap-2">
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => setIsDownloadPromptOpen(false)}
-              className="text-xs px-3 py-1.5 cursor-pointer"
-            >
-              稍后下载
-            </Button>
-            {(() => {
-              const promptDownloadUrl = pendingUpdateInfo?.downloadUrl || updateResult?.downloadUrl;
-              const promptReleaseUrl =
-                pendingUpdateInfo?.htmlUrl ||
-                updateResult?.htmlUrl ||
-                'https://github.com/hu-1029/NexLink/releases';
-              return promptDownloadUrl ? (
-                <Button
-                  variant="primary"
-                  size="sm"
-                  onClick={() => {
-                    setIsDownloadPromptOpen(false);
-                    handleStartDownload(promptDownloadUrl);
-                  }}
-                  className="text-xs px-3.5 py-1.5 bg-blue-600 hover:bg-blue-500 text-white font-bold flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  立即下载
-                </Button>
-              ) : (
-                <Button
-                  variant="primary"
-                  size="sm"
-                  onClick={() => {
-                    setIsDownloadPromptOpen(false);
-                    handleOpenUrl(promptReleaseUrl);
-                  }}
-                  className="text-xs px-3.5 py-1.5 bg-blue-600 hover:bg-blue-500 text-white font-bold flex items-center gap-1.5 cursor-pointer"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  前往 Release 页面
-                </Button>
-              );
-            })()}
-          </div>
-        }
-      >
-        <div className="flex flex-col gap-3 py-1">
-          <div className="flex items-start gap-3">
-            <div className="w-10 h-10 rounded-2xl bg-blue-500/10 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
-              <ArrowUpCircle className="w-6 h-6" />
-            </div>
-            <div>
-              <h4 className="text-sm font-bold text-slate-900 dark:text-white">
-                检测到 NexLink 新版本: v{pendingUpdateInfo?.latestVersion || updateResult?.latestVersion}
-              </h4>
-              <p className="text-xs text-slate-400 mt-0.5">
-                {(() => {
-                  const curVer =
-                    pendingUpdateInfo?.currentVersion || updateResult?.currentVersion || appVersion;
-                  return `当前运行版本为 ${curVer ? `v${curVer}` : '当前版本'}。`;
-                })()}
-                {pendingUpdateInfo?.downloadUrl || updateResult?.downloadUrl
-                  ? '是否立即开始下载新版本安装包？'
-                  : '暂未找到适配当前形态的自动更新包，请前往 Release 页面手动查看。'}
-              </p>
-            </div>
-          </div>
-
-          {(pendingUpdateInfo?.releaseNotes || updateResult?.releaseNotes) && (
-            <div className="p-3 rounded-xl bg-slate-100 dark:bg-white/5 border border-slate-200 dark:border-white/10 text-xs text-slate-600 dark:text-slate-300 max-h-36 overflow-y-auto leading-relaxed whitespace-pre-wrap font-sans">
-              <span className="font-bold text-slate-700 dark:text-slate-200 block mb-1">本次更新说明：</span>
-              {pendingUpdateInfo?.releaseNotes || updateResult?.releaseNotes}
-            </div>
-          )}
-        </div>
-      </Modal>
+        pendingUpdateInfo={pendingUpdateInfo}
+        updateResult={updateResult}
+        appVersion={appVersion}
+        onStartDownload={(url) => void handleStartDownload(url)}
+        onOpenUrl={handleOpenUrl}
+      />
     </div>
   );
 };

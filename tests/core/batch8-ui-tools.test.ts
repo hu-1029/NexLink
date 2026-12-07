@@ -177,7 +177,7 @@ describe('Batch 8 UI 容错、代理链水合、系统工具编码/路径转义�
     const cfgBuilder = fs.readFileSync(path.resolve('src/main/core/config-builder.ts'), 'utf8');
     assert.strictEqual(cfgBuilder.includes('activeProfileContent'), false);
 
-    const mockData = fs.readFileSync(path.resolve('src/renderer/mock/mockData.ts'), 'utf8');
+    const mockData = fs.readFileSync(path.resolve('tests/fixtures/mockData.ts'), 'utf8');
     assert.strictEqual(mockData.includes('20122'), false);
 
     const appTsx = fs.readFileSync(path.resolve('src/renderer/App.tsx'), 'utf8');

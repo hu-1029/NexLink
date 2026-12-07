@@ -31,6 +31,12 @@ import {
 import { parseClashYaml } from '../../src/services/converter/clash-parser';
 import { parseJsonConfig } from '../../src/services/converter/json-parser';
 import { proxyNodeToMihomo } from '../../src/services/converter/mihomo-generator';
+import {
+  nodesToMihomoYaml,
+  nodesToShareUris,
+  nodeToMihomoYaml,
+  nodeToShareUri,
+} from '../../src/services/converter/uri-serializer';
 import { buildMihomoConfig } from '../../src/main/core/config-builder';
 import { validateMihomoConfig } from '../../src/main/core/config-validator';
 import { DEFAULT_SETTINGS } from '../../src/main/storage/store';
@@ -843,5 +849,59 @@ describe('11. 全协议 URI 前缀补齐、漏参修复与 Mihomo 实机预检�
         if (fs.existsSync(tmpConfig)) fs.unlinkSync(tmpConfig);
       }
     }
+  });
+
+  it('P1-13: uri-serializer 全 15 种协议 node -> URI -> parseSingleUri 往返一致性、YAML 导出与纯浏览器安全性', () => {
+    // 1) 静态检查 uri-serializer.ts 绝不引入 Buffer 或 Node 专属模块
+    const serializerSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/services/converter/uri-serializer.ts'),
+      'utf8'
+    );
+    assert.strictEqual(/\bBuffer\b/.test(serializerSrc), false, 'uri-serializer.ts 禁止使用 Buffer');
+
+    const sampleNodes = [
+      parseSingleUri(SAMPLE_VLESS_REALITY),
+      parseSingleUri(SAMPLE_VMESS_WS),
+      parseSingleUri(SAMPLE_SS_SIP002),
+      parseSingleUri(SAMPLE_SS_PLUGIN),
+      parseSingleUri('ssr://' + safeBase64Encode('ssr.example.com:8388:auth_aes128_md5:aes-128-ctr:tls1.2_ticket_auth:' + safeBase64Encode('ssrpass') + '/?obfsparam=' + safeBase64Encode('cloudflare.com') + '&remarks=' + safeBase64Encode('SSR测试节点'))),
+      parseSingleUri(SAMPLE_TROJAN_WS),
+      parseSingleUri('hysteria://hy1.example.com:443?protocol=udp&auth=hy1pass&upmbps=50&downmbps=100&peer=hy1.sni.com&insecure=1&obfs=xplus#HY1节点'),
+      parseSingleUri(SAMPLE_HYSTERIA2_OBFS),
+      parseSingleUri(SAMPLE_TUIC_V5),
+      parseSingleUri(SAMPLE_WIREGUARD),
+      parseSingleUri('anytls://anypass@any.example.com:443?sni=any.sni.com&alpn=h2,http/1.1&fp=chrome&insecure=1#AnyTLS节点'),
+      parseSingleUri('snell://snellpsk@snell.example.com:6160?version=4&obfs=http&obfs-host=bing.com#Snell节点'),
+      parseSingleUri('ssh://sshuser:sshpass@ssh.example.com:2222#SSH节点'),
+      parseSingleUri('mieru://muser:mpass@mieru.example.com:8443?transport=TCP&multiplexing=MULTIPLEXING_HIGH#Mieru节点'),
+      parseSingleUri('socks5+tls://suser:spass@socks.example.com:1080?insecure=1#SOCKS5节点'),
+      parseSingleUri('https://huser:hpass@http.example.com:8443?sni=http.sni.com&insecure=1#HTTPS节点'),
+    ];
+
+    for (const orig of sampleNodes) {
+      // 强制从结构化字段序列化（不回退 rawUri），再重新 parseSingleUri 验证核心字段往返一致
+      const serialized = nodeToShareUri(orig, { preferRawUri: false });
+      const reparsed = parseSingleUri(serialized);
+      assert.strictEqual(reparsed.type, orig.type, `协议 ${orig.type} type 不一致`);
+      assert.strictEqual(reparsed.name, orig.name, `协议 ${orig.type} name 不一致`);
+      assert.strictEqual(reparsed.server, orig.server, `协议 ${orig.type} server 不一致`);
+      assert.strictEqual(reparsed.port, orig.port, `协议 ${orig.type} port 不一致`);
+
+      // 验证单节点 YAML 导出可被 Clash YAML 解析器正常还原
+      const singleYaml = nodeToMihomoYaml(orig);
+      const parsedYaml = parseClashYaml(singleYaml);
+      assert.strictEqual(parsedYaml.length, 1, `协议 ${orig.type} YAML 导出应可被 parseClashYaml 解析`);
+      assert.strictEqual(parsedYaml[0].name, orig.name);
+      assert.strictEqual(parsedYaml[0].server, orig.server);
+      assert.strictEqual(parsedYaml[0].port, orig.port);
+    }
+
+    // 2) 批量导出 URI 与批量导出 YAML 验证
+    const batchUris = nodesToShareUris(sampleNodes, { preferRawUri: false });
+    assert.strictEqual(batchUris.split('\n').length, sampleNodes.length);
+
+    const batchYaml = nodesToMihomoYaml(sampleNodes);
+    const parsedBatchYaml = parseClashYaml(batchYaml);
+    assert.strictEqual(parsedBatchYaml.length, sampleNodes.length);
   });
 });

@@ -291,4 +291,99 @@ describe('智能优选与订阅作用域故障转移测试 (auto-select)', () =>
       });
     }
   });
+
+  it('7. P1-13: updateNode 校验端口与地址、清理旧 rawConfig 并重生成 rawUri，编辑活跃节点时触发热重载', async () => {
+    const prevWindow = (globalThis as any).window;
+    const prevNodes = useProxyStore.getState().nodes;
+    const prevActiveId = useProxyStore.getState().activeNodeId;
+    const prevSelectedName = useProxyStore.getState().selectedOutboundName;
+    const prevMode = useProxyStore.getState().activeOutboundMode;
+
+    const savedNodesCalls: ProxyNode[][] = [];
+    const savedStateCalls: any[] = [];
+    const hotReloadCalls: any[] = [];
+
+    try {
+      (globalThis as any).window = {
+        nexlinkAPI: {
+          core: {
+            getStatus: async () => ({ running: true }),
+            hotReload: async (payload: any) => {
+              hotReloadCalls.push(payload);
+              return { success: true };
+            },
+          },
+          storage: {
+            saveNodes: async (nodes: ProxyNode[]) => {
+              savedNodesCalls.push(nodes);
+              return true;
+            },
+            saveState: async (st: any) => {
+              savedStateCalls.push(st);
+              return true;
+            },
+          },
+        },
+      };
+
+      const vlessNode: ProxyNode = {
+        id: 'edit-n1',
+        name: '旧香港节点',
+        type: 'vless',
+        server: 'old.example.com',
+        port: 443,
+        rawUri: 'vless://11111111-2222-3333-4444-555555555555@old.example.com:443#旧香港节点',
+        rawConfig: { server: 'old.example.com', port: 443 },
+        protocolConfig: {
+          uuid: '11111111-2222-3333-4444-555555555555',
+          network: 'tcp',
+          security: 'tls',
+          sni: 'old.example.com',
+        },
+      };
+
+      useProxyStore.setState({
+        nodes: [vlessNode],
+        activeNodeId: 'edit-n1',
+        activeOutboundMode: 'node',
+        selectedOutboundName: '旧香港节点',
+      });
+
+      // 非法端口与空服务器应拒绝
+      const badPortRes = await useProxyStore.getState().updateNode('edit-n1', { port: 70000 });
+      assert.strictEqual(badPortRes.success, false);
+      const badServerRes = await useProxyStore.getState().updateNode('edit-n1', { server: '   ' });
+      assert.strictEqual(badServerRes.success, false);
+      assert.strictEqual(hotReloadCalls.length, 0);
+
+      // 合法修改名称、服务器、端口和 sni
+      const okRes = await useProxyStore.getState().updateNode('edit-n1', {
+        name: '日本新节点',
+        server: 'jp.example.com',
+        port: 8443,
+        protocolConfig: { sni: 'jp.example.com' },
+      });
+      assert.strictEqual(okRes.success, true);
+      const updated = useProxyStore.getState().nodes[0];
+      assert.strictEqual(updated.name, '日本新节点');
+      assert.strictEqual(updated.server, 'jp.example.com');
+      assert.strictEqual(updated.port, 8443);
+      assert.strictEqual(updated.rawConfig, undefined, '编辑后必须清理旧 rawConfig');
+      assert.ok(updated.rawUri?.includes('jp.example.com:8443'), '编辑后 rawUri 必须同步重生成');
+      assert.strictEqual(updated.rawUri?.includes('old.example.com'), false, '编辑后 rawUri 不得残留旧服务器');
+      assert.strictEqual(useProxyStore.getState().selectedOutboundName, '日本新节点');
+      assert.strictEqual(savedNodesCalls.length, 1);
+      assert.strictEqual(savedStateCalls.length, 1);
+      assert.strictEqual(hotReloadCalls.length, 1, '编辑当前活跃节点且核心运行时必须自动触发热重载');
+      assert.strictEqual(hotReloadCalls[0].selectedNodeName, '日本新节点');
+    } finally {
+      (globalThis as any).window = prevWindow;
+      useProxyStore.setState({
+        nodes: prevNodes,
+        activeNodeId: prevActiveId,
+        selectedOutboundName: prevSelectedName,
+        activeOutboundMode: prevMode,
+      });
+    }
+  });
 });

@@ -1,12 +1,17 @@
 import { create } from 'zustand';
 import type { ProxyChain, ProxyNode } from '../../shared/types';
 import { deduplicateNodes } from '../../services/node/dedup';
+import { isValidPort, isValidServer } from '../../services/node/node-utils';
+import { detectCountry } from '../../services/parser/country';
+import { nodeToShareUri } from '../../services/converter/uri-serializer';
 import {
   DEFAULT_AUTO_SELECT_TOLERANCE_MS,
   evaluateAutoSelectCandidate,
   getScopedAutoCandidates,
 } from '../../services/node/auto-select';
 import { useProfileStore } from './useProfileStore';
+
+const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 export interface ProxyGroupTab {
   id: string;
@@ -96,9 +101,6 @@ interface ProxyStore {
   selectedGroupId: string;
   activeNodeId: string;
   subscriptionFilter: string; // 'all' | subId
-  searchQuery: string;
-  selectedProtocol: string;
-  viewMode: 'grid' | 'list';
   isTestingSpeed: boolean;
   testSpeedMessage: string | null;
   delayTestMethod: 'TCP' | 'ICMP' | 'CONNECT';
@@ -136,9 +138,6 @@ interface ProxyStore {
     autoScopeSubId?: string
   ) => void;
   setSubscriptionFilter: (subId: string) => void;
-  setSearchQuery: (query: string) => void;
-  setSelectedProtocol: (proto: string) => void;
-  setViewMode: (mode: 'grid' | 'list') => void;
   setDelayTestMethod: (method: 'TCP' | 'ICMP' | 'CONNECT') => void;
   testAllDelays: (coreRunning?: boolean) => Promise<void>;
   testSingleNodeDelay: (nodeId: string) => Promise<void>;
@@ -147,6 +146,15 @@ interface ProxyStore {
   cancelDownloadSpeedTest: () => Promise<void>;
   clearTestMessage: () => void;
   addNodes: (newNodes: ProxyNode[]) => void;
+  updateNode: (
+    id: string,
+    patch: {
+      name?: string;
+      server?: string;
+      port?: number;
+      protocolConfig?: Record<string, any>;
+    }
+  ) => Promise<{ success: boolean; error?: string; node?: ProxyNode }>;
   deleteNode: (id: string) => void;
   clearAllNodes: () => void;
 
@@ -167,9 +175,6 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
   selectedGroupId: 'proxy',
   activeNodeId: '',
   subscriptionFilter: 'all',
-  searchQuery: '',
-  selectedProtocol: 'all',
-  viewMode: 'grid',
   isTestingSpeed: false,
   testSpeedMessage: null,
   delayTestMethod: 'TCP',
@@ -721,9 +726,6 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
       set({ subscriptionFilter: subId });
     }
   },
-  setSearchQuery: (query) => set({ searchQuery: query }),
-  setSelectedProtocol: (proto) => set({ selectedProtocol: proto }),
-  setViewMode: (mode) => set({ viewMode: mode }),
   setDelayTestMethod: (method) => set({ delayTestMethod: method }),
   clearTestMessage: () => set({ testSpeedMessage: null }),
 
@@ -1040,6 +1042,125 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
     if (window.nexlinkAPI?.storage) {
       window.nexlinkAPI.storage.saveNodes(combined).catch(console.error);
     }
+  },
+
+  updateNode: async (id, patch) => {
+    const state = get();
+    const target = state.nodes.find((n) => n.id === id);
+    if (!target) {
+      return { success: false, error: '目标节点不存在' };
+    }
+
+    const nextName = (patch.name ?? target.name).trim();
+    if (!nextName) {
+      return { success: false, error: '节点名称不能为空' };
+    }
+
+    const nextServer = (patch.server ?? target.server).trim();
+    if (!isValidServer(nextServer)) {
+      return { success: false, error: '服务器地址无效（不能为空或包含空白字符）' };
+    }
+
+    const nextPort = patch.port !== undefined ? Number(patch.port) : target.port;
+    if (!isValidPort(nextPort)) {
+      return { success: false, error: '端口号必须为 1-65535 的有效整数' };
+    }
+
+    const nextProtocolConfig: Record<string, any> = {
+      ...((target.protocolConfig as Record<string, any>) || {}),
+    };
+    if (patch.protocolConfig && typeof patch.protocolConfig === 'object') {
+      for (const [key, val] of Object.entries(patch.protocolConfig)) {
+        if (FORBIDDEN_PROTO_KEYS.has(key)) continue;
+        if (val === undefined) {
+          delete nextProtocolConfig[key];
+        } else {
+          Object.defineProperty(nextProtocolConfig, key, {
+            value: val,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        }
+      }
+    }
+
+    const geo = detectCountry(nextName, nextServer);
+    const draftNode: ProxyNode = {
+      ...target,
+      name: nextName,
+      server: nextServer,
+      port: nextPort,
+      country: geo.country,
+      countryCode: geo.countryCode,
+      protocolConfig: nextProtocolConfig as ProxyNode['protocolConfig'],
+      rawUri: undefined,
+      rawConfig: undefined,
+    };
+
+    let regeneratedUri: string | undefined;
+    try {
+      regeneratedUri = nodeToShareUri(draftNode, { preferRawUri: false });
+    } catch {
+      regeneratedUri = undefined;
+    }
+
+    const updatedNode: ProxyNode = {
+      ...draftNode,
+      rawUri: regeneratedUri,
+    };
+
+    const updatedNodes = state.nodes.map((n) => (n.id === id ? updatedNode : n));
+    const isActiveNode =
+      state.activeNodeId === id ||
+      (state.activeOutboundMode !== 'chain' && state.selectedOutboundName === target.name);
+
+    set({
+      nodes: updatedNodes,
+      ...(isActiveNode && state.activeOutboundMode !== 'chain'
+        ? { selectedOutboundName: nextName }
+        : {}),
+    });
+
+    if (window.nexlinkAPI?.storage) {
+      await window.nexlinkAPI.storage.saveNodes(updatedNodes).catch(console.error);
+      if (isActiveNode && state.activeOutboundMode !== 'chain' && target.name !== nextName) {
+        window.nexlinkAPI.storage.saveState({ selectedNodeName: nextName }).catch(console.error);
+      }
+    }
+
+    // 若修改的是当前活跃节点（或所涉链式代理成员）且核心运行中，自动触发一次平滑热重载
+    const usedInActiveChain =
+      state.activeOutboundMode === 'chain' &&
+      Boolean(state.activeChainId) &&
+      state.chains.some((c) => c.id === state.activeChainId && c.nodeIds.includes(id));
+
+    if ((isActiveNode || usedInActiveChain) && window.nexlinkAPI?.core) {
+      try {
+        const coreStatus = await window.nexlinkAPI.core.getStatus();
+        if (coreStatus.running) {
+          const selectedNodeName =
+            state.activeOutboundMode !== 'chain' && isActiveNode
+              ? nextName
+              : state.selectedOutboundName || undefined;
+          if (typeof window.nexlinkAPI.core.hotReload === 'function') {
+            await window.nexlinkAPI.core.hotReload({
+              nodes: updatedNodes,
+              selectedNodeName,
+            });
+          } else {
+            await window.nexlinkAPI.core.restart({
+              nodes: updatedNodes,
+              selectedNodeName,
+            });
+          }
+        }
+      } catch (err: any) {
+        console.warn('编辑节点后热重载提示:', err?.message || err);
+      }
+    }
+
+    return { success: true, node: updatedNode };
   },
 
   deleteNode: (id) => {

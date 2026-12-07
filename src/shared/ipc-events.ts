@@ -18,6 +18,7 @@ export const IPC_CHANNELS = {
   CORE_START: 'nexlink:core:start',
   CORE_STOP: 'nexlink:core:stop',
   CORE_RESTART: 'nexlink:core:restart',
+  CORE_HOT_RELOAD: 'nexlink:core:hot-reload',
   CORE_SET_MODE: 'nexlink:core:set-mode',
   CORE_GET_CONFIG: 'nexlink:core:get-config',
   CORE_GET_VERSION: 'nexlink:core:get-version',

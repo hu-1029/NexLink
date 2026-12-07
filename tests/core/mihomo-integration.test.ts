@@ -4,7 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { buildMihomoConfig } from '../../src/main/core/config-builder';
 import { validateMihomoConfig } from '../../src/main/core/config-validator';
-import { MOCK_NODES } from '../../src/renderer/mock/mockData';
+import { MOCK_NODES } from '../fixtures/mockData';
 
 const runtimeDir = path.resolve('data/runtime');
 const rulesDir = path.resolve('resources/rules');
