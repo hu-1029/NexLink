@@ -27,19 +27,13 @@ export function isLikelyBase64(str: string, depth: number = 0): boolean {
   const trimmed = str.trim();
   if (trimmed.length < 16) return false;
 
-  // 如果已经包含明确的协议头或换行 YAML/JSON 特征，则不是纯 Base64 blob
+  // 如果已经包含明确的协议头 (scheme://) 或换行 YAML/JSON 特征，则不是纯 Base64 blob
   if (
-    trimmed.startsWith('vmess://') ||
-    trimmed.startsWith('vless://') ||
-    trimmed.startsWith('ss://') ||
-    trimmed.startsWith('trojan://') ||
-    trimmed.startsWith('hysteria2://') ||
-    trimmed.startsWith('hy2://') ||
-    trimmed.startsWith('tuic://') ||
-    trimmed.startsWith('wireguard://') ||
-    trimmed.startsWith('wg://') ||
+    /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ||
     trimmed.startsWith('proxies:') ||
+    trimmed.startsWith('Proxy:') ||
     trimmed.startsWith('{') ||
+    trimmed.startsWith('[') ||
     trimmed.startsWith('---')
   ) {
     return false;

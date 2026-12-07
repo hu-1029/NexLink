@@ -4,9 +4,17 @@
  */
 
 import type {
+  AnyTlsConfig,
+  HttpProxyConfig,
   Hysteria2Config,
+  HysteriaConfig,
+  MieruConfig,
   ProxyNode,
   ShadowsocksConfig,
+  ShadowsocksRConfig,
+  SnellConfig,
+  Socks5ProxyConfig,
+  SshConfig,
   TrojanConfig,
   TuicConfig,
   VlessConfig,
@@ -27,23 +35,38 @@ const ALLOWED_RAW_PROXY_KEYS = new Set([
   'fingerprint',
   'network',
   'flow',
+  'encryption',
+  'packet-encoding',
   'uuid',
   'password',
   'cipher',
   'alterId',
   'plugin',
   'plugin-opts',
+  'protocol',
+  'protocol-param',
+  'obfs',
+  'obfs-param',
+  'obfs-password',
+  'obfs-opts',
   'ws-opts',
   'grpc-opts',
   'h2-opts',
   'http-opts',
   'reality-opts',
   'xhttp-opts',
-  'obfs',
-  'obfs-password',
+  'auth',
+  'auth-str',
   'ports',
+  'port-range',
+  'hop-interval',
   'up',
   'down',
+  'recv-window-conn',
+  'recv-window',
+  'disable-mtu-discovery',
+  'ca',
+  'ca-str',
   'congestion-controller',
   'udp-relay-mode',
   'disable-sni',
@@ -53,13 +76,23 @@ const ALLOWED_RAW_PROXY_KEYS = new Set([
   'ipv6',
   'public-key',
   'private-key',
+  'private-key-passphrase',
   'preshared-key',
+  'host-key',
+  'host-key-algorithms',
   'mtu',
   'peers',
   'reserved',
+  'psk',
   'token',
   'version',
   'username',
+  'headers',
+  'transport',
+  'multiplexing',
+  'idle-session-check-interval',
+  'idle-session-timeout',
+  'min-idle-session',
   'dialer-proxy',
   'interface-name',
   'routing-mark',
@@ -127,6 +160,7 @@ export function proxyNodeToMihomo(node: ProxyNode): Record<string, any> {
       }
       base.uuid = uuid;
       if (vless.flow) base.flow = vless.flow;
+      if (vless.encryption && vless.encryption !== 'none') base.encryption = vless.encryption;
       base.network = vless.network || 'tcp';
 
       if (vless.security === 'reality' && vless.reality) {
@@ -163,12 +197,23 @@ export function proxyNodeToMihomo(node: ProxyNode): Record<string, any> {
         base['grpc-opts'] = {
           'grpc-service-name': vless.grpc.serviceName || '',
         };
+      } else if (vless.network === 'h2') {
+        const h2Host =
+          vless.h2?.host && vless.h2.host.length > 0
+            ? vless.h2.host
+            : vless.sni
+              ? [vless.sni]
+              : undefined;
+        base['h2-opts'] = {
+          ...(h2Host ? { host: h2Host } : {}),
+          path: vless.h2?.path || '/',
+        };
       } else if (vless.network === 'xhttp' || vless.network === 'splithttp' || (cfg && (cfg.xhttp || cfg.obfs === 'xhttp'))) {
         base.network = 'xhttp';
         base['xhttp-opts'] = {
-          mode: cfg?.xhttp?.mode || 'auto',
-          path: cfg?.xhttp?.path || vless.ws?.path || '/xhttp',
-          'x-padding-bytes': '100-1000',
+          mode: vless.xhttp?.mode || cfg?.xhttp?.mode || 'auto',
+          path: vless.xhttp?.path || cfg?.xhttp?.path || vless.ws?.path || '/xhttp',
+          ...(vless.xhttp?.host || cfg?.xhttp?.host ? { host: vless.xhttp?.host || cfg?.xhttp?.host } : {}),
         };
       }
       break;
@@ -201,6 +246,17 @@ export function proxyNodeToMihomo(node: ProxyNode): Record<string, any> {
       } else if (vmess.network === 'grpc' && vmess.grpc) {
         base['grpc-opts'] = {
           'grpc-service-name': vmess.grpc.serviceName || '',
+        };
+      } else if (vmess.network === 'h2') {
+        const h2Host =
+          vmess.h2?.host && vmess.h2.host.length > 0
+            ? vmess.h2.host
+            : vmess.sni
+              ? [vmess.sni]
+              : undefined;
+        base['h2-opts'] = {
+          ...(h2Host ? { host: h2Host } : {}),
+          path: vmess.h2?.path || '/',
         };
       }
       break;
@@ -285,6 +341,41 @@ export function proxyNodeToMihomo(node: ProxyNode): Record<string, any> {
       break;
     }
 
+    case 'ssr': {
+      const ssr = (cfg || {}) as ShadowsocksRConfig;
+      const cipher = resolveCredential(ssr.cipher, rootAny.cipher, raw.cipher) || 'aes-256-cfb';
+      const password = resolveCredential(ssr.password, rootAny.password, raw.password);
+      if (!password) {
+        throw new Error(`ShadowsocksR 节点 "${node.name}" 缺少必需的 password`);
+      }
+      base.cipher = cipher;
+      base.password = password;
+      base.protocol = resolveCredential(ssr.protocol, raw.protocol) || 'origin';
+      base.obfs = resolveCredential(ssr.obfs, raw.obfs) || 'plain';
+      const protocolParam = resolveCredential(ssr.protocolParam, raw['protocol-param']);
+      if (protocolParam) base['protocol-param'] = protocolParam;
+      const obfsParam = resolveCredential(ssr.obfsParam, raw['obfs-param']);
+      if (obfsParam) base['obfs-param'] = obfsParam;
+      break;
+    }
+
+    case 'hysteria': {
+      const hy1 = (cfg || {}) as HysteriaConfig;
+      const authStr = resolveCredential(hy1.auth, raw['auth-str'], raw.auth, raw.password);
+      if (authStr) base['auth-str'] = authStr;
+      // Mihomo 对 hysteria (v1) 强校验 up/down 必填，缺失时提供安全默认带宽避免内核预检报错
+      base.up = hy1.up !== undefined && hy1.up !== '' ? hy1.up : raw.up || '50 Mbps';
+      base.down = hy1.down !== undefined && hy1.down !== '' ? hy1.down : raw.down || '100 Mbps';
+      if (hy1.protocol) base.protocol = hy1.protocol;
+      if (hy1.obfs) base.obfs = hy1.obfs;
+      if (hy1.sni) base.sni = hy1.sni;
+      if (hy1.alpn && hy1.alpn.length > 0) base.alpn = hy1.alpn;
+      if (hy1.skipCertVerify) base['skip-cert-verify'] = true;
+      if (hy1.ports) base.ports = hy1.ports;
+      if (hy1.fastOpen) base['fast-open'] = true;
+      break;
+    }
+
     case 'hysteria2': {
       const hy2 = (cfg || {}) as Hysteria2Config;
       const password = resolveCredential(hy2.auth, (hy2 as any).password, rootAny.password, raw.password);
@@ -293,11 +384,15 @@ export function proxyNodeToMihomo(node: ProxyNode): Record<string, any> {
       }
       base.password = password;
       if (hy2.sni) base.sni = hy2.sni;
+      if (hy2.alpn && hy2.alpn.length > 0) base.alpn = hy2.alpn;
+      if (hy2.fingerprint) base.fingerprint = hy2.fingerprint;
       if (hy2.skipCertVerify) base['skip-cert-verify'] = true;
       if (hy2.obfs) {
         base.obfs = hy2.obfs;
         if (hy2.obfsPassword) base['obfs-password'] = hy2.obfsPassword;
       }
+      if (hy2.up !== undefined && hy2.up !== '') base.up = hy2.up;
+      if (hy2.down !== undefined && hy2.down !== '') base.down = hy2.down;
       if (hy2.ports) base.ports = hy2.ports;
       break;
     }
@@ -318,6 +413,9 @@ export function proxyNodeToMihomo(node: ProxyNode): Record<string, any> {
       if (tuic.sni) base.sni = tuic.sni;
       if (tuic.alpn) base.alpn = tuic.alpn;
       if (tuic.skipCertVerify) base['skip-cert-verify'] = true;
+      if (tuic.disableSni) base['disable-sni'] = true;
+      if (tuic.reduceRtt) base['reduce-rtt'] = true;
+      if (tuic.heartbeatInterval) base['heartbeat-interval'] = tuic.heartbeatInterval;
       break;
     }
 
@@ -328,10 +426,120 @@ export function proxyNodeToMihomo(node: ProxyNode): Record<string, any> {
         throw new Error(`WireGuard 节点 "${node.name}" 缺少必需的 privateKey`);
       }
       base.ip = wg.ip || '10.0.0.2';
+      if (wg.ipv6) base.ipv6 = wg.ipv6;
       base['private-key'] = privateKey;
       if (wg.publicKey) base['public-key'] = wg.publicKey;
       if (wg.presharedKey) base['preshared-key'] = wg.presharedKey;
+      if (Array.isArray(wg.reserved) && wg.reserved.length === 3) base.reserved = wg.reserved;
       if (wg.mtu) base.mtu = wg.mtu;
+      break;
+    }
+
+    case 'anytls': {
+      const anytls = (cfg || {}) as AnyTlsConfig;
+      const password = resolveCredential(anytls.password, rootAny.password, raw.password);
+      if (!password) {
+        throw new Error(`AnyTLS 节点 "${node.name}" 缺少必需的 password`);
+      }
+      base.password = password;
+      if (anytls.sni) base.sni = anytls.sni;
+      if (anytls.alpn && anytls.alpn.length > 0) base.alpn = anytls.alpn;
+      if (anytls.fingerprint) base['client-fingerprint'] = anytls.fingerprint;
+      if (anytls.skipCertVerify) base['skip-cert-verify'] = true;
+      if (anytls.idleSessionCheckInterval !== undefined) {
+        base['idle-session-check-interval'] = anytls.idleSessionCheckInterval;
+      }
+      if (anytls.idleSessionTimeout !== undefined) {
+        base['idle-session-timeout'] = anytls.idleSessionTimeout;
+      }
+      if (anytls.minIdleSession !== undefined) {
+        base['min-idle-session'] = anytls.minIdleSession;
+      }
+      break;
+    }
+
+    case 'snell': {
+      const snell = (cfg || {}) as SnellConfig;
+      const psk = resolveCredential(snell.psk, rootAny.psk, raw.psk);
+      if (!psk) {
+        throw new Error(`Snell 节点 "${node.name}" 缺少必需的 psk`);
+      }
+      base.psk = psk;
+      base.version = snell.version || raw.version || 4;
+      if (snell.obfs) {
+        base['obfs-opts'] = {
+          mode: snell.obfs,
+          ...(snell.obfsHost ? { host: snell.obfsHost } : {}),
+        };
+      }
+      break;
+    }
+
+    case 'ssh': {
+      const ssh = (cfg || {}) as SshConfig;
+      const username = resolveCredential(ssh.username, rootAny.username, raw.username);
+      if (!username) {
+        throw new Error(`SSH 节点 "${node.name}" 缺少必需的 username`);
+      }
+      delete base.udp;
+      base.username = username;
+      const password = resolveCredential(ssh.password, rootAny.password, raw.password);
+      if (password) base.password = password;
+      const privateKey = resolveCredential(ssh.privateKey, raw['private-key']);
+      if (privateKey) base['private-key'] = privateKey;
+      const passphrase = resolveCredential(ssh.privateKeyPassphrase, raw['private-key-passphrase']);
+      if (passphrase) base['private-key-passphrase'] = passphrase;
+      if (Array.isArray(ssh.hostKey) && ssh.hostKey.length > 0) base['host-key'] = ssh.hostKey;
+      if (Array.isArray(ssh.hostKeyAlgorithms) && ssh.hostKeyAlgorithms.length > 0) {
+        base['host-key-algorithms'] = ssh.hostKeyAlgorithms;
+      }
+      break;
+    }
+
+    case 'mieru': {
+      const mieru = (cfg || {}) as MieruConfig;
+      const username = resolveCredential(mieru.username, rootAny.username, raw.username);
+      const password = resolveCredential(mieru.password, rootAny.password, raw.password);
+      if (!username || !password) {
+        throw new Error(`Mieru 节点 "${node.name}" 缺少必需的 username 或 password`);
+      }
+      base.username = username;
+      base.password = password;
+      base.transport = (mieru.transport || raw.transport || 'TCP').toUpperCase();
+      if (mieru.multiplexing || raw.multiplexing) {
+        base.multiplexing = mieru.multiplexing || raw.multiplexing;
+      }
+      if (mieru.portRange || raw['port-range']) {
+        base['port-range'] = mieru.portRange || raw['port-range'];
+      }
+      break;
+    }
+
+    case 'http': {
+      const httpCfg = (cfg || {}) as HttpProxyConfig;
+      delete base.udp;
+      const username = resolveCredential(httpCfg.username, rootAny.username, raw.username);
+      const password = resolveCredential(httpCfg.password, rootAny.password, raw.password);
+      if (username) base.username = username;
+      if (password) base.password = password;
+      if (httpCfg.tls || raw.tls) base.tls = true;
+      const sni = resolveCredential(httpCfg.sni, raw.sni);
+      if (sni) base.sni = sni;
+      if (httpCfg.skipCertVerify || raw['skip-cert-verify']) base['skip-cert-verify'] = true;
+      if (httpCfg.headers && typeof httpCfg.headers === 'object') {
+        base.headers = sanitizePlainValue(httpCfg.headers) as Record<string, string>;
+      }
+      break;
+    }
+
+    case 'socks5': {
+      const socksCfg = (cfg || {}) as Socks5ProxyConfig;
+      const username = resolveCredential(socksCfg.username, rootAny.username, raw.username);
+      const password = resolveCredential(socksCfg.password, rootAny.password, raw.password);
+      if (username) base.username = username;
+      if (password) base.password = password;
+      if (socksCfg.tls || raw.tls) base.tls = true;
+      if (socksCfg.skipCertVerify || raw['skip-cert-verify']) base['skip-cert-verify'] = true;
       break;
     }
 

@@ -40,7 +40,27 @@ export const PROTOCOL_COLORS: Record<string, { bg: string; text: string; border:
     bg: 'bg-violet-500/10 dark:bg-violet-500/20',
     text: 'text-violet-600 dark:text-violet-400',
     border: 'border-violet-500/25',
-    label: 'Hy2',
+    label: 'Hysteria',
+  },
+  // AnyTLS
+  anytls: {
+    bg: 'bg-emerald-500/10 dark:bg-emerald-500/20',
+    text: 'text-emerald-700 dark:text-emerald-400',
+    border: 'border-emerald-500/25',
+    label: 'AnyTLS',
+  },
+  // Mieru
+  mieru: {
+    bg: 'bg-rose-500/10 dark:bg-rose-500/20',
+    text: 'text-rose-700 dark:text-rose-400',
+    border: 'border-rose-500/25',
+    label: 'Mieru',
+  },
+  mierus: {
+    bg: 'bg-rose-500/10 dark:bg-rose-500/20',
+    text: 'text-rose-700 dark:text-rose-400',
+    border: 'border-rose-500/25',
+    label: 'Mieru',
   },
   // TUIC / TUIC5
   tuic: {

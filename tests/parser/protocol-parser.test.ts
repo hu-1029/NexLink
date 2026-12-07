@@ -5,21 +5,35 @@
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 import { isLikelyBase64, safeBase64Decode, safeBase64Encode } from '../../src/services/parser/base64';
 import {
   parseVmess,
   parseVless,
   parseShadowsocks,
+  parseShadowsocksR,
   parseTrojan,
+  parseHysteria,
   parseHysteria2,
   parseTuic,
   parseWireGuard,
+  parseAnyTls,
+  parseSnell,
+  parseSsh,
+  parseMieru,
+  parseSocks5,
+  parseHttpProxy,
   parseSingleUri,
 } from '../../src/services/parser/protocol-uri';
 import { parseClashYaml } from '../../src/services/converter/clash-parser';
 import { parseJsonConfig } from '../../src/services/converter/json-parser';
 import { proxyNodeToMihomo } from '../../src/services/converter/mihomo-generator';
+import { buildMihomoConfig } from '../../src/main/core/config-builder';
+import { validateMihomoConfig } from '../../src/main/core/config-validator';
+import { DEFAULT_SETTINGS } from '../../src/main/storage/store';
 import { deduplicateNodes } from '../../src/services/node/dedup';
 import { smartParse } from '../../src/services/importer/smart-importer';
 
@@ -489,5 +503,211 @@ describe('10. Batch 6 解析与配置生成安全加固专项测试', () => {
 
     const mihomoConfig = proxyNodeToMihomo(node);
     assert.strictEqual(mihomoConfig['reality-opts']['spider-x'], '/HesarWeb');
+  });
+});
+
+describe('11. 全协议 URI 前缀补齐、漏参修复与 Mihomo 实机预检验证', () => {
+  it('1. 应当正确解析 ssr:// (含 IPv4 / IPv6 及 obfsparam / protoparam / remarks)', () => {
+    const pwdB64 = safeBase64Encode('ssrPass123');
+    const obfsParamB64 = safeBase64Encode('cdn.example.com');
+    const protoParamB64 = safeBase64Encode('1001:token');
+    const remarksB64 = safeBase64Encode('🇭🇰 SSR专线');
+    const raw = `ssr://${safeBase64Encode(
+      `hk.ssr.example.com:8388:auth_aes128_md5:aes-256-cfb:tls1.2_ticket_auth:${pwdB64}/?obfsparam=${obfsParamB64}&protoparam=${protoParamB64}&remarks=${remarksB64}`
+    )}`;
+
+    const node = parseSingleUri(raw);
+    assert.strictEqual(node.type, 'ssr');
+    assert.strictEqual(node.name, '🇭🇰 SSR专线');
+    assert.strictEqual(node.server, 'hk.ssr.example.com');
+    assert.strictEqual(node.port, 8388);
+    const cfg = node.protocolConfig as any;
+    assert.strictEqual(cfg.cipher, 'aes-256-cfb');
+    assert.strictEqual(cfg.password, 'ssrPass123');
+    assert.strictEqual(cfg.protocol, 'auth_aes128_md5');
+    assert.strictEqual(cfg.protocolParam, '1001:token');
+    assert.strictEqual(cfg.obfs, 'tls1.2_ticket_auth');
+    assert.strictEqual(cfg.obfsParam, 'cdn.example.com');
+
+    // IPv6 SSR 节点
+    const ipv6Raw = `ssr://${safeBase64Encode(
+      `[2001:db8::9]:8388:origin:chacha20-ietf:plain:${pwdB64}`
+    )}`;
+    const ipv6Node = parseShadowsocksR(ipv6Raw);
+    assert.strictEqual(ipv6Node.server, '2001:db8::9');
+    assert.strictEqual(ipv6Node.port, 8388);
+  });
+
+  it('2. 应当正确解析 hysteria:// 与 hy:// (含缺省带宽自动兜底)', () => {
+    const uri1 =
+      'hysteria://hy1.example.com:443?protocol=udp&auth=myhy1auth&peer=hy1.example.com&insecure=1&upmbps=30&downmbps=120&alpn=h3&obfs=xplus#JP-Hy1';
+    const node1 = parseSingleUri(uri1);
+    assert.strictEqual(node1.type, 'hysteria');
+    assert.strictEqual(node1.name, 'JP-Hy1');
+    const m1 = proxyNodeToMihomo(node1);
+    assert.strictEqual(m1['auth-str'], 'myhy1auth');
+    assert.strictEqual(m1.up, '30 Mbps');
+    assert.strictEqual(m1.down, '120 Mbps');
+    assert.strictEqual(m1.obfs, 'xplus');
+
+    // hy:// 前缀且未传 up/down 时，自动填充 Mihomo 必填带宽默认值
+    const uri2 = 'hy://hy1auth@hy-short.example.com:8443?sni=hy-short.example.com#Hy1-Short';
+    const node2 = parseHysteria(uri2);
+    const m2 = proxyNodeToMihomo(node2);
+    assert.strictEqual(m2['auth-str'], 'hy1auth');
+    assert.ok(m2.up && m2.down);
+  });
+
+  it('3. 应当正确解析 socks5:// / socks:// / socks5+tls:// 与 http:// / https:// 代理链接', () => {
+    const socksPlain = parseSingleUri('socks5://alice:pass123@socks.example.com:1080#US-SOCKS5');
+    assert.strictEqual(socksPlain.type, 'socks5');
+    assert.strictEqual((socksPlain.protocolConfig as any).username, 'alice');
+    assert.strictEqual((socksPlain.protocolConfig as any).password, 'pass123');
+
+    const socksB64 = parseSocks5(
+      `socks://${safeBase64Encode('bob:secret')}@socks2.example.com:1081#Socks-B64`
+    );
+    assert.strictEqual((socksB64.protocolConfig as any).username, 'bob');
+    assert.strictEqual((socksB64.protocolConfig as any).password, 'secret');
+
+    const socksTls = parseSingleUri('socks5+tls://socks3.example.com:1443?insecure=1#Socks-TLS');
+    assert.strictEqual((socksTls.protocolConfig as any).tls, true);
+    assert.strictEqual((socksTls.protocolConfig as any).skipCertVerify, true);
+
+    const httpNode = parseHttpProxy('http://u1:p1@proxy.example.com:8080#HTTP-Node');
+    assert.strictEqual(httpNode.type, 'http');
+    assert.strictEqual((httpNode.protocolConfig as any).username, 'u1');
+    assert.strictEqual((httpNode.protocolConfig as any).tls, undefined);
+
+    const httpsNode = parseSingleUri('https://u2:p2@proxy-tls.example.com:8443?sni=proxy-tls.example.com#HTTPS-Node');
+    assert.strictEqual(httpsNode.type, 'http');
+    assert.strictEqual((httpsNode.protocolConfig as any).tls, true);
+    assert.strictEqual((httpsNode.protocolConfig as any).sni, 'proxy-tls.example.com');
+  });
+
+  it('4. 应当正确解析 anytls:// / snell:// / ssh:// / mieru:// 协议链接', () => {
+    const anytlsNode = parseAnyTls(
+      'anytls://anyPass@anytls.example.com:443?sni=anytls.example.com&alpn=h2,http/1.1&fp=chrome&insecure=1&idle_session_check_interval=30&idle_session_timeout=30&min_idle_session=5#AnyTLS-SG'
+    );
+    assert.strictEqual(anytlsNode.type, 'anytls');
+    const mAny = proxyNodeToMihomo(anytlsNode);
+    assert.strictEqual(mAny.password, 'anyPass');
+    assert.strictEqual(mAny['client-fingerprint'], 'chrome');
+    assert.strictEqual(mAny['min-idle-session'], 5);
+
+    const snellNode = parseSnell(
+      'snell://mySnellPsk@snell.example.com:6160?version=4&obfs=http&obfs-host=bing.com#Snell-v4'
+    );
+    assert.strictEqual(snellNode.type, 'snell');
+    const mSnell = proxyNodeToMihomo(snellNode);
+    assert.strictEqual(mSnell.psk, 'mySnellPsk');
+    assert.strictEqual(mSnell.version, 4);
+    assert.deepStrictEqual(mSnell['obfs-opts'], { mode: 'http', host: 'bing.com' });
+
+    const sshNode = parseSsh('ssh://root:sshPass@ssh.example.com:2222#SSH-Tunnel');
+    assert.strictEqual(sshNode.type, 'ssh');
+    const mSsh = proxyNodeToMihomo(sshNode);
+    assert.strictEqual(mSsh.username, 'root');
+    assert.strictEqual(mSsh.password, 'sshPass');
+    assert.strictEqual(mSsh.udp, undefined);
+
+    const mieruNode = parseMieru(
+      'mieru://muser:mpass@mieru.example.com:20123?transport=TCP&multiplexing=MULTIPLEXING_LOW#Mieru-JP'
+    );
+    assert.strictEqual(mieruNode.type, 'mieru');
+    const mMieru = proxyNodeToMihomo(mieruNode);
+    assert.strictEqual(mMieru.username, 'muser');
+    assert.strictEqual(mMieru.transport, 'TCP');
+  });
+
+  it('5. 应当修复现有协议漏参：VLESS xhttp/h2、Hysteria2 带宽与指纹、TUIC 扩展项、WireGuard IPv6/reserved', () => {
+    const vlessXhttp = parseVless(
+      'vless://550e8400-e29b-41d4-a716-446655440000@xhttp.example.com:443?type=xhttp&security=tls&sni=xhttp.example.com&host=cdn.example.com&path=%2Fmy-xhttp&mode=stream-up#VLESS-XHTTP'
+    );
+    const mXhttp = proxyNodeToMihomo(vlessXhttp);
+    assert.strictEqual(mXhttp.network, 'xhttp');
+    assert.strictEqual(mXhttp['xhttp-opts'].path, '/my-xhttp');
+    assert.strictEqual(mXhttp['xhttp-opts'].host, 'cdn.example.com');
+    assert.strictEqual(mXhttp['xhttp-opts'].mode, 'stream-up');
+
+    const vlessH2 = parseVless(
+      'vless://550e8400-e29b-41d4-a716-446655440000@h2.example.com:443?type=h2&security=tls&sni=h2.example.com&host=h2.example.com&path=%2Fh2path#VLESS-H2'
+    );
+    const mH2 = proxyNodeToMihomo(vlessH2);
+    assert.strictEqual(mH2.network, 'h2');
+    assert.deepStrictEqual(mH2['h2-opts'], { host: ['h2.example.com'], path: '/h2path' });
+
+    const hy2Full = parseHysteria2(
+      'hy2://hy2pass@hy2.example.com:443?sni=hy2.example.com&upmbps=50&downmbps=200&alpn=h3&pinSHA256=deadbeef#Hy2-Full'
+    );
+    const mHy2 = proxyNodeToMihomo(hy2Full);
+    assert.strictEqual(mHy2.up, '50 Mbps');
+    assert.strictEqual(mHy2.down, '200 Mbps');
+    assert.deepStrictEqual(mHy2.alpn, ['h3']);
+    assert.strictEqual(mHy2.fingerprint, 'deadbeef');
+
+    const tuicExt = parseTuic(
+      'tuic://99999999-8888-7777-6666-555555555555:pwd@tuic.example.com:443?disable_sni=1&reduce_rtt=1&heartbeat_interval=10000#TUIC-Ext'
+    );
+    const mTuic = proxyNodeToMihomo(tuicExt);
+    assert.strictEqual(mTuic['disable-sni'], true);
+    assert.strictEqual(mTuic['reduce-rtt'], true);
+    assert.strictEqual(mTuic['heartbeat-interval'], 10000);
+
+    const wgWarp = parseWireGuard(
+      'wg://AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=@162.159.192.1:2408?publickey=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=&address=172.16.0.2/32,2606:4700:110::2/128&reserved=12,34,56&mtu=1280#CF-WARP'
+    );
+    const mWg = proxyNodeToMihomo(wgWarp);
+    assert.strictEqual(mWg.ip, '172.16.0.2/32');
+    assert.strictEqual(mWg.ipv6, '2606:4700:110::2/128');
+    assert.deepStrictEqual(mWg.reserved, [12, 34, 56]);
+    assert.strictEqual(mWg.mtu, 1280);
+  });
+
+  it('6. 全协议 URI 列表经 smartParse + buildMihomoConfig 后应通过真实 Mihomo 核心 -t 配置预检', async () => {
+    const pwdB64 = safeBase64Encode('ssrPass123');
+    const allUris = [
+      SAMPLE_VMESS_WS,
+      SAMPLE_VLESS_REALITY,
+      'vless://550e8400-e29b-41d4-a716-446655440000@xhttp.example.com:443?type=xhttp&security=tls&sni=xhttp.example.com&path=%2Fxhttp#VLESS-XHTTP',
+      'vless://550e8400-e29b-41d4-a716-446655440000@h2.example.com:443?type=h2&security=tls&sni=h2.example.com&path=%2Fh2#VLESS-H2',
+      SAMPLE_SS_SIP002,
+      `ssr://${safeBase64Encode(`hk.ssr.example.com:8388:auth_aes128_md5:aes-256-cfb:tls1.2_ticket_auth:${pwdB64}`)}`,
+      SAMPLE_TROJAN_WS,
+      'hysteria://hy1.example.com:443?protocol=udp&auth=hy1pass&sni=hy1.example.com&insecure=1#Hy1-Node',
+      SAMPLE_HYSTERIA2_OBFS,
+      SAMPLE_TUIC_V5,
+      'wg://AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=@162.159.192.1:2408?publickey=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=&address=172.16.0.2/32,2606:4700:110::2/128&reserved=1,2,3&mtu=1280#WG-Node',
+      'anytls://anyPass@anytls.example.com:443?sni=anytls.example.com&fp=chrome&insecure=1#AnyTLS-Node',
+      'snell://myPsk123@snell.example.com:6160?version=4&obfs=http&obfs-host=bing.com#Snell-Node',
+      'ssh://root:sshPass@ssh.example.com:22#SSH-Node',
+      'mieru://muser:mpass@mieru.example.com:20123?transport=TCP&multiplexing=MULTIPLEXING_LOW#Mieru-Node',
+      'socks5://u1:p1@socks.example.com:1080#SOCKS5-Node',
+      'https://u2:p2@http-tls.example.com:8443?sni=http-tls.example.com#HTTPS-Node',
+    ].join('\n');
+
+    const parsed = smartParse(allUris);
+    assert.strictEqual(parsed.success, true);
+    assert.strictEqual(parsed.errors.length, 0, `存在解析错误: ${JSON.stringify(parsed.errors)}`);
+    assert.strictEqual(parsed.nodes.length, 17);
+
+    const yamlConfig = buildMihomoConfig({
+      nodes: parsed.nodes,
+      settings: DEFAULT_SETTINGS,
+      apiSecret: 'test-secret',
+    });
+
+    const mihomoBin = path.resolve(process.cwd(), 'resources', 'mihomo', 'mihomo.exe');
+    const runtimeDir = path.resolve(process.cwd(), 'data', 'runtime');
+    if (process.platform === 'win32' && fs.existsSync(mihomoBin) && fs.existsSync(runtimeDir)) {
+      const tmpConfig = path.join(os.tmpdir(), `nexlink-all-protocols-${Date.now()}.yaml`);
+      try {
+        fs.writeFileSync(tmpConfig, yamlConfig, 'utf8');
+        const check = await validateMihomoConfig(mihomoBin, tmpConfig, runtimeDir);
+        assert.strictEqual(check.valid, true, `Mihomo -t 预检失败: ${check.error}`);
+      } finally {
+        if (fs.existsSync(tmpConfig)) fs.unlinkSync(tmpConfig);
+      }
+    }
   });
 });

@@ -283,7 +283,9 @@ export const NodesPage: React.FC = () => {
     if (!matchesProtocol) {
       if (nodeType === filter) {
         matchesProtocol = true;
-      } else if (filter === 'hysteria2' && (nodeType === 'hy2' || nodeType === 'hysteria' || nodeType === 'hy')) {
+      } else if (filter === 'hysteria2' && nodeType === 'hy2') {
+        matchesProtocol = true;
+      } else if (filter === 'hysteria' && nodeType === 'hy') {
         matchesProtocol = true;
       } else if (filter === 'tuic' && (nodeType === 'tuic5' || nodeType === 'tuic-v5')) {
         matchesProtocol = true;
@@ -293,7 +295,11 @@ export const NodesPage: React.FC = () => {
         matchesProtocol = true;
       } else if (filter === 'wireguard' && nodeType === 'wg') {
         matchesProtocol = true;
-      } else if (filter === 'socks5' && (nodeType === 'socks' || nodeType === 'socks4')) {
+      } else if (filter === 'mieru' && nodeType === 'mierus') {
+        matchesProtocol = true;
+      } else if (filter === 'http' && nodeType === 'https') {
+        matchesProtocol = true;
+      } else if (filter === 'socks5' && (nodeType === 'socks' || nodeType === 'socks4' || nodeType === 'socks5+tls')) {
         matchesProtocol = true;
       }
     }
@@ -635,12 +641,16 @@ export const NodesPage: React.FC = () => {
               <option value="vless">VLESS</option>
               <option value="vmess">VMess</option>
               <option value="hysteria2">Hysteria 2 (Hy2)</option>
+              <option value="hysteria">Hysteria (v1)</option>
               <option value="tuic">TUIC (tuic5)</option>
+              <option value="anytls">AnyTLS</option>
               <option value="trojan">Trojan</option>
               <option value="ss">Shadowsocks</option>
               <option value="ssr">ShadowsocksR</option>
               <option value="wireguard">WireGuard</option>
               <option value="snell">Snell</option>
+              <option value="ssh">SSH</option>
+              <option value="mieru">Mieru</option>
               <option value="http">HTTP / HTTPS</option>
               <option value="socks5">SOCKS5</option>
             </select>

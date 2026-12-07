@@ -8,10 +8,16 @@ export type ProtocolType =
   | 'vless'
   | 'vmess'
   | 'ss'
+  | 'ssr'
   | 'trojan'
+  | 'hysteria'
   | 'hysteria2'
   | 'tuic'
   | 'wireguard'
+  | 'anytls'
+  | 'snell'
+  | 'ssh'
+  | 'mieru'
   | 'http'
   | 'socks5';
 
@@ -37,6 +43,15 @@ export interface VlessConfig {
   grpc?: {
     serviceName?: string;
   };
+  h2?: {
+    path?: string;
+    host?: string[];
+  };
+  xhttp?: {
+    path?: string;
+    host?: string;
+    mode?: string;
+  };
 }
 
 export interface VmessConfig {
@@ -56,13 +71,26 @@ export interface VmessConfig {
   grpc?: {
     serviceName?: string;
   };
+  h2?: {
+    path?: string;
+    host?: string[];
+  };
 }
 
 export interface ShadowsocksConfig {
   cipher: string;
   password: string;
   plugin?: string;
-  pluginOpts?: string;
+  pluginOpts?: string | Record<string, any>;
+}
+
+export interface ShadowsocksRConfig {
+  cipher: string;
+  password: string;
+  protocol: string;
+  protocolParam?: string;
+  obfs: string;
+  obfsParam?: string;
 }
 
 export interface TrojanConfig {
@@ -81,14 +109,29 @@ export interface TrojanConfig {
   };
 }
 
+export interface HysteriaConfig {
+  auth?: string;
+  up?: string | number;
+  down?: string | number;
+  protocol?: string;
+  obfs?: string;
+  sni?: string;
+  alpn?: string[];
+  skipCertVerify?: boolean;
+  ports?: string;
+  fastOpen?: boolean;
+}
+
 export interface Hysteria2Config {
   auth: string;
   sni?: string;
+  alpn?: string[];
+  fingerprint?: string;
   skipCertVerify?: boolean;
   obfs?: string;
   obfsPassword?: string;
-  up?: number;
-  down?: number;
+  up?: string | number;
+  down?: string | number;
   ports?: string;
 }
 
@@ -100,6 +143,9 @@ export interface TuicConfig {
   sni?: string;
   alpn?: string[];
   skipCertVerify?: boolean;
+  disableSni?: boolean;
+  reduceRtt?: boolean;
+  heartbeatInterval?: number;
 }
 
 export interface WireGuardConfig {
@@ -117,15 +163,73 @@ export interface WireGuardConfig {
   }>;
 }
 
+export interface AnyTlsConfig {
+  password: string;
+  sni?: string;
+  alpn?: string[];
+  fingerprint?: string;
+  skipCertVerify?: boolean;
+  idleSessionCheckInterval?: number;
+  idleSessionTimeout?: number;
+  minIdleSession?: number;
+}
+
+export interface SnellConfig {
+  psk: string;
+  version?: number;
+  obfs?: string;
+  obfsHost?: string;
+}
+
+export interface SshConfig {
+  username: string;
+  password?: string;
+  privateKey?: string;
+  privateKeyPassphrase?: string;
+  hostKey?: string[];
+  hostKeyAlgorithms?: string[];
+}
+
+export interface MieruConfig {
+  username: string;
+  password: string;
+  transport?: string;
+  multiplexing?: string;
+  portRange?: string;
+}
+
+export interface HttpProxyConfig {
+  username?: string;
+  password?: string;
+  tls?: boolean;
+  sni?: string;
+  skipCertVerify?: boolean;
+  headers?: Record<string, string>;
+}
+
+export interface Socks5ProxyConfig {
+  username?: string;
+  password?: string;
+  tls?: boolean;
+  skipCertVerify?: boolean;
+}
+
 export type ProtocolConfig =
   | { type: 'vless'; config: VlessConfig }
   | { type: 'vmess'; config: VmessConfig }
   | { type: 'ss'; config: ShadowsocksConfig }
+  | { type: 'ssr'; config: ShadowsocksRConfig }
   | { type: 'trojan'; config: TrojanConfig }
+  | { type: 'hysteria'; config: HysteriaConfig }
   | { type: 'hysteria2'; config: Hysteria2Config }
   | { type: 'tuic'; config: TuicConfig }
   | { type: 'wireguard'; config: WireGuardConfig }
-  | { type: 'http' | 'socks5'; config: Record<string, any> };
+  | { type: 'anytls'; config: AnyTlsConfig }
+  | { type: 'snell'; config: SnellConfig }
+  | { type: 'ssh'; config: SshConfig }
+  | { type: 'mieru'; config: MieruConfig }
+  | { type: 'http'; config: HttpProxyConfig }
+  | { type: 'socks5'; config: Socks5ProxyConfig };
 
 export interface ProxyNode {
   id: string;

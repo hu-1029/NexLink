@@ -53,6 +53,28 @@ function isValidHttpUrl(raw: string): boolean {
   }
 }
 
+/**
+ * 区分单行远程订阅 URL 与代理节点分享链接（避免多行节点列表或 http://user:pass@host:port 代理节点被误判为远程订阅）
+ */
+function isRemoteSubscriptionInput(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (/[\r\n]/.test(trimmed)) return false;
+  if (!/^https?:\/\//i.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    const hasAuth = Boolean(parsed.username || parsed.password);
+    const isRootPath = !parsed.pathname || parsed.pathname === '/';
+    // 明确携带账密凭证且无订阅路径的 http(s)://user:pass@host:port(#备注) 视为代理节点而非远程订阅
+    if (hasAuth && isRootPath && !parsed.search) {
+      return false;
+    }
+  } catch {
+    // 非标准 URL（如 Base64 编码 authority 的 http://base64(user:pass@host:port)#name）不作为远程订阅
+    return false;
+  }
+  return true;
+}
+
 export const SubscriptionsPage: React.FC = () => {
   const {
     subscriptions,
@@ -93,8 +115,8 @@ export const SubscriptionsPage: React.FC = () => {
       return;
     }
 
-    // 1. 远程 HTTP/HTTPS 订阅
-    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+    // 1. 远程 HTTP/HTTPS 订阅（排除多行节点列表与 http(s)://user:pass@host:port 单节点代理）
+    if (isRemoteSubscriptionInput(trimmed)) {
       let domain = '远程订阅';
       try {
         const u = new URL(trimmed);
@@ -178,7 +200,7 @@ export const SubscriptionsPage: React.FC = () => {
     const trimmedUrl = newSubUrl.trim();
     if (!trimmedUrl) return;
 
-    const isHttp = /^https?:\/\//i.test(trimmedUrl);
+    const isHttp = isRemoteSubscriptionInput(trimmedUrl);
     if (isHttp && !isValidHttpUrl(trimmedUrl)) {
       showToast({
         type: 'error',
@@ -717,7 +739,7 @@ export const SubscriptionsPage: React.FC = () => {
             </div>
             <textarea
               rows={4}
-              placeholder="直接粘贴任意内容：远程订阅 URL (http/https)、单个或多行节点链接 (vless://、vmess://、ss://、trojan://、hy2:// 等)、Base64 订阅密文、Clash YAML 或本地文件路径..."
+              placeholder="直接粘贴任意内容：远程订阅 URL (http/https)、单个或多行节点链接 (vless://、vmess://、ss://、ssr://、trojan://、hy2://、hysteria://、tuic://、anytls://、wg://、socks5:// 等)、Base64 订阅密文、Clash YAML 或本地文件路径..."
               value={newSubUrl}
               onChange={(e) => handleUrlChange(e.target.value)}
               className="w-full px-4 py-3 rounded-2xl bg-slate-50 dark:bg-white/5 border border-slate-200/60 dark:border-white/10 text-slate-900 dark:text-slate-100 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/30 font-mono text-xs leading-relaxed resize-none"

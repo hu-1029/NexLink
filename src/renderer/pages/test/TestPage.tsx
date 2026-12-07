@@ -181,7 +181,9 @@ function getDisplayNodeName(nodeName: string): string {
     const parts = nodeName.split('://');
     const prefix = parts[0];
     const rest = parts[1];
-    const match = prefix.match(/^(.+?)(tuic|vless|vmess|hysteria2|hy2|trojan|ss|ssr)$/i);
+    const match = prefix.match(
+      /^(.+?)(tuic|vless|vmess|hysteria2|hy2|hysteria|hy|trojan|ss|ssr|wireguard|wg|anytls|snell|ssh|mieru|mierus|socks5\+tls|socks5|socks|https|http)$/i
+    );
     if (match && match[1]) {
       return match[1];
     }

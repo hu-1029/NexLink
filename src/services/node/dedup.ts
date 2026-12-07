@@ -18,18 +18,27 @@ export function getNodeFingerprint(node: ProxyNode): string {
     cfg.uuid ||
     cfg.password ||
     cfg.auth ||
+    cfg.psk ||
     cfg.privateKey ||
+    cfg.username ||
     raw.uuid ||
     raw.password ||
     raw.auth ||
+    raw['auth-str'] ||
+    raw.psk ||
     raw['private-key'] ||
+    raw.username ||
     '';
 
   const path =
     cfg.ws?.path ||
     cfg.grpc?.serviceName ||
+    cfg.h2?.path ||
+    cfg.xhttp?.path ||
     raw['ws-opts']?.path ||
     raw['grpc-opts']?.['grpc-service-name'] ||
+    raw['h2-opts']?.path ||
+    raw['xhttp-opts']?.path ||
     raw.path ||
     '';
 
@@ -37,8 +46,26 @@ export function getNodeFingerprint(node: ProxyNode): string {
   const realityKey = cfg.reality?.publicKey || raw['reality-opts']?.['public-key'] || '';
   const shortId = cfg.reality?.shortId || raw['reality-opts']?.['short-id'] || '';
   const network = String(cfg.network || raw.network || 'tcp').toLowerCase();
-  const wsHost = String(cfg.ws?.headers?.Host || cfg.ws?.headers?.host || raw['ws-opts']?.headers?.Host || '').toLowerCase();
-  const extra = [cfg.cipher || '', cfg.security || '', cfg.flow || '', cfg.obfs || '', cfg.plugin || '', cfg.password && cfg.uuid ? cfg.password : ''].join(':');
+  const wsHost = String(
+    cfg.ws?.headers?.Host ||
+      cfg.ws?.headers?.host ||
+      cfg.xhttp?.host ||
+      raw['ws-opts']?.headers?.Host ||
+      raw['xhttp-opts']?.host ||
+      ''
+  ).toLowerCase();
+  const extra = [
+    cfg.cipher || '',
+    cfg.security || (cfg.tls ? 'tls' : ''),
+    cfg.flow || '',
+    cfg.protocol || '',
+    cfg.protocolParam || '',
+    cfg.obfs || '',
+    cfg.obfsParam || '',
+    cfg.plugin || '',
+    cfg.username && (cfg.password || cfg.privateKey) ? cfg.username : '',
+    cfg.password && cfg.uuid ? cfg.password : '',
+  ].join(':');
   const subId = node.subscriptionId || '';
 
   return `${subId}#${node.type.toLowerCase()}://${node.server.toLowerCase()}:${node.port}#${network}#${authKey}#${sni}#${wsHost}#${path}#${realityKey}#${shortId}#${extra}`;

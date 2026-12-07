@@ -34,7 +34,16 @@ export function parseJsonConfig(jsonText: string, subscriptionId: string = ''): 
     if (['direct', 'block', 'dns', 'freedom', 'blackhole', 'selector', 'urltest'].includes(rawType)) {
       continue;
     }
-    const typeStr = rawType === 'shadowsocks' ? 'ss' : rawType;
+    const typeAliasMap: Record<string, string> = {
+      shadowsocks: 'ss',
+      shadowsocksr: 'ssr',
+      socks: 'socks5',
+      hy2: 'hysteria2',
+      hy: 'hysteria',
+      wg: 'wireguard',
+      https: 'http',
+    };
+    const typeStr = typeAliasMap[rawType] || rawType;
 
     const tag = ob.tag || ob.remarks || `${typeStr}-${nodes.length + 1}`;
 
@@ -44,23 +53,33 @@ export function parseJsonConfig(jsonText: string, subscriptionId: string = ''): 
       const port = Number(ob.server_port ?? ob.port);
       if (!isValidServer(server) || !isValidPort(port)) continue;
       const country = detectCountry(tag, server);
-      const authKey = String(ob.uuid || ob.password || ob.private_key || '');
+      const authKey = String(ob.uuid || ob.password || ob.auth_str || ob.private_key || ob.username || '');
       const id = generateDeterministicNodeId(typeStr, server, port, authKey, tag, subscriptionId);
 
-      const tlsEnabled = Boolean(ob.tls?.enabled);
+      const tlsEnabled = Boolean(ob.tls?.enabled) || rawType === 'https';
       const realityEnabled = Boolean(ob.tls?.reality?.enabled || ob.tls?.reality?.public_key);
       const security = realityEnabled ? 'reality' : tlsEnabled ? 'tls' : 'none';
       const transportType = (ob.transport?.type || 'tcp').toLowerCase();
 
+      const localAddrs: string[] = Array.isArray(ob.local_address)
+        ? ob.local_address.map(String)
+        : ob.local_address
+          ? [String(ob.local_address)]
+          : [];
+      const wgIpv4 = localAddrs.find((addr) => !addr.includes(':'));
+      const wgIpv6 = localAddrs.find((addr) => addr.includes(':'));
+
       const protocolConfig: Record<string, any> = {
         uuid: ob.uuid,
+        username: ob.username,
         password: ob.password,
-        auth: ob.password,
+        auth: ob.password || ob.auth_str || ob.auth,
         cipher: ob.method || ob.security,
         alterId: ob.alter_id,
         network: transportType,
         flow: ob.flow,
         security,
+        tls: tlsEnabled || undefined,
         sni: ob.tls?.server_name,
         alpn: ob.tls?.alpn,
         fingerprint: ob.tls?.utls?.fingerprint,
@@ -73,15 +92,36 @@ export function parseJsonConfig(jsonText: string, subscriptionId: string = ''): 
           : undefined,
         ws: transportType === 'ws' ? { path: ob.transport?.path || '/', headers: ob.transport?.headers } : undefined,
         grpc: transportType === 'grpc' ? { serviceName: ob.transport?.service_name || '' } : undefined,
-        obfs: ob.obfs?.type,
+        h2:
+          transportType === 'http' || transportType === 'h2'
+            ? { path: ob.transport?.path || '/', host: ob.transport?.host }
+            : undefined,
+        xhttp:
+          transportType === 'xhttp' || transportType === 'splithttp'
+            ? { path: ob.transport?.path || '/', host: ob.transport?.host, mode: ob.transport?.mode }
+            : undefined,
+        obfs: typeof ob.obfs === 'string' ? ob.obfs : ob.obfs?.type,
         obfsPassword: ob.obfs?.password,
+        up: ob.up || (ob.up_mbps ? `${ob.up_mbps} Mbps` : undefined),
+        down: ob.down || (ob.down_mbps ? `${ob.down_mbps} Mbps` : undefined),
+        protocol: ob.protocol,
+        protocolParam: ob.protocol_param,
+        obfsParam: ob.obfs_param,
         congestionController: ob.congestion_control,
         udpRelayMode: ob.udp_relay_mode,
-        ip: Array.isArray(ob.local_address) ? ob.local_address[0] : ob.local_address,
+        disableSni: ob.tls?.disable_sni,
+        reduceRtt: ob.zero_rtt_handshake,
+        ip: wgIpv4,
+        ipv6: wgIpv6,
         privateKey: ob.private_key,
         publicKey: ob.peer_public_key,
         presharedKey: ob.pre_shared_key,
+        reserved: ob.reserved,
         mtu: ob.mtu,
+        idleSessionCheckInterval: ob.idle_session_check_interval,
+        idleSessionTimeout: ob.idle_session_timeout,
+        minIdleSession: ob.min_idle_session,
+        headers: ob.headers,
       };
 
       nodes.push({
