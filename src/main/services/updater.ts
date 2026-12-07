@@ -234,6 +234,15 @@ export function extractSha256FromText(text: string, assetName?: string): string 
 export const DEFAULT_AUTO_CHECK_INTERVAL_MS = 30 * 60 * 1000;
 export const DEFAULT_AUTO_CHECK_RETRY_DELAYS_MS = [15_000, 60_000];
 
+interface PendingUpdateMeta {
+  version: string;
+  filePath: string;
+  expectedSha256: string;
+  actualSha256: string;
+  updateInfo: UpdateInfo;
+  downloadedAt: number;
+}
+
 export class UpdateService {
   private abortController: AbortController | null = null;
   private isDownloading = false;
@@ -241,7 +250,10 @@ export class UpdateService {
   private downloadedFilePath: string | null = null;
   private downloadedFileVerified = false;
   private downloadedVersion: string | null = null;
+  private downloadedSha256: string | null = null;
   private latestUpdateInfo: UpdateInfo | null = null;
+  private currentState: UpdateDownloadProgress | null = null;
+  private pendingMetaHydratedBaseDir: string | null = null;
   private autoCheckTimer: NodeJS.Timeout | null = null;
   private autoCheckRetryTimer: NodeJS.Timeout | null = null;
   private autoCheckPeriodicTimer: NodeJS.Timeout | null = null;
@@ -303,14 +315,199 @@ export class UpdateService {
     return '0.1.0';
   }
 
+  private getPendingUpdateMetaPath(): string | null {
+    const baseDir = storageManager.getBaseDir?.();
+    if (!baseDir) return null;
+    return path.join(baseDir, 'pending-update.json');
+  }
+
+  private persistPendingUpdateMeta(): void {
+    const metaPath = this.getPendingUpdateMetaPath();
+    if (
+      !metaPath ||
+      !this.downloadedFileVerified ||
+      !this.downloadedFilePath ||
+      !this.downloadedVersion ||
+      !this.downloadedSha256 ||
+      !this.latestUpdateInfo?.expectedSha256
+    ) {
+      return;
+    }
+    try {
+      const meta: PendingUpdateMeta = {
+        version: this.downloadedVersion,
+        filePath: this.downloadedFilePath,
+        expectedSha256: this.latestUpdateInfo.expectedSha256.trim().toLowerCase(),
+        actualSha256: this.downloadedSha256.trim().toLowerCase(),
+        updateInfo: {
+          ...this.latestUpdateInfo,
+          latestVersion: this.downloadedVersion,
+          actualSha256: this.downloadedSha256.trim().toLowerCase(),
+        },
+        downloadedAt: Date.now(),
+      };
+      const tmpPath = `${metaPath}.tmp_${Date.now()}`;
+      fs.writeFileSync(tmpPath, JSON.stringify(meta, null, 2), 'utf8');
+      fs.renameSync(tmpPath, metaPath);
+      this.pendingMetaHydratedBaseDir = storageManager.getBaseDir?.() || null;
+    } catch (err: any) {
+      console.warn('[UpdateService] 持久化待安装更新元数据失败:', err?.message || err);
+    }
+  }
+
+  private clearPendingUpdateMeta(removeFile = false): void {
+    const metaPath = this.getPendingUpdateMetaPath();
+    if (removeFile && this.downloadedFilePath && fs.existsSync(this.downloadedFilePath)) {
+      try {
+        fs.unlinkSync(this.downloadedFilePath);
+      } catch {
+        // ignore
+      }
+    }
+    if (metaPath && fs.existsSync(metaPath)) {
+      try {
+        fs.unlinkSync(metaPath);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  /**
+   * 尝试从磁盘恢复上次会话已下载并通过校验、但用户选择“稍后安装”的更新包（Fail-Closed 强校验 SHA-256）
+   */
+  private hydratePendingUpdateFromDisk(): void {
+    const baseDir = storageManager.getBaseDir?.() || '';
+    if (!baseDir) return;
+    if (this.pendingMetaHydratedBaseDir === baseDir) return;
+    this.pendingMetaHydratedBaseDir = baseDir;
+
+    if (this.downloadedFileVerified && this.downloadedFilePath && fs.existsSync(this.downloadedFilePath)) {
+      return;
+    }
+
+    const metaPath = path.join(baseDir, 'pending-update.json');
+    if (!fs.existsSync(metaPath)) return;
+
+    try {
+      const raw = fs.readFileSync(metaPath, 'utf8');
+      const meta = JSON.parse(raw) as Partial<PendingUpdateMeta>;
+      if (
+        !meta ||
+        typeof meta.version !== 'string' ||
+        typeof meta.filePath !== 'string' ||
+        typeof meta.expectedSha256 !== 'string' ||
+        typeof meta.actualSha256 !== 'string'
+      ) {
+        this.clearPendingUpdateMeta(false);
+        return;
+      }
+
+      const currentVer = this.getCurrentVersion();
+      // 若当前已升级到 >= 该版本，说明更新已完成，自动清理残留元数据与旧安装包
+      if (this.compareVersions(meta.version, currentVer) <= 0) {
+        try {
+          if (fs.existsSync(meta.filePath)) fs.unlinkSync(meta.filePath);
+        } catch {
+          // ignore
+        }
+        this.clearPendingUpdateMeta(false);
+        return;
+      }
+
+      const expected = meta.expectedSha256.trim().toLowerCase();
+      const recorded = meta.actualSha256.trim().toLowerCase();
+      if (!/^[a-f0-9]{64}$/.test(expected) || expected !== recorded || !fs.existsSync(meta.filePath)) {
+        this.clearPendingUpdateMeta(false);
+        return;
+      }
+
+      // 恢复前执行真实 SHA-256 校验，严防临时目录文件被替换或损坏
+      const actual = crypto
+        .createHash('sha256')
+        .update(fs.readFileSync(meta.filePath))
+        .digest('hex')
+        .toLowerCase();
+      if (actual !== expected) {
+        this.clearPendingUpdateMeta(false);
+        return;
+      }
+
+      const restoredInfo: UpdateInfo = {
+        ...(meta.updateInfo || { hasUpdate: true, currentVersion: currentVer }),
+        hasUpdate: true,
+        currentVersion: currentVer,
+        latestVersion: meta.version,
+        expectedSha256: expected,
+        actualSha256: actual,
+      };
+      const fileSize = fs.statSync(meta.filePath).size;
+
+      this.downloadedFilePath = meta.filePath;
+      this.downloadedFileVerified = true;
+      this.downloadedVersion = meta.version;
+      this.downloadedSha256 = actual;
+      this.latestUpdateInfo = restoredInfo;
+      this.currentState = {
+        status: 'downloaded',
+        percent: 100,
+        transferred: fileSize,
+        total: fileSize,
+        speed: 0,
+        savePath: meta.filePath,
+        updateInfo: restoredInfo,
+      };
+    } catch {
+      this.clearPendingUpdateMeta(false);
+    }
+  }
+
   /**
    * 获取当前已下载且通过安全验证的安装包路径
    */
   public getDownloadedFilePath(): string | null {
+    this.hydratePendingUpdateFromDisk();
     if (this.downloadedFileVerified && this.downloadedFilePath && fs.existsSync(this.downloadedFilePath)) {
       return this.downloadedFilePath;
     }
     return null;
+  }
+
+  /**
+   * 获取当前更新状态快照（供设置页/主界面挂载或切换 Tab 时同步，避免“稍后安装”后状态丢失）
+   */
+  public getState(): UpdateDownloadProgress | null {
+    this.hydratePendingUpdateFromDisk();
+    if (this.isDownloading && this.currentState?.status === 'downloading') {
+      return this.currentState;
+    }
+    const readyPath = this.getDownloadedFilePath();
+    if (readyPath && this.downloadedVersion) {
+      const info: UpdateInfo = this.latestUpdateInfo
+        ? {
+            ...this.latestUpdateInfo,
+            hasUpdate: true,
+            latestVersion: this.latestUpdateInfo.latestVersion || this.downloadedVersion,
+            actualSha256: this.downloadedSha256 || this.latestUpdateInfo.actualSha256,
+          }
+        : {
+            hasUpdate: true,
+            currentVersion: this.getCurrentVersion(),
+            latestVersion: this.downloadedVersion,
+            actualSha256: this.downloadedSha256 || undefined,
+          };
+      const size = fs.existsSync(readyPath) ? fs.statSync(readyPath).size : 0;
+      return {
+        status: 'downloaded',
+        percent: 100,
+        transferred: size,
+        total: size,
+        speed: 0,
+        savePath: readyPath,
+        updateInfo: info,
+      };
+    }
+    return this.currentState;
   }
 
   /**
@@ -326,6 +523,7 @@ export class UpdateService {
     validateUrl?: (url: string) => boolean;
   }): Promise<UpdateInfo> {
     const currentVer = this.getCurrentVersion();
+    this.hydratePendingUpdateFromDisk();
     const settings = storageManager.getSettings();
     const rawRepo = options?.repo || settings?.githubRepo || 'hu-1029/NexLink';
     const repo = rawRepo.trim();
@@ -545,7 +743,57 @@ export class UpdateService {
         ...(failClosedError ? { error: failClosedError } : {}),
       };
 
+      // 若本次检查到的最新版本与已下载并校验通过的本地安装包版本一致，保留 actualSha256 校验记录，避免覆盖导致后续安装校验失败
+      const existingReadyPath = this.getDownloadedFilePath();
+      const matchesDownloaded =
+        Boolean(existingReadyPath) &&
+        Boolean(hasUpdate) &&
+        Boolean(this.downloadedVersion) &&
+        this.downloadedVersion === latestVer &&
+        Boolean(this.downloadedSha256) &&
+        (!expectedSha256 || expectedSha256 === this.downloadedSha256);
+
+      if (matchesDownloaded && this.downloadedSha256) {
+        updateInfo.actualSha256 = this.downloadedSha256;
+      }
+
       this.latestUpdateInfo = updateInfo;
+
+      if (matchesDownloaded && existingReadyPath) {
+        const size = fs.statSync(existingReadyPath).size;
+        this.currentState = {
+          status: 'downloaded',
+          percent: 100,
+          transferred: size,
+          total: size,
+          speed: 0,
+          savePath: existingReadyPath,
+          updateInfo,
+        };
+      } else if (!hasUpdate && !failClosedError) {
+        if (this.downloadedFileVerified) {
+          this.downloadedFileVerified = false;
+          this.downloadedFilePath = null;
+          this.downloadedVersion = null;
+          this.downloadedSha256 = null;
+          this.clearPendingUpdateMeta(false);
+        }
+        this.currentState = {
+          status: 'not-available',
+          updateInfo,
+        };
+      } else if (failClosedError) {
+        this.currentState = {
+          status: 'error',
+          error: failClosedError,
+          updateInfo,
+        };
+      } else {
+        this.currentState = {
+          status: 'available',
+          updateInfo,
+        };
+      }
       return updateInfo;
     } catch (err: any) {
       console.warn('[UpdateService] 检查更新遇到网络或 API 限制:', err.message);
@@ -555,7 +803,15 @@ export class UpdateService {
         error: err.name === 'AbortError' ? '连接更新服务器超时，请检查网络设置' : (err.message || '网络连接异常'),
         htmlUrl: `https://github.com/${repo}/releases`,
       };
-      this.latestUpdateInfo = errorInfo;
+      // 若已有本地校验通过的已下载安装包，网络异常时不得覆盖抹掉已就绪安装包信息
+      if (!this.getDownloadedFilePath()) {
+        this.latestUpdateInfo = errorInfo;
+        this.currentState = {
+          status: 'error',
+          error: errorInfo.error,
+          updateInfo: errorInfo,
+        };
+      }
       return errorInfo;
     }
   }
@@ -600,6 +856,44 @@ export class UpdateService {
       return { success: false, error: missingHashErr };
     }
 
+    // 若目标版本安装包已在本地下载且通过 SHA-256 完整性复核，直接复用，避免用户重复下载或误删已就绪安装包
+    const existingReadyPath = this.getDownloadedFilePath();
+    if (
+      existingReadyPath &&
+      this.downloadedSha256 === expectedSha256 &&
+      this.downloadedVersion &&
+      (!this.latestUpdateInfo?.latestVersion || this.downloadedVersion === this.latestUpdateInfo.latestVersion)
+    ) {
+      try {
+        const verifiedSha = crypto
+          .createHash('sha256')
+          .update(fs.readFileSync(existingReadyPath))
+          .digest('hex')
+          .toLowerCase();
+        if (verifiedSha === expectedSha256) {
+          if (this.latestUpdateInfo) {
+            this.latestUpdateInfo.actualSha256 = verifiedSha;
+          }
+          const size = fs.statSync(existingReadyPath).size;
+          const readyProgress: UpdateDownloadProgress = {
+            status: 'downloaded',
+            percent: 100,
+            transferred: size,
+            total: size,
+            speed: 0,
+            savePath: existingReadyPath,
+            updateInfo: this.latestUpdateInfo || undefined,
+          };
+          this.currentState = readyProgress;
+          this.persistPendingUpdateMeta();
+          onProgress?.(readyProgress);
+          return { success: true, filePath: existingReadyPath, actualSha256: verifiedSha };
+        }
+      } catch {
+        // 复核异常则走正常重新下载流程
+      }
+    }
+
     if (this.isDownloading) {
       return { success: false, error: '已有更新正在下载中，请勿重复操作' };
     }
@@ -607,7 +901,13 @@ export class UpdateService {
     this.isDownloading = true;
     this.downloadedFileVerified = false;
     this.downloadedVersion = null;
+    this.downloadedSha256 = null;
     this.abortController = new AbortController();
+
+    const emitProgress = (progress: UpdateDownloadProgress) => {
+      this.currentState = progress;
+      onProgress?.(progress);
+    };
 
     const maxBytes = downloadOptions?.maxBytes ?? 300 * 1024 * 1024; // 300MB 安装包安全上限
     const tempDir = Electron.app?.getPath ? Electron.app.getPath('temp') : os.tmpdir();
@@ -617,7 +917,7 @@ export class UpdateService {
     const tempFilePath = path.join(tempDir, safeFileName);
 
     try {
-      onProgress?.({
+      emitProgress({
         status: 'downloading',
         percent: 0,
         transferred: 0,
@@ -694,7 +994,7 @@ export class UpdateService {
           lastTransferred = transferred;
 
           const percent = totalBytes > 0 ? Math.min(100, Math.round((transferred / totalBytes) * 100)) : 0;
-          onProgress?.({
+          emitProgress({
             status: 'downloading',
             percent,
             transferred,
@@ -720,10 +1020,11 @@ export class UpdateService {
         }
         this.downloadedFilePath = null;
         this.downloadedFileVerified = false;
+        this.downloadedSha256 = null;
         this.isDownloading = false;
 
         const hashMismatchError = `更新包完整性校验失败：文件 SHA256 散列值不匹配 (预期: ${expectedSha256.slice(0, 10)}..., 实际: ${actualSha256.slice(0, 10)}...)，文件可能已损坏或遭遇恶意篡改。`;
-        onProgress?.({
+        emitProgress({
           status: 'error',
           error: hashMismatchError,
           updateInfo: this.latestUpdateInfo || undefined,
@@ -731,17 +1032,20 @@ export class UpdateService {
         return { success: false, error: hashMismatchError };
       }
 
-      // 校验通过，锁定受信任的下载包路径
+      // 校验通过，锁定受信任的下载包路径并持久化元数据（确保重启或“稍后安装”后状态不丢失）
       this.downloadedFilePath = tempFilePath;
       this.downloadedFileVerified = true;
       this.downloadedVersion = this.latestUpdateInfo?.latestVersion || null;
+      this.downloadedSha256 = actualSha256;
       this.isDownloading = false;
 
       if (this.latestUpdateInfo) {
         this.latestUpdateInfo.actualSha256 = actualSha256;
       }
 
-      onProgress?.({
+      this.persistPendingUpdateMeta();
+
+      emitProgress({
         status: 'downloaded',
         percent: 100,
         transferred,
@@ -756,6 +1060,7 @@ export class UpdateService {
       this.isDownloading = false;
       this.downloadedFileVerified = false;
       this.downloadedVersion = null;
+      this.downloadedSha256 = null;
       try {
         if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath);
       } catch (_e) {
@@ -765,7 +1070,7 @@ export class UpdateService {
       const errorMsg =
         err.name === 'AbortError' ? '用户已取消下载' : (err.message || '更新下载失败');
 
-      onProgress?.({
+      emitProgress({
         status: 'error',
         error: errorMsg,
         updateInfo: this.latestUpdateInfo || undefined,
@@ -804,7 +1109,7 @@ export class UpdateService {
     try {
       // 安装前复核 SHA256 防范 %TEMP% TOCTOU 替换，同时强制预期哈希存在且一致 (Fail-Closed)
       const expectedSha256 = this.latestUpdateInfo?.expectedSha256?.trim().toLowerCase();
-      const recordedSha256 = this.latestUpdateInfo?.actualSha256?.trim().toLowerCase();
+      const recordedSha256 = (this.downloadedSha256 || this.latestUpdateInfo?.actualSha256)?.trim().toLowerCase();
       if (!expectedSha256 || !recordedSha256 || expectedSha256 !== recordedSha256) {
         this.downloadedFileVerified = false;
         return { success: false, error: '安装包缺少有效 SHA-256 校验记录，已拒绝安装' };

@@ -516,4 +516,110 @@ describe('软件版本检测与自动更新管理器测试 (Updater Tests)', () 
     assert.ok(ipcSrc.includes('updateService.startAutoCheck('), '设置页开启自动更新时应立即重新启动调度');
     assert.ok(ipcSrc.includes('updateService.stopAutoCheck()'), '设置页关闭自动更新时应停止调度器');
   });
+
+  test('15. 稍后安装持久化恢复、getState 状态同步、同版本防重下与篡改 Fail-Closed 防护', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexlink_pending_update_'));
+    const origBaseDir = storageManager.getBaseDir();
+    storageManager.initialize(tmpDir);
+
+    const payload = Buffer.from('PENDING_UPDATE_INSTALLER_V9_9_9');
+    const validSha = crypto.createHash('sha256').update(payload).digest('hex');
+    const releasesResp = [
+      {
+        tag_name: 'v9.9.9',
+        name: 'NexLink v9.9.9',
+        draft: false,
+        prerelease: false,
+        html_url: 'https://github.com/hu-1029/NexLink/releases/tag/v9.9.9',
+        body: '### 新版更新说明\n- 新增全协议解析支持',
+        assets: [
+          {
+            name: 'Windows-NexLink-Setup-9.9.9.exe',
+            browser_download_url:
+              'https://github.com/hu-1029/NexLink/releases/download/v9.9.9/Windows-NexLink-Setup-9.9.9.exe',
+            size: payload.length,
+            digest: `sha256:${validSha}`,
+          },
+        ],
+      },
+    ];
+
+    let savedInstallerPath: string | null = null;
+    try {
+      // 1) 首次会话：检查并下载安装包，然后用户选择“稍后安装”
+      const svc1 = new UpdateService();
+      const check1 = await svc1.checkUpdate({
+        repo: 'hu-1029/NexLink',
+        fetchFn: (async () => new Response(JSON.stringify(releasesResp), { status: 200 })) as unknown as typeof fetch,
+      });
+      assert.strictEqual(check1.hasUpdate, true);
+
+      const dl1 = await svc1.downloadUpdate(undefined, undefined, {
+        fetchFn: (async () => new Response(payload, { status: 200 })) as unknown as typeof fetch,
+      });
+      assert.strictEqual(dl1.success, true);
+      savedInstallerPath = dl1.filePath || null;
+      assert.ok(savedInstallerPath && fs.existsSync(savedInstallerPath));
+
+      const state1 = svc1.getState();
+      assert.strictEqual(state1?.status, 'downloaded');
+      assert.strictEqual(state1?.updateInfo?.latestVersion, '9.9.9');
+      assert.strictEqual(state1?.updateInfo?.actualSha256, validSha);
+
+      // 2) 同一会话再次手动检查更新（包括同版本与网络报错），不得丢弃已下载状态与 actualSha256
+      const checkAgain = await svc1.checkUpdate({
+        repo: 'hu-1029/NexLink',
+        fetchFn: (async () => new Response(JSON.stringify(releasesResp), { status: 200 })) as unknown as typeof fetch,
+      });
+      assert.strictEqual(checkAgain.actualSha256, validSha, '再次检查同版本应保留已校验的 actualSha256');
+      assert.strictEqual(svc1.getState()?.status, 'downloaded');
+
+      // 再次调用 downloadUpdate 应直接复用已下载包，绝不发起网络请求
+      let fetchCalled = false;
+      const dlReuse = await svc1.downloadUpdate(undefined, undefined, {
+        fetchFn: (async () => {
+          fetchCalled = true;
+          return new Response(payload, { status: 200 });
+        }) as unknown as typeof fetch,
+      });
+      assert.strictEqual(dlReuse.success, true);
+      assert.strictEqual(fetchCalled, false, '同版本本地安装包已校验就绪时不应重复发网络请求下载');
+
+      // 网络异常检查也不得抹掉已下载安装包状态
+      const errCheck = await svc1.checkUpdate({
+        repo: 'hu-1029/NexLink',
+        fetchFn: (async () => {
+          throw new Error('network down');
+        }) as unknown as typeof fetch,
+      });
+      assert.ok(errCheck.error);
+      assert.strictEqual(svc1.getState()?.status, 'downloaded');
+
+      // 3) 模拟应用重启：全新 UpdateService 实例应自动从 pending-update.json 恢复已下载状态
+      const svc2 = new UpdateService();
+      const restoredState = svc2.getState();
+      assert.strictEqual(restoredState?.status, 'downloaded', '重启后应自动恢复“稍后安装”的已下载新版');
+      assert.strictEqual(restoredState?.updateInfo?.latestVersion, '9.9.9');
+      assert.strictEqual(svc2.getDownloadedFilePath(), savedInstallerPath);
+
+      // 4) 若磁盘安装包被篡改，新实例必须 Fail-Closed 拒绝恢复并清理元数据
+      fs.writeFileSync(savedInstallerPath, Buffer.from('TAMPERED_BYTES'));
+      const svc3 = new UpdateService();
+      assert.strictEqual(svc3.getState(), null, '磁盘安装包被篡改后必须拒绝恢复');
+      assert.strictEqual(svc3.getDownloadedFilePath(), null);
+      assert.strictEqual(
+        fs.existsSync(path.join(tmpDir, 'pending-update.json')),
+        false,
+        '失效或篡改的 pending-update.json 必须被自动清理'
+      );
+    } finally {
+      if (savedInstallerPath && fs.existsSync(savedInstallerPath)) {
+        fs.unlinkSync(savedInstallerPath);
+      }
+      if (origBaseDir) {
+        storageManager.initialize(origBaseDir);
+      }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

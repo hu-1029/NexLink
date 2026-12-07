@@ -1124,6 +1124,10 @@ export function registerIpcHandlers(
     }
   );
 
+  ipcMain.handle(IPC_CHANNELS.APP_GET_UPDATE_STATE, () => {
+    return updateService.getState();
+  });
+
   ipcMain.handle(
     IPC_CHANNELS.APP_DOWNLOAD_UPDATE,
     async () => {

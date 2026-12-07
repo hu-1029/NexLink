@@ -87,6 +87,7 @@ export const IPC_CHANNELS = {
 
   // 软件更新管理 (Check & Auto Update)
   APP_CHECK_UPDATE: 'nexlink:app:check-update',
+  APP_GET_UPDATE_STATE: 'nexlink:app:get-update-state',
   APP_DOWNLOAD_UPDATE: 'nexlink:app:download-update',
   APP_INSTALL_UPDATE: 'nexlink:app:install-update',
   APP_CANCEL_UPDATE: 'nexlink:app:cancel-update',

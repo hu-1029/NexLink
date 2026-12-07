@@ -220,6 +220,8 @@ export const nexlinkAPI = {
 
   // 软件更新管理
   updater: {
+    getState: (): Promise<UpdateDownloadProgress | null> =>
+      ipcRenderer.invoke(IPC_CHANNELS.APP_GET_UPDATE_STATE),
     checkUpdate: (options?: {
       repo?: string;
       includePrerelease?: boolean;

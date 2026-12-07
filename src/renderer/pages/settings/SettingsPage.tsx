@@ -219,7 +219,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [downloadProgress, setDownloadProgress] = useState<UpdateDownloadProgress | null>(
     downloadedUpdate || null
   );
-  const [isDownloading, setIsDownloading] = useState(false);
+  const [isDownloading, setIsDownloading] = useState(
+    Boolean(downloadedUpdate?.status === 'downloading')
+  );
   const [isDownloaded, setIsDownloaded] = useState(
     Boolean(downloadedUpdate?.status === 'downloaded')
   );
@@ -514,37 +516,71 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     }
   }, [settings]);
 
-  useEffect(() => {
-    if (downloadedUpdate?.status === 'downloaded') {
+  const applyUpdateProgressState = (status: UpdateDownloadProgress | null | undefined) => {
+    if (!status) return;
+    setDownloadProgress(status);
+    if (status.status === 'downloaded') {
       setIsDownloaded(true);
       setIsDownloading(false);
       setUpdateError(null);
-      setDownloadProgress(downloadedUpdate);
-      if (downloadedUpdate.updateInfo) {
-        setUpdateResult(downloadedUpdate.updateInfo);
+      if (status.updateInfo) {
+        setUpdateResult(status.updateInfo);
       }
+    } else if (status.status === 'downloading') {
+      setIsDownloading(true);
+      setUpdateError(null);
+      if (status.updateInfo) {
+        setUpdateResult(status.updateInfo);
+      }
+    } else if (status.status === 'available') {
+      setIsDownloading(false);
+      setUpdateError(null);
+      if (status.updateInfo) {
+        setUpdateResult(status.updateInfo);
+      }
+    } else if (status.status === 'not-available') {
+      setIsDownloading(false);
+      setIsDownloaded(false);
+      setUpdateError(null);
+      if (status.updateInfo) {
+        setUpdateResult(status.updateInfo);
+      }
+    } else if (status.status === 'error') {
+      setIsDownloading(false);
+      setUpdateError(status.error || '下载更新包失败');
     }
+  };
+
+  useEffect(() => {
+    applyUpdateProgressState(downloadedUpdate);
   }, [downloadedUpdate]);
+
+  // 挂载时主动向主进程拉取当前更新状态快照（确保“稍后安装”、切回设置页、重启恢复后立即可见已下载新版与立即安装按钮）
+  useEffect(() => {
+    let active = true;
+    window.nexlinkAPI?.updater
+      ?.getState?.()
+      .then((state) => {
+        if (active && state) {
+          applyUpdateProgressState(state);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // 监听后台更新事件与下载进度
   useEffect(() => {
     if (!window.nexlinkAPI?.updater?.onUpdateStatus) return;
     const unsub = window.nexlinkAPI.updater.onUpdateStatus((status) => {
-      setDownloadProgress(status);
-      if (status.status === 'downloading') {
-        setIsDownloading(true);
-      } else if (status.status === 'downloaded') {
-        setIsDownloading(false);
-        setIsDownloaded(true);
-        setUpdateError(null);
-        setLastCheckUpdateAt(Date.now());
-      } else if (status.status === 'error') {
-        setIsDownloading(false);
-        setUpdateError(status.error || '下载更新包失败');
-        setLastCheckUpdateAt(Date.now());
-      } else if (status.status === 'available' && status.updateInfo) {
-        setUpdateResult(status.updateInfo);
-        setUpdateError(null);
+      applyUpdateProgressState(status);
+      if (
+        status.status === 'downloaded' ||
+        status.status === 'error' ||
+        status.status === 'available'
+      ) {
         setLastCheckUpdateAt(Date.now());
       }
     });
@@ -565,6 +601,15 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       if (res.error) {
         setUpdateError(res.error);
       } else if (res.hasUpdate) {
+        // 先核对主进程是否已下载好该版本安装包，避免已下载时被重复下载或清空就绪状态
+        const latestState = await window.nexlinkAPI.updater.getState?.().catch(() => null);
+        if (
+          latestState?.status === 'downloaded' &&
+          latestState.updateInfo?.latestVersion === res.latestVersion
+        ) {
+          applyUpdateProgressState(latestState);
+          return;
+        }
         setPendingUpdateInfo(res);
         if (!res.downloadUrl) {
           setUpdateError(`发现新版本 v${res.latestVersion}，暂未找到适配当前形态的更新包，请前往发布页查看`);
@@ -576,6 +621,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           // 已开启自动更新：自动在后台开始下载
           handleStartDownload(res.downloadUrl);
         }
+      } else {
+        setIsDownloaded(false);
       }
     } catch (err: any) {
       setUpdateError(err.message || '检查更新失败');
@@ -1116,19 +1163,38 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               )}
 
               {isDownloaded && (
-                <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/20 text-xs text-emerald-700 dark:text-emerald-300 flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                    <span className="font-semibold">新版本安装包已下载就绪</span>
+                <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/20 text-xs text-emerald-700 dark:text-emerald-300 flex flex-col gap-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-[10.5px] px-2 py-0.5 rounded-full bg-emerald-600 text-white font-bold shrink-0">
+                            已下载新版
+                          </span>
+                          <span className="font-bold text-slate-900 dark:text-white font-mono">
+                            v{downloadProgress?.updateInfo?.latestVersion || updateResult?.latestVersion || '最新版'}
+                          </span>
+                        </div>
+                        <span className="text-[11px] text-emerald-700/80 dark:text-emerald-300/80 block mt-0.5">
+                          安装包已下载并通过完整性校验，可随时安装
+                        </span>
+                      </div>
+                    </div>
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      onClick={handleInstallUpdate}
+                      className="text-xs px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center gap-1 shrink-0 cursor-pointer"
+                    >
+                      立即安装
+                    </Button>
                   </div>
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    onClick={handleInstallUpdate}
-                    className="text-xs px-3 py-1 bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center gap-1"
-                  >
-                    立即安装
-                  </Button>
+                  {(downloadProgress?.updateInfo?.releaseNotes || updateResult?.releaseNotes) && (
+                    <div className="text-[11px] text-slate-600 dark:text-slate-300 max-h-20 overflow-y-auto leading-relaxed whitespace-pre-wrap bg-black/[0.03] dark:bg-black/20 p-2 rounded-lg font-sans">
+                      {downloadProgress?.updateInfo?.releaseNotes || updateResult?.releaseNotes}
+                    </div>
+                  )}
                 </div>
               )}
 

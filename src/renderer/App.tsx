@@ -189,12 +189,28 @@ export const App: React.FC = () => {
       });
 
       const unsubUpdate = window.nexlinkAPI?.updater?.onUpdateStatus?.((status) => {
+        setDownloadedUpdate((prev) => {
+          // 若已有已下载就绪的安装包，避免普通网络错误覆盖掉就绪状态
+          if (status.status === 'error' && prev?.status === 'downloaded') {
+            return prev;
+          }
+          return status;
+        });
         if (status.status === 'downloaded') {
           console.log('[App] 自动下载更新完毕，弹出安装确认弹窗:', status);
-          setDownloadedUpdate(status);
           setIsUpdateModalOpen(true);
         }
       });
+
+      // 主动拉取一次主进程当前更新状态快照（覆盖启动竞态、窗口重载及重启后恢复“稍后安装”的已下载新版）
+      window.nexlinkAPI?.updater
+        ?.getState?.()
+        .then((state) => {
+          if (state) {
+            setDownloadedUpdate((prev) => prev || state);
+          }
+        })
+        .catch(() => {});
 
       return () => {
         unsubStatus?.();
