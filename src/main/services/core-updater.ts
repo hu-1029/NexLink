@@ -6,22 +6,58 @@
 
 import * as Electron from 'electron';
 import crypto from 'crypto';
-import { execFileSync } from 'child_process';
+import { execFile } from 'child_process';
 import fs from 'fs';
+import type http from 'http';
 import https from 'https';
 import os from 'os';
 import path from 'path';
+import { promisify } from 'util';
 import { mihomoManager } from '../core/mihomo-process';
 import { tunServiceManager, verifyMihomoInstallSource } from '../network/service-manager';
 import { isCurrentProcessAdmin } from '../network/tun-checker';
 import { createProxyTlsSocket } from '../network/wintun-manager';
 import { storageManager } from '../storage/store';
 import {
+  computeFileSha256Stream,
   extractSha256FromText,
   fetchWithSafeRedirects,
   isValidGithubReleaseUrl,
   updateService,
 } from './updater';
+
+const execFileAsync = promisify(execFile);
+
+function cleanupFileQuietly(filePath: string): void {
+  try {
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function hasPeHeader(filePath: string): boolean {
+  const header = Buffer.alloc(2);
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const bytesRead = fs.readSync(fd, header, 0, 2, 0);
+    return bytesRead === 2 && header[0] === 0x4d && header[1] === 0x5a;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function isNonRetryableDownloadError(err: unknown): boolean {
+  const msg = String((err as any)?.message || '');
+  return (
+    msg.includes('安全拦截') ||
+    msg.includes('安全上限') ||
+    msg.includes('响应体过大') ||
+    msg.includes('重定向次数过多')
+  );
+}
 
 export interface CoreUpdateResult {
   success: boolean;
@@ -67,20 +103,21 @@ export function isSafeZipEntryPath(entryFullName: string): boolean {
   return !segments.some((seg) => seg === '..');
 }
 
-/**
- * 使用 Node https（支持本地 HTTP CONNECT 代理隧道、3xx 重定向域名白名单二次校验与响应大小上限）下载数据
- */
-export function httpsGetBuffer(
+function requestHttpsWithRedirects<T>(
   url: string,
   headers: Record<string, string>,
   timeoutMs: number,
-  proxyPort?: number,
-  redirectCount: number = 0,
-  onDownloadProgress?: (downloadedBytes: number, totalBytes: number) => void,
-  maxBytes: number = 100 * 1024 * 1024,
-  validateUrl: (u: string) => boolean = isValidGithubReleaseUrl
-): Promise<{ status: number; body: Buffer }> {
-  return new Promise((resolve, reject) => {
+  proxyPort: number | undefined,
+  redirectCount: number,
+  validateUrl: (u: string) => boolean,
+  onResponse: (
+    res: http.IncomingMessage,
+    req: http.ClientRequest,
+    resolve: (val: T) => void,
+    reject: (err: unknown) => void
+  ) => void
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
     if (redirectCount > 6) {
       return reject(new Error('请求重定向次数过多'));
     }
@@ -104,6 +141,20 @@ export function httpsGetBuffer(
       },
     };
 
+    let outerSettled = false;
+    const safeResolve = (val: T) => {
+      if (!outerSettled) {
+        outerSettled = true;
+        resolve(val);
+      }
+    };
+    const safeReject = (err: unknown) => {
+      if (!outerSettled) {
+        outerSettled = true;
+        reject(err);
+      }
+    };
+
     const doRequest = async () => {
       if (proxyPort && proxyPort > 0) {
         try {
@@ -115,9 +166,18 @@ export function httpsGetBuffer(
           );
           reqOptions.createConnection = () => tlsSocket;
         } catch (err) {
-          return reject(err);
+          return safeReject(err);
         }
       }
+
+      const onPreTimeout = () => {
+        const timeoutErr = new Error('请求超时');
+        req.destroy(timeoutErr);
+        safeReject(timeoutErr);
+      };
+      const onPreError = (err: unknown) => {
+        safeReject(err);
+      };
 
       const req = https.request(reqOptions, (res) => {
         if (
@@ -127,78 +187,228 @@ export function httpsGetBuffer(
           res.headers.location
         ) {
           res.resume();
+          req.removeListener('timeout', onPreTimeout);
+          req.removeListener('error', onPreError);
           const nextUrl = new URL(res.headers.location, url).toString();
           if (!validateUrl(nextUrl)) {
-            return reject(new Error(`安全拦截: 重定向目标域名不在官方白名单内 (${nextUrl})`));
+            return safeReject(new Error(`安全拦截: 重定向目标域名不在官方白名单内 (${nextUrl})`));
           }
-          httpsGetBuffer(
+          requestHttpsWithRedirects(
             nextUrl,
             headers,
             timeoutMs,
             proxyPort,
             redirectCount + 1,
-            onDownloadProgress,
-            maxBytes,
-            validateUrl
+            validateUrl,
+            onResponse
           )
-            .then(resolve)
-            .catch(reject);
+            .then(safeResolve)
+            .catch(safeReject);
           return;
         }
 
-        const totalBytes = Number(res.headers['content-length'] || 0);
-        if (totalBytes > maxBytes) {
-          res.resume();
-          return reject(
-            new Error(`响应体过大 (${Math.round(totalBytes / 1024 / 1024)}MB)，超出安全上限`)
-          );
-        }
-
-        let receivedBytes = 0;
-        let lastNotify = 0;
-        let settled = false;
-        const chunks: Buffer[] = [];
-        res.on('data', (chunk: Buffer) => {
-          if (settled) return;
-          receivedBytes += chunk.length;
-          if (receivedBytes > maxBytes) {
-            settled = true;
-            const sizeErr = new Error(`响应数据体积超过安全上限 (${Math.round(maxBytes / 1024 / 1024)}MB)，已中止下载`);
-            req.destroy(sizeErr);
-            reject(sizeErr);
-            return;
-          }
-          chunks.push(chunk);
-          if (onDownloadProgress) {
-            const now = Date.now();
-            if (now - lastNotify >= 250 || (totalBytes > 0 && receivedBytes >= totalBytes)) {
-              lastNotify = now;
-              onDownloadProgress(receivedBytes, totalBytes);
-            }
-          }
-        });
-        res.on('end', () => {
-          if (settled) return;
-          settled = true;
-          resolve({ status: res.statusCode || 0, body: Buffer.concat(chunks) });
-        });
-        res.on('error', (err) => {
-          if (!settled) {
-            settled = true;
-            reject(err);
-          }
-        });
+        req.removeListener('timeout', onPreTimeout);
+        req.removeListener('error', onPreError);
+        onResponse(res, req, safeResolve, safeReject);
       });
 
-      req.on('timeout', () => {
-        req.destroy(new Error('请求超时'));
-      });
-      req.on('error', reject);
+      req.on('timeout', onPreTimeout);
+      req.on('error', onPreError);
       req.end();
     };
 
-    doRequest().catch(reject);
+    doRequest().catch(safeReject);
   });
+}
+
+/**
+ * 使用 Node https（支持本地 HTTP CONNECT 代理隧道、3xx 重定向域名白名单二次校验与响应大小上限）下载数据到内存（适用于 API JSON / 校验文本）
+ */
+export function httpsGetBuffer(
+  url: string,
+  headers: Record<string, string>,
+  timeoutMs: number,
+  proxyPort?: number,
+  redirectCount: number = 0,
+  onDownloadProgress?: (downloadedBytes: number, totalBytes: number) => void,
+  maxBytes: number = 100 * 1024 * 1024,
+  validateUrl: (u: string) => boolean = isValidGithubReleaseUrl
+): Promise<{ status: number; body: Buffer }> {
+  return requestHttpsWithRedirects(
+    url,
+    headers,
+    timeoutMs,
+    proxyPort,
+    redirectCount,
+    validateUrl,
+    (res, req, resolve, reject) => {
+      const totalBytes = Number(res.headers['content-length'] || 0);
+      if (totalBytes > maxBytes) {
+        res.resume();
+        return reject(
+          new Error(`响应体过大 (${Math.round(totalBytes / 1024 / 1024)}MB)，超出安全上限`)
+        );
+      }
+
+      let receivedBytes = 0;
+      let lastNotify = 0;
+      let settled = false;
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk: Buffer) => {
+        if (settled) return;
+        receivedBytes += chunk.length;
+        if (receivedBytes > maxBytes) {
+          settled = true;
+          const sizeErr = new Error(
+            `响应数据体积超过安全上限 (${Math.round(maxBytes / 1024 / 1024)}MB)，已中止下载`
+          );
+          req.destroy(sizeErr);
+          reject(sizeErr);
+          return;
+        }
+        chunks.push(chunk);
+        if (onDownloadProgress) {
+          const now = Date.now();
+          if (now - lastNotify >= 250 || (totalBytes > 0 && receivedBytes >= totalBytes)) {
+            lastNotify = now;
+            onDownloadProgress(receivedBytes, totalBytes);
+          }
+        }
+      });
+      res.on('end', () => {
+        if (settled) return;
+        settled = true;
+        resolve({ status: res.statusCode || 0, body: Buffer.concat(chunks) });
+      });
+      res.on('error', (err) => {
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      });
+      req.on('error', (err) => {
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      });
+      req.on('timeout', () => {
+        if (!settled) {
+          settled = true;
+          const timeoutErr = new Error('请求超时');
+          req.destroy(timeoutErr);
+          reject(timeoutErr);
+        }
+      });
+    }
+  );
+}
+
+/**
+ * 使用 Node https 流式下载文件并边写边算 SHA-256，避免将大压缩包整包缓存在内存中
+ */
+function httpsDownloadToFile(
+  url: string,
+  destPath: string,
+  headers: Record<string, string>,
+  timeoutMs: number,
+  proxyPort?: number,
+  redirectCount: number = 0,
+  onDownloadProgress?: (downloadedBytes: number, totalBytes: number) => void,
+  maxBytes: number = 100 * 1024 * 1024,
+  validateUrl: (u: string) => boolean = isValidGithubReleaseUrl
+): Promise<{ status: number; sha256: string; bytesWritten: number }> {
+  return requestHttpsWithRedirects(
+    url,
+    headers,
+    timeoutMs,
+    proxyPort,
+    redirectCount,
+    validateUrl,
+    (res, req, resolve, reject) => {
+      const status = res.statusCode || 0;
+      if (status < 200 || status >= 300) {
+        res.resume();
+        return reject(new Error(`HTTP ${status}`));
+      }
+      const totalBytes = Number(res.headers['content-length'] || 0);
+      if (totalBytes > maxBytes) {
+        res.resume();
+        return reject(
+          new Error(`响应体过大 (${Math.round(totalBytes / 1024 / 1024)}MB)，超出安全上限`)
+        );
+      }
+
+      const fileStream = fs.createWriteStream(destPath);
+      const hash = crypto.createHash('sha256');
+      let receivedBytes = 0;
+      let lastNotify = 0;
+      let settled = false;
+
+      const fail = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        fileStream.destroy();
+        cleanupFileQuietly(destPath);
+        reject(err);
+      };
+
+      fileStream.on('error', (err) => {
+        req.destroy(err);
+        fail(err);
+      });
+      fileStream.on('drain', () => {
+        if (!settled) {
+          res.resume();
+        }
+      });
+
+      res.on('data', (chunk: Buffer) => {
+        if (settled) return;
+        receivedBytes += chunk.length;
+        if (receivedBytes > maxBytes) {
+          const sizeErr = new Error(
+            `响应数据体积超过安全上限 (${Math.round(maxBytes / 1024 / 1024)}MB)，已中止下载`
+          );
+          req.destroy(sizeErr);
+          fail(sizeErr);
+          return;
+        }
+        hash.update(chunk);
+        if (!fileStream.write(chunk)) {
+          res.pause();
+        }
+        if (onDownloadProgress) {
+          const now = Date.now();
+          if (now - lastNotify >= 250 || (totalBytes > 0 && receivedBytes >= totalBytes)) {
+            lastNotify = now;
+            onDownloadProgress(receivedBytes, totalBytes);
+          }
+        }
+      });
+
+      res.on('end', () => {
+        if (settled) return;
+        fileStream.end(() => {
+          if (settled) return;
+          settled = true;
+          resolve({
+            status,
+            sha256: hash.digest('hex').toLowerCase(),
+            bytesWritten: receivedBytes,
+          });
+        });
+      });
+
+      res.on('error', fail);
+      req.on('error', fail);
+      req.on('timeout', () => {
+        const timeoutErr = new Error('请求超时');
+        req.destroy(timeoutErr);
+        fail(timeoutErr);
+      });
+    }
+  );
 }
 
 async function fetchBufferSmart(
@@ -322,6 +532,154 @@ async function fetchBufferSmart(
   }
 }
 
+/**
+ * 流式下载大文件到磁盘并同步计算 SHA-256（优先走本地 Mihomo 代理隧道，失败回退直连与 Electron.net.fetch）
+ */
+async function downloadFileSmart(
+  url: string,
+  destPath: string,
+  headers: Record<string, string> = {},
+  timeoutMs: number = 120000,
+  onDownloadProgress?: (downloadedBytes: number, totalBytes: number) => void,
+  maxBytes: number = 100 * 1024 * 1024,
+  validateUrl: (u: string) => boolean = isValidGithubReleaseUrl
+): Promise<{ sha256: string; bytesWritten: number }> {
+  const status = mihomoManager.getStatus();
+  const proxyPort = status.running && status.mixedPort > 0 ? status.mixedPort : 0;
+
+  if (proxyPort > 0) {
+    try {
+      return await httpsDownloadToFile(
+        url,
+        destPath,
+        headers,
+        timeoutMs,
+        proxyPort,
+        0,
+        onDownloadProgress,
+        maxBytes,
+        validateUrl
+      );
+    } catch (proxyErr: unknown) {
+      if (isNonRetryableDownloadError(proxyErr)) {
+        throw proxyErr;
+      }
+      return await httpsDownloadToFile(
+        url,
+        destPath,
+        headers,
+        timeoutMs,
+        0,
+        0,
+        onDownloadProgress,
+        maxBytes,
+        validateUrl
+      );
+    }
+  }
+
+  try {
+    return await httpsDownloadToFile(
+      url,
+      destPath,
+      headers,
+      timeoutMs,
+      0,
+      0,
+      onDownloadProgress,
+      maxBytes,
+      validateUrl
+    );
+  } catch (err: unknown) {
+    if (isNonRetryableDownloadError(err)) {
+      throw err;
+    }
+    if (typeof Electron.net?.fetch === 'function') {
+      const controller = new AbortController();
+      const tid = setTimeout(() => controller.abort(), timeoutMs);
+      let fileStream: fs.WriteStream | null = null;
+      try {
+        const resp = await fetchWithSafeRedirects(
+          url,
+          {
+            method: 'GET',
+            headers: { 'User-Agent': 'NexLink-Desktop-Client', ...headers },
+            signal: controller.signal,
+          },
+          { validateUrl }
+        );
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const contentLen = Number(resp.headers.get('content-length') || 0);
+        if (contentLen > maxBytes) {
+          await resp.body?.cancel().catch(() => {});
+          throw new Error(`响应体过大 (${Math.round(contentLen / 1024 / 1024)}MB)，超出安全上限`);
+        }
+
+        const hash = crypto.createHash('sha256');
+        if (!resp.body) {
+          const buf = Buffer.from(await resp.arrayBuffer());
+          if (buf.length > maxBytes) throw new Error('响应数据体积超过安全上限');
+          hash.update(buf);
+          fs.writeFileSync(destPath, buf);
+          onDownloadProgress?.(buf.length, contentLen || buf.length);
+          return { sha256: hash.digest('hex').toLowerCase(), bytesWritten: buf.length };
+        }
+
+        fileStream = fs.createWriteStream(destPath);
+        const reader = resp.body.getReader();
+        let got = 0;
+        let lastNotify = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.length > 0) {
+            got += value.length;
+            if (got > maxBytes) {
+              await reader.cancel().catch(() => {});
+              throw new Error('响应数据体积超过安全上限，已中止下载');
+            }
+            const chunk = Buffer.from(value);
+            hash.update(chunk);
+            if (!fileStream.write(chunk)) {
+              await new Promise<void>((resolve, reject) => {
+                const onDrain = () => {
+                  fileStream!.removeListener('error', onErr);
+                  resolve();
+                };
+                const onErr = (err: Error) => {
+                  fileStream!.removeListener('drain', onDrain);
+                  reject(err);
+                };
+                fileStream!.once('drain', onDrain);
+                fileStream!.once('error', onErr);
+              });
+            }
+            if (onDownloadProgress) {
+              const now = Date.now();
+              if (now - lastNotify >= 250 || (contentLen > 0 && got >= contentLen)) {
+                lastNotify = now;
+                onDownloadProgress(got, contentLen);
+              }
+            }
+          }
+        }
+        await new Promise<void>((resolve, reject) => {
+          fileStream!.end(() => resolve());
+          fileStream!.once('error', reject);
+        });
+        return { sha256: hash.digest('hex').toLowerCase(), bytesWritten: got };
+      } catch (fetchErr) {
+        fileStream?.destroy();
+        cleanupFileQuietly(destPath);
+        throw fetchErr;
+      } finally {
+        clearTimeout(tid);
+      }
+    }
+    throw err;
+  }
+}
+
 export class CoreUpdaterService {
   private isUpdating = false;
 
@@ -432,12 +790,12 @@ export class CoreUpdaterService {
         throw new Error('未在官方 Release 中获取到内核压缩包的 SHA-256 校验值，已拒绝下载并中止更新，请稍后重试');
       }
 
-      // 2. 下载核心压缩包到临时目录
+      // 2. 流式下载核心压缩包到临时目录并同步计算 SHA-256
       fs.mkdirSync(tmpDir, { recursive: true });
       const zipPath = path.join(tmpDir, String(targetAsset.name || 'mihomo.zip'));
       const totalAssetBytes = Number(targetAsset.size || 0);
       emit(`正在下载 ${latestTag} 核心包...`);
-      const zipBuf = await fetchBuf(downloadUrl, {}, 120000, (got, total) => {
+      const reportDownloadProgress = (got: number, total: number) => {
         const denom = total > 0 ? total : totalAssetBytes;
         const gotMb = (got / (1024 * 1024)).toFixed(1);
         if (denom > 0) {
@@ -447,11 +805,33 @@ export class CoreUpdaterService {
         } else {
           emit(`正在下载 ${latestTag}（已下载 ${gotMb} MB）...`);
         }
-      }, 100 * 1024 * 1024);
-      fs.writeFileSync(zipPath, zipBuf);
+      };
 
-      emit('正在校验压缩包完整性并解压...');
-      const actualZipSha256 = crypto.createHash('sha256').update(zipBuf).digest('hex').toLowerCase();
+      let actualZipSha256: string;
+      if (options?.fetchBuffer) {
+        const zipBuf = await options.fetchBuffer(
+          downloadUrl,
+          {},
+          120000,
+          reportDownloadProgress,
+          100 * 1024 * 1024
+        );
+        fs.writeFileSync(zipPath, zipBuf);
+        emit('正在校验压缩包完整性并解压...');
+        actualZipSha256 = await computeFileSha256Stream(zipPath);
+      } else {
+        const dlRes = await downloadFileSmart(
+          downloadUrl,
+          zipPath,
+          {},
+          120000,
+          reportDownloadProgress,
+          100 * 1024 * 1024
+        );
+        emit('正在校验压缩包完整性并解压...');
+        actualZipSha256 = dlRes.sha256;
+      }
+
       if (actualZipSha256 !== expectedZipSha256.toLowerCase()) {
         throw new Error(`内核压缩包 SHA-256 校验失败 (预期 ${expectedZipSha256.slice(0, 12)}..., 实际 ${actualZipSha256.slice(0, 12)}...)`);
       }
@@ -513,7 +893,7 @@ export class CoreUpdaterService {
         "}",
       ].join('\r\n');
       const encodedExtractPs = Buffer.from(safeExtractPs, 'utf16le').toString('base64');
-      execFileSync(
+      await execFileAsync(
         'powershell.exe',
         ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedExtractPs],
         { windowsHide: true, timeout: 25000 }
@@ -538,13 +918,12 @@ export class CoreUpdaterService {
       ) {
         throw new Error('提取的内核文件路径异常或为符号链接，已拒绝执行');
       }
-      const exeBytes = fs.readFileSync(newExeTmpPath);
-      if (exeBytes.length < 1024 * 1024 || exeBytes[0] !== 0x4d || exeBytes[1] !== 0x5a) {
+      if (exeLstat.size < 1024 * 1024 || !hasPeHeader(newExeTmpPath)) {
         throw new Error('提取的内核文件非有效 Windows PE 可执行程序');
       }
 
-      // 4. 运行 -v 验证可执行性并提取真实版本
-      const verOut = execFileSync(newExeTmpPath, ['-v'], {
+      // 4. 运行 -v 验证可执行性并提取真实版本，同时流式计算 SHA-256
+      const { stdout: verOut } = await execFileAsync(newExeTmpPath, ['-v'], {
         encoding: 'utf8',
         timeout: 4000,
         windowsHide: true,
@@ -554,7 +933,7 @@ export class CoreUpdaterService {
       }
       const verMatch = verOut.match(/v?\d+\.\d+\.\d+(?:-[\w.]+)?/i);
       const verifiedVersion = verMatch ? (verMatch[0].startsWith('v') ? verMatch[0] : `v${verMatch[0]}`) : latestTag;
-      const newSha256 = crypto.createHash('sha256').update(exeBytes).digest('hex').toUpperCase();
+      const newSha256 = (await computeFileSha256Stream(newExeTmpPath)).toUpperCase();
 
       // 5. 若本地核心正在运行，先暂停以便替换文件
       const wasRunning = mihomoManager.getStatus().running;
@@ -740,8 +1119,7 @@ export class CoreUpdaterService {
 
       mihomoManager.setMihomoExePath(restoredPath);
       const restoredVer = mihomoManager.getInstalledCoreVersion(restoredPath) || 'v1.19.29';
-      const bytes = fs.readFileSync(restoredPath);
-      const restoredSha256 = crypto.createHash('sha256').update(bytes).digest('hex').toUpperCase();
+      const restoredSha256 = (await computeFileSha256Stream(restoredPath)).toUpperCase();
 
       let serviceSynced = true;
       let syncError: string | undefined;

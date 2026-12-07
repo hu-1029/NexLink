@@ -11,6 +11,7 @@ import {
   isSafeZipEntryPath,
   selectMihomoWindowsAsset,
 } from '../../src/main/services/core-updater';
+import { computeFileSha256Stream } from '../../src/main/services/updater';
 import {
   getServiceInstallDir,
   TRUSTED_MIHOMO_MANIFEST_FILENAME,
@@ -306,6 +307,36 @@ describe('Mihomo 内核更新与服务指纹同步测试', () => {
     } finally {
       (mihomoManager as any).getUserMihomoDir = origGetUserMihomoDir;
       (mihomoManager as any).getStatus = origGetStatus;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('8. P0-3a：computeFileSha256Stream 跨分块流式哈希准确，且 getInstalledCoreVersion 对未变更可执行文件命中缓存', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexlink-p03a-test-'));
+    try {
+      // 构造 2.5MB 多分块文件验证流式 SHA-256
+      const bigFile = path.join(tmpDir, 'payload.bin');
+      const payload = Buffer.alloc(2 * 1024 * 1024 + 512 * 1024, 0x5a);
+      Buffer.from('NexLink-Stream-Hash-Tail').copy(payload, payload.length - 64);
+      fs.writeFileSync(bigFile, payload);
+
+      const expectedSha = crypto.createHash('sha256').update(payload).digest('hex').toLowerCase();
+      const actualSha = await computeFileSha256Stream(bigFile);
+      assert.equal(actualSha, expectedSha);
+
+      // 若存在内置 mihomo.exe，验证 getInstalledCoreVersion 两次查询一致且第二次命中缓存
+      const { mihomoManager } = await import('../../src/main/core/mihomo-process');
+      const bundledExe = mihomoManager.getBundledMihomoExePath();
+      if (bundledExe && fs.existsSync(bundledExe)) {
+        const v1 = mihomoManager.getInstalledCoreVersion(bundledExe);
+        assert.match(v1, /^v\d+\.\d+\.\d+/);
+        const t0 = performance.now();
+        const v2 = mihomoManager.getInstalledCoreVersion(bundledExe);
+        const elapsedMs = performance.now() - t0;
+        assert.equal(v2, v1);
+        assert.ok(elapsedMs < 50, `命中缓存后不应再同步执行 mihomo.exe -v（实际耗时 ${elapsedMs.toFixed(2)}ms）`);
+      }
+    } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

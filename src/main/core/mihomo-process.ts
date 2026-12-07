@@ -20,6 +20,8 @@ import { MihomoApiClient } from './api-client';
 import { buildMihomoConfig, type DerivedPortsConfig } from './config-builder';
 import { validateMihomoConfig } from './config-validator';
 
+const coreVersionCache = new Map<string, { mtimeMs: number; size: number; version: string }>();
+
 /**
  * 检测本地指定端口是否未被占用 (可成功监听)
  */
@@ -2204,16 +2206,27 @@ export class MihomoProcessManager {
       if (!target || !fs.existsSync(target)) {
         return '';
       }
+      const stat = fs.statSync(target);
+      const cacheKey = path.resolve(target).toLowerCase();
+      const cached = coreVersionCache.get(cacheKey);
+      if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+        return cached.version;
+      }
       const out = execFileSync(target, ['-v'], {
         encoding: 'utf8',
         timeout: 3000,
         windowsHide: true,
       });
       const match = out.match(/v?\d+\.\d+\.\d+(?:-[\w.]+)?/i);
-      if (match) {
-        return match[0].startsWith('v') ? match[0] : `v${match[0]}`;
+      const version = match ? (match[0].startsWith('v') ? match[0] : `v${match[0]}`) : '';
+      if (version) {
+        coreVersionCache.set(cacheKey, {
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          version,
+        });
       }
-      return '';
+      return version;
     } catch {
       return '';
     }

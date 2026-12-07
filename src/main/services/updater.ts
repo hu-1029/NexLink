@@ -26,6 +26,37 @@ export const ALLOWED_GITHUB_RELEASE_HOSTS = new Set<string>([
 ]);
 
 /**
+ * 以流式方式计算文件 SHA-256（小写十六进制），避免将大文件整包读入内存
+ */
+export function computeFileSha256Stream(filePath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath, { highWaterMark: 1024 * 1024 });
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('end', () => resolve(hash.digest('hex').toLowerCase()));
+    stream.on('error', reject);
+  });
+}
+
+/**
+ * 以固定 1MB 分块同步计算文件 SHA-256（小写十六进制），兼容同步恢复接口并将内存峰值限制在 1MB
+ */
+function computeFileSha256SyncChunked(filePath: string, chunkSize: number = 1024 * 1024): string {
+  const hash = crypto.createHash('sha256');
+  const buf = Buffer.allocUnsafe(chunkSize);
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    let bytesRead = 0;
+    while ((bytesRead = fs.readSync(fd, buf, 0, chunkSize, null)) > 0) {
+      hash.update(buf.subarray(0, bytesRead));
+    }
+    return hash.digest('hex').toLowerCase();
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
  * 校验更新包下载地址是否来自官方 GitHub 安全域名（精确白名单，禁止泛 *.github.com / *.githubusercontent.com 通配）
  */
 export function isValidGithubReleaseUrl(rawUrl: string): boolean {
@@ -422,12 +453,8 @@ export class UpdateService {
         return;
       }
 
-      // 恢复前执行真实 SHA-256 校验，严防临时目录文件被替换或损坏
-      const actual = crypto
-        .createHash('sha256')
-        .update(fs.readFileSync(meta.filePath))
-        .digest('hex')
-        .toLowerCase();
+      // 恢复前执行真实 SHA-256 分块校验，严防临时目录文件被替换或损坏，同时避免整包读入内存
+      const actual = computeFileSha256SyncChunked(meta.filePath);
       if (actual !== expected) {
         this.clearPendingUpdateMeta(false);
         return;
@@ -865,11 +892,7 @@ export class UpdateService {
       (!this.latestUpdateInfo?.latestVersion || this.downloadedVersion === this.latestUpdateInfo.latestVersion)
     ) {
       try {
-        const verifiedSha = crypto
-          .createHash('sha256')
-          .update(fs.readFileSync(existingReadyPath))
-          .digest('hex')
-          .toLowerCase();
+        const verifiedSha = await computeFileSha256Stream(existingReadyPath);
         if (verifiedSha === expectedSha256) {
           if (this.latestUpdateInfo) {
             this.latestUpdateInfo.actualSha256 = verifiedSha;
@@ -1114,7 +1137,7 @@ export class UpdateService {
         this.downloadedFileVerified = false;
         return { success: false, error: '安装包缺少有效 SHA-256 校验记录，已拒绝安装' };
       }
-      const currentSha256 = crypto.createHash('sha256').update(fs.readFileSync(targetPath)).digest('hex').toLowerCase();
+      const currentSha256 = await computeFileSha256Stream(targetPath);
       if (currentSha256 !== recordedSha256) {
         this.downloadedFileVerified = false;
         return { success: false, error: '安装包在启动前发生变化，完整性复核失败，请重新下载' };
