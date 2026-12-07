@@ -761,8 +761,109 @@ export function registerIpcHandlers(
       if (app?.isPackaged && 'githubRepo' in newSettings) {
         delete (newSettings as any).githubRepo;
       }
-      const updated = storageManager.saveSettings(newSettings);
-      options?.onSettingsUpdated?.(newSettings);
+
+      const candidateSettings: AppSettings = {
+        ...prevSettings,
+        ...newSettings,
+        ...(newSettings.dns
+          ? { dns: { ...(prevSettings.dns || {}), ...newSettings.dns } as any }
+          : {}),
+      };
+
+      // TUN 模式变更、TUN 协议栈变更、网络端口、控制端口、DNS、日志级别、分流规则、允许局域网或链式代理变更时，若核心正在运行，先校验并应用到核心，失败则直接中止（绝不残留已应用的系统代理/自启/托盘副作用）
+      const tunChanged =
+        typeof newSettings.tunMode === 'boolean' && newSettings.tunMode !== prevSettings.tunMode;
+      const tunStackChanged =
+        Boolean(newSettings.tunStack) && newSettings.tunStack !== prevSettings.tunStack;
+      const portChanged =
+        Boolean(newSettings.mixedPort) && newSettings.mixedPort !== prevSettings.mixedPort;
+      const apiPortChanged =
+        Boolean(newSettings.apiPort) && newSettings.apiPort !== prevSettings.apiPort;
+      const dnsChanged =
+        newSettings.dns !== undefined && JSON.stringify(newSettings.dns) !== JSON.stringify(prevSettings.dns);
+      const logLevelChanged =
+        Boolean(newSettings.logLevel) && newSettings.logLevel !== prevSettings.logLevel;
+      const customRulesChanged =
+        Array.isArray(newSettings.customRules) &&
+        JSON.stringify(newSettings.customRules) !== JSON.stringify(prevSettings.customRules);
+      const lanChanged =
+        typeof newSettings.allowLan === 'boolean' && newSettings.allowLan !== prevSettings.allowLan;
+      const chainsChanged =
+        Array.isArray(newSettings.proxyChains) &&
+        JSON.stringify(newSettings.proxyChains) !== JSON.stringify(prevSettings.proxyChains);
+
+      const needHardRestart = portChanged || apiPortChanged;
+      const shouldUpdateCore =
+        tunChanged ||
+        tunStackChanged ||
+        portChanged ||
+        apiPortChanged ||
+        dnsChanged ||
+        customRulesChanged ||
+        lanChanged ||
+        chainsChanged;
+
+      const isCoreRunning = mihomoManager.getStatus().running;
+      if (shouldUpdateCore && isCoreRunning) {
+        const nodes = storageManager.getNodes();
+        const state = storageManager.getState();
+        const selectedNodeName =
+          state.selectedNodeName ||
+          (state.activeNodeId ? nodes.find((n) => n.id === state.activeNodeId)?.name : undefined);
+
+        if (needHardRestart) {
+          console.log('[IPC] 检测到核心监听端口变更，执行安全重启核心...');
+          const restartRes = await mihomoManager.restart({
+            nodes,
+            settings: candidateSettings,
+            selectedNodeName,
+          });
+          if (!restartRes.success) {
+            options?.onSettingsUpdated?.(prevSettings);
+            throw new Error(restartRes.error || '核心重启应用新配置失败，已回滚设置');
+          }
+        } else {
+          // 核心与 TUN 彻底解耦：开/关 TUN、DNS 或规则变更，使用平滑热重载，严禁杀死核心
+          console.log('[IPC] 检测到 TUN/DNS/规则配置变更，正在平滑热重载核心配置 (核心持续运行，系统代理无缝保持)...');
+          const reloadRes = await mihomoManager.hotReloadOrRestart({
+            nodes,
+            settings: candidateSettings,
+            selectedNodeName,
+          });
+          if (!reloadRes.success) {
+            options?.onSettingsUpdated?.(prevSettings);
+            throw new Error(reloadRes.error || '配置热重载校验失败，已回滚设置');
+          }
+        }
+      } else if (logLevelChanged && isCoreRunning) {
+        const patched = await mihomoManager.setLogLevel(candidateSettings.logLevel);
+        if (!patched) {
+          options?.onSettingsUpdated?.(prevSettings);
+          throw new Error('通过 PATCH /configs 实时更新内核日志级别失败，已回滚设置');
+        }
+      }
+
+      // 代理模式切换（放在落盘前校验，失败不污染持久化与外部副作用）
+      let modeApplied = false;
+      if (newSettings.mode && newSettings.mode !== prevSettings.mode) {
+        const modeOk = await mihomoManager.setMode(newSettings.mode);
+        if (!modeOk) {
+          options?.onSettingsUpdated?.(prevSettings);
+          throw new Error('切换代理分流模式失败，已回滚设置');
+        }
+        modeApplied = true;
+      }
+
+      let updated: AppSettings;
+      try {
+        updated = storageManager.saveSettings(newSettings);
+      } catch (saveErr: any) {
+        if (modeApplied && prevSettings.mode) {
+          await mihomoManager.setMode(prevSettings.mode).catch(() => {});
+        }
+        options?.onSettingsUpdated?.(prevSettings);
+        throw saveErr;
+      }
 
       const wasAutoUpdateEnabled =
         prevSettings.autoUpdate !== false && prevSettings.autoCheckUpdate !== false;
@@ -825,83 +926,7 @@ export function registerIpcHandlers(
         }
       }
 
-      // 代理模式切换
-      if (newSettings.mode && newSettings.mode !== prevSettings.mode) {
-        await mihomoManager.setMode(newSettings.mode);
-      }
-
-      // TUN 模式变更、TUN 协议栈变更、网络端口、控制端口、DNS、日志级别、分流规则、允许局域网或链式代理变更时，若核心正在运行，平滑重载/重启核心以应用配置
-      const tunChanged =
-        typeof newSettings.tunMode === 'boolean' && newSettings.tunMode !== prevSettings.tunMode;
-      const tunStackChanged =
-        Boolean(newSettings.tunStack) && newSettings.tunStack !== prevSettings.tunStack;
-      const portChanged =
-        Boolean(newSettings.mixedPort) && newSettings.mixedPort !== prevSettings.mixedPort;
-      const apiPortChanged =
-        Boolean(newSettings.apiPort) && newSettings.apiPort !== prevSettings.apiPort;
-      const dnsChanged =
-        newSettings.dns !== undefined && JSON.stringify(newSettings.dns) !== JSON.stringify(prevSettings.dns);
-      const logLevelChanged =
-        Boolean(newSettings.logLevel) && newSettings.logLevel !== prevSettings.logLevel;
-      const customRulesChanged =
-        Array.isArray(newSettings.customRules) &&
-        JSON.stringify(newSettings.customRules) !== JSON.stringify(prevSettings.customRules);
-      const lanChanged =
-        typeof newSettings.allowLan === 'boolean' && newSettings.allowLan !== prevSettings.allowLan;
-      const chainsChanged =
-        Array.isArray(newSettings.proxyChains) &&
-        JSON.stringify(newSettings.proxyChains) !== JSON.stringify(prevSettings.proxyChains);
-
-      const needHardRestart = portChanged || apiPortChanged;
-      const shouldUpdateCore =
-        tunChanged ||
-        tunStackChanged ||
-        portChanged ||
-        apiPortChanged ||
-        dnsChanged ||
-        customRulesChanged ||
-        lanChanged ||
-        chainsChanged;
-
-      if (shouldUpdateCore && mihomoManager.getStatus().running) {
-        const nodes = storageManager.getNodes();
-        const state = storageManager.getState();
-        const selectedNodeName =
-          state.selectedNodeName ||
-          (state.activeNodeId ? nodes.find((n) => n.id === state.activeNodeId)?.name : undefined);
-
-        if (needHardRestart) {
-          console.log('[IPC] 检测到核心监听端口变更，执行安全重启核心...');
-          const restartRes = await mihomoManager.restart({
-            nodes,
-            settings: updated,
-            selectedNodeName,
-          });
-          if (!restartRes.success) {
-            storageManager.saveSettings(prevSettings);
-            throw new Error(restartRes.error || '核心重启应用新配置失败，已回滚设置');
-          }
-        } else {
-          // 核心与 TUN 彻底解耦：开/关 TUN、DNS 或规则变更，使用平滑热重载，严禁杀死核心
-          console.log('[IPC] 检测到 TUN/DNS/规则配置变更，正在平滑热重载核心配置 (核心持续运行，系统代理无缝保持)...');
-          const reloadRes = await mihomoManager.hotReloadOrRestart({
-            nodes,
-            settings: updated,
-            selectedNodeName,
-          });
-          if (!reloadRes.success) {
-            storageManager.saveSettings(prevSettings);
-            throw new Error(reloadRes.error || '配置热重载校验失败，已回滚设置');
-          }
-        }
-      } else if (logLevelChanged && mihomoManager.getStatus().running) {
-        const patched = await mihomoManager.setLogLevel(updated.logLevel);
-        if (!patched) {
-          storageManager.saveSettings(prevSettings);
-          throw new Error('通过 PATCH /configs 实时更新内核日志级别失败，已回滚设置');
-        }
-      }
-
+      options?.onSettingsUpdated?.(newSettings);
       return updated;
     }
   );

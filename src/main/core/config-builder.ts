@@ -8,15 +8,22 @@ import type { AppSettings, ProxyNode } from '../../shared/types';
 import { proxyNodeToMihomo } from '../../services/converter/mihomo-generator';
 import { isValidPort, isValidServer } from '../../services/node/node-utils';
 
+export interface DerivedPortsConfig {
+  httpPort?: number | false;
+  socksPort?: number | false;
+  dnsListenPort?: number;
+}
+
 export interface BuildConfigOptions {
   nodes: ProxyNode[];
   settings: AppSettings;
   apiSecret: string;
   selectedNodeName?: string;
+  derivedPorts?: DerivedPortsConfig;
 }
 
 export function buildMihomoConfig(options: BuildConfigOptions): string {
-  const { nodes, settings, apiSecret, selectedNodeName } = options;
+  const { nodes, settings, apiSecret, selectedNodeName, derivedPorts } = options;
 
   // 将所有有效节点转换为 Mihomo 原生 Proxy 字典，并强制全局名称去重防止 Mihomo 启动报错
   const rawProxies: Record<string, any>[] = [];
@@ -144,6 +151,10 @@ export function buildMihomoConfig(options: BuildConfigOptions): string {
 
   const mixedPort = settings.mixedPort || 7890;
   const apiPort = settings.apiPort || 9097;
+  const dnsListenPort =
+    derivedPorts?.dnsListenPort && derivedPorts.dnsListenPort >= 1 && derivedPorts.dnsListenPort <= 65535
+      ? derivedPorts.dnsListenPort
+      : 1053;
 
   // 基础运行字典
   const configObj: Record<string, any> = {
@@ -160,8 +171,8 @@ export function buildMihomoConfig(options: BuildConfigOptions): string {
 
     dns: {
       enable: typeof settings.dns?.enable === 'boolean' ? settings.dns.enable : true,
-      // 仅在显式开启局域网共享 (allowLan) 时监听 0.0.0.0:1053，默认仅绑定本地回环
-      listen: settings.allowLan ? '0.0.0.0:1053' : '127.0.0.1:1053',
+      // 仅在显式开启局域网共享 (allowLan) 时监听 0.0.0.0，默认仅绑定本地回环
+      listen: settings.allowLan ? `0.0.0.0:${dnsListenPort}` : `127.0.0.1:${dnsListenPort}`,
       ipv6: false,
       'enhanced-mode': settings.dns?.enhancedMode || 'fake-ip',
       'fake-ip-range': '198.18.0.1/16',
@@ -220,12 +231,38 @@ export function buildMihomoConfig(options: BuildConfigOptions): string {
     ],
   };
 
-  // 仅在派生端口处于合法范围 (<= 65535) 且绝不与外部控制端口冲突时才开启独立的 HTTP/SOCKS 衍生端口
-  if (mixedPort + 1 <= 65535 && mixedPort + 1 !== apiPort) {
-    configObj.port = mixedPort + 1;
+  // 仅在派生端口处于合法范围 (<= 65535)、未与控制端口冲突且经预检可用时才开启独立的 HTTP/SOCKS 衍生端口
+  const resolvedHttpPort =
+    derivedPorts?.httpPort === false
+      ? null
+      : typeof derivedPorts?.httpPort === 'number'
+        ? derivedPorts.httpPort
+        : mixedPort + 1;
+  if (
+    resolvedHttpPort !== null &&
+    resolvedHttpPort >= 1 &&
+    resolvedHttpPort <= 65535 &&
+    resolvedHttpPort !== mixedPort &&
+    resolvedHttpPort !== apiPort
+  ) {
+    configObj.port = resolvedHttpPort;
   }
-  if (mixedPort + 2 <= 65535 && mixedPort + 2 !== apiPort) {
-    configObj['socks-port'] = mixedPort + 2;
+
+  const resolvedSocksPort =
+    derivedPorts?.socksPort === false
+      ? null
+      : typeof derivedPorts?.socksPort === 'number'
+        ? derivedPorts.socksPort
+        : mixedPort + 2;
+  if (
+    resolvedSocksPort !== null &&
+    resolvedSocksPort >= 1 &&
+    resolvedSocksPort <= 65535 &&
+    resolvedSocksPort !== mixedPort &&
+    resolvedSocksPort !== apiPort &&
+    resolvedSocksPort !== resolvedHttpPort
+  ) {
+    configObj['socks-port'] = resolvedSocksPort;
   }
 
   // TUN 虚拟网卡模式配置 (使用 NexLink 专属网卡名称，与外部第三方客户端彻底隔离)

@@ -333,8 +333,68 @@ export class MihomoApiClient {
 
   /**
    * 获取内核物理内存占用 (bytes)
+   * 优先读取 Mihomo 轻量 /memory 流首帧 (~30B)，不可用时安全回退至 /connections.memory
    */
   async getMemory(): Promise<number> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1500);
+    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    try {
+      const res = await fetch(`${this.baseUrl}/memory`, {
+        headers: this.getHeaders(),
+        signal: controller.signal,
+      });
+      if (res.ok && res.body) {
+        reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = '';
+        while (buf.length < 4096) {
+          const { done, value } = await reader.read();
+          if (value) {
+            buf += decoder.decode(value, { stream: true });
+            const nlIdx = buf.indexOf('\n');
+            if (nlIdx !== -1) {
+              const firstLine = buf.slice(0, nlIdx).trim();
+              if (firstLine) {
+                const parsed = JSON.parse(firstLine) as { inuse?: number };
+                if (typeof parsed.inuse === 'number') {
+                  return parsed.inuse;
+                }
+              }
+              break;
+            }
+          }
+          if (done) {
+            const trimmed = buf.trim();
+            if (trimmed) {
+              const parsed = JSON.parse(trimmed) as { inuse?: number };
+              if (typeof parsed.inuse === 'number') {
+                return parsed.inuse;
+              }
+            }
+            break;
+          }
+        }
+      }
+    } catch {
+      // 降级回退至 /connections
+    } finally {
+      clearTimeout(timer);
+      if (reader) {
+        try {
+          await reader.cancel();
+        } catch {
+          // ignore
+        }
+        try {
+          reader.releaseLock();
+        } catch {
+          // ignore
+        }
+      }
+      controller.abort();
+    }
+
     try {
       const res = await this.fetchWithTimeout(`${this.baseUrl}/connections`, {}, 2000);
       if (res.ok) {
@@ -411,6 +471,11 @@ export class MihomoApiClient {
               // 忽略解析错误行
             }
           }
+        }
+
+        // 若服务端正常关闭流而非客户端主动 stop()，必须通知调用方触发自动重连
+        if (!isAborted) {
+          onError?.(new Error(`${errorLabel}连接已断开`));
         }
       } catch (err: any) {
         if (handshakeTimer) {

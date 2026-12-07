@@ -17,7 +17,7 @@ import { ensureWintunDriver, getWintunStatus, type WintunDriverStatus } from '..
 import { systemProxyManager } from '../network/system-proxy';
 import { storageManager } from '../storage/store';
 import { MihomoApiClient } from './api-client';
-import { buildMihomoConfig } from './config-builder';
+import { buildMihomoConfig, type DerivedPortsConfig } from './config-builder';
 import { validateMihomoConfig } from './config-validator';
 
 /**
@@ -536,12 +536,19 @@ export class MihomoProcessManager {
   private processStartedAt: number | undefined = undefined;
   private logStream: fs.WriteStream | null = null;
   private trafficStopFn: (() => void) | null = null;
+  private trafficReconnectTimer: NodeJS.Timeout | null = null;
+  private trafficRetryCount: number = 0;
 
   private onTrafficCallback?: (stats: TrafficStats) => void;
   private onStatusCallback?: (status: CoreStatus) => void;
   private onLogCallback?: (log: LogItem) => void;
   private logItems: LogItem[] = [];
   private logStreamStopFn: (() => void) | null = null;
+  private logReconnectTimer: NodeJS.Timeout | null = null;
+  private logRetryCount: number = 0;
+  private activeLogLevel: string = 'info';
+  private logStreamActive: boolean = false;
+  private activeDerivedPorts: DerivedPortsConfig | undefined = undefined;
 
   constructor() {
     this.apiClient = new MihomoApiClient(9097, '');
@@ -1129,8 +1136,8 @@ export class MihomoProcessManager {
       let actualMixedPort = mixedPort;
       if (!isMixedPortAvail) {
         console.warn(`[MihomoProcess] 代理端口 ${mixedPort} 被占用，正在自动智能避让并探测可用端口...`);
-        for (let candidate = mixedPort + 1; candidate <= mixedPort + 20; candidate++) {
-          if (await isPortAvailable(candidate)) {
+        for (let candidate = mixedPort + 1; candidate <= Math.min(mixedPort + 20, 65535); candidate++) {
+          if (candidate !== apiPort && (await isPortAvailable(candidate))) {
             actualMixedPort = candidate;
             isMixedPortAvail = true;
             console.log(`[MihomoProcess] 已成功智能避让至可用代理端口: ${actualMixedPort}`);
@@ -1142,7 +1149,7 @@ export class MihomoProcessManager {
       let actualApiPort = apiPort;
       if (!isApiPortAvail) {
         console.warn(`[MihomoProcess] 控制端口 ${apiPort} 被占用，正在自动智能避让并探测可用端口...`);
-        for (let candidate = apiPort + 1; candidate <= apiPort + 20; candidate++) {
+        for (let candidate = apiPort + 1; candidate <= Math.min(apiPort + 20, 65535); candidate++) {
           if (candidate !== actualMixedPort && (await isPortAvailable(candidate))) {
             actualApiPort = candidate;
             isApiPortAvail = true;
@@ -1166,6 +1173,56 @@ export class MihomoProcessManager {
         return { success: false, error: errorMsg };
       }
 
+      // 5.55 探测衍生端口 (HTTP/SOCKS5) 与 DNS 监听端口，防止被外部程序占用导致核心启动失败
+      const httpCandidate = actualMixedPort + 1;
+      const resolvedHttpPort: number | false =
+        httpCandidate <= 65535 &&
+        httpCandidate !== actualApiPort &&
+        (await isPortAvailable(httpCandidate))
+          ? httpCandidate
+          : false;
+      if (resolvedHttpPort === false && httpCandidate <= 65535 && httpCandidate !== actualApiPort) {
+        console.warn(`[MihomoProcess] 衍生 HTTP 端口 ${httpCandidate} 已被占用，已自动跳过独立 HTTP 端口`);
+      }
+
+      const socksCandidate = actualMixedPort + 2;
+      const resolvedSocksPort: number | false =
+        socksCandidate <= 65535 &&
+        socksCandidate !== actualApiPort &&
+        socksCandidate !== resolvedHttpPort &&
+        (await isPortAvailable(socksCandidate))
+          ? socksCandidate
+          : false;
+      if (socksCandidate <= 65535 && socksCandidate !== actualApiPort && resolvedSocksPort === false) {
+        console.warn(`[MihomoProcess] 衍生 SOCKS5 端口 ${socksCandidate} 已被占用，已自动跳过独立 SOCKS5 端口`);
+      }
+
+      let resolvedDnsPort = 1053;
+      if (effectiveSettings.dns?.enable !== false) {
+        const reservedPorts = new Set<number>([
+          actualMixedPort,
+          actualApiPort,
+          ...(typeof resolvedHttpPort === 'number' ? [resolvedHttpPort] : []),
+          ...(typeof resolvedSocksPort === 'number' ? [resolvedSocksPort] : []),
+        ]);
+        if (reservedPorts.has(resolvedDnsPort) || !(await isPortAvailable(resolvedDnsPort))) {
+          for (let candidate = 1054; candidate <= 1073; candidate++) {
+            if (!reservedPorts.has(candidate) && (await isPortAvailable(candidate))) {
+              console.warn(`[MihomoProcess] DNS 端口 1053 已被占用，已自动避让至 ${candidate}`);
+              resolvedDnsPort = candidate;
+              break;
+            }
+          }
+        }
+      }
+
+      const derivedPorts: DerivedPortsConfig = {
+        httpPort: resolvedHttpPort,
+        socksPort: resolvedSocksPort,
+        dnsListenPort: resolvedDnsPort,
+      };
+      this.activeDerivedPorts = derivedPorts;
+
       // 5.6 动态生成完整的 Mihomo 运行时配置 YAML (采用最终确认可用的端口)
       effectiveSettings = {
         ...effectiveSettings,
@@ -1178,6 +1235,7 @@ export class MihomoProcessManager {
         settings: effectiveSettings,
         apiSecret: this.apiSecret,
         selectedNodeName,
+        derivedPorts,
       });
 
       fs.writeFileSync(this.configPath, configYaml, 'utf8');
@@ -1282,14 +1340,19 @@ export class MihomoProcessManager {
         child.stdout?.on('data', (data) => {
           const text = data.toString();
           safeWriteLog(text);
-          this.parseAndPushStdout(text);
+          // 仅在 /logs 实时流尚未接管时由 stdout 收集启动日志，避免 Sidecar 模式每条日志重复推送两遍
+          if (!this.logStreamActive) {
+            this.parseAndPushStdout(text);
+          }
         });
 
         child.stderr?.on('data', (data) => {
           const text = data.toString();
           lastStderrOutput = (lastStderrOutput + text).slice(-4096);
           safeWriteLog(text);
-          this.parseAndPushStdout(text);
+          if (!this.logStreamActive) {
+            this.parseAndPushStdout(text);
+          }
         });
 
         child.on('error', (spawnErr) => {
@@ -1331,6 +1394,7 @@ export class MihomoProcessManager {
 
           this.process = null;
           this.processStartedAt = undefined;
+          this.detachRealtimeStreams();
           if (resolveCoreLifecycleState(this.currentStatus) !== 'starting') {
             this.setLifecycleState('stopped');
           }
@@ -1410,26 +1474,7 @@ export class MihomoProcessManager {
         tunActive: Boolean(effectiveSettings.tunMode),
       };
 
-      if (this.trafficStopFn) {
-        this.trafficStopFn();
-      }
-
-      this.trafficStopFn = this.apiClient.startTrafficStream(
-        (data) => {
-          const summary = storageManager.recordTraffic(data.up, data.down);
-          this.onTrafficCallback?.({
-            up: data.up,
-            down: data.down,
-            upTotal: summary.totalUp,
-            downTotal: summary.totalDown,
-            summary,
-          });
-        },
-        (err) => {
-          console.warn('[MihomoProcess] 流量流断开:', err.message);
-        }
-      );
-
+      this.attachTrafficStream();
       this.attachLogStream(settings.logLevel || 'info');
       this.pushLog('info', `Mihomo 代理核心已成功启动并就绪 (代理端口: ${actualMixedPort}, 控制端口: ${actualApiPort})`);
 
@@ -1504,19 +1549,12 @@ export class MihomoProcessManager {
       this.setLifecycleState('stopping');
     }
 
-    // 1. 停止流量监听与日志监听
-    if (this.trafficStopFn) {
-      this.trafficStopFn();
-      this.trafficStopFn = null;
-    }
+    // 1. 停止流量监听、日志监听及其自动重连定时器
+    this.detachRealtimeStreams();
     try {
       storageManager.flushTrafficHistory();
     } catch (_e) {
       void _e;
-    }
-    if (this.logStreamStopFn) {
-      this.logStreamStopFn();
-      this.logStreamStopFn = null;
     }
 
     const mixedPort = this.currentStatus.mixedPort || 7890;
@@ -1833,6 +1871,7 @@ export class MihomoProcessManager {
         settings: lockedSettings,
         apiSecret: this.apiSecret,
         selectedNodeName: options.selectedNodeName,
+        derivedPorts: this.activeDerivedPorts,
       });
 
       // 对比配置是否有实质改动
@@ -1879,9 +1918,10 @@ export class MihomoProcessManager {
       // 写入新配置
       fs.writeFileSync(this.configPath, newConfigYaml, 'utf8');
 
-      // 调用 RESTful API 热重载
+      // 调用 RESTful API 热重载，并同步重连流量流与日志流确保实时推送不断链
       console.log('[MihomoProcess] 正在执行无缝平滑热重载 (PUT /configs)...');
       await this.apiClient.reloadConfigs(this.configPath, true);
+      this.attachTrafficStream();
       this.attachLogStream(lockedSettings.logLevel || 'info');
       const wasTunActive = Boolean(this.currentStatus.tunActive);
       this.currentStatus.tunActive = Boolean(effectiveSettings.tunMode);
@@ -1998,14 +2038,87 @@ export class MihomoProcessManager {
     });
   }
 
-  private attachLogStream(logLevel: string = 'info'): void {
+  private detachRealtimeStreams(): void {
+    if (this.trafficReconnectTimer) {
+      clearTimeout(this.trafficReconnectTimer);
+      this.trafficReconnectTimer = null;
+    }
+    if (this.logReconnectTimer) {
+      clearTimeout(this.logReconnectTimer);
+      this.logReconnectTimer = null;
+    }
+    this.trafficRetryCount = 0;
+    this.logRetryCount = 0;
+    this.logStreamActive = false;
+
+    if (this.trafficStopFn) {
+      this.trafficStopFn();
+      this.trafficStopFn = null;
+    }
     if (this.logStreamStopFn) {
       this.logStreamStopFn();
       this.logStreamStopFn = null;
     }
+  }
+
+  private attachTrafficStream(): void {
+    if (this.trafficReconnectTimer) {
+      clearTimeout(this.trafficReconnectTimer);
+      this.trafficReconnectTimer = null;
+    }
+    if (this.trafficStopFn) {
+      this.trafficStopFn();
+      this.trafficStopFn = null;
+    }
+    this.trafficStopFn = this.apiClient.startTrafficStream(
+      (data) => {
+        this.trafficRetryCount = 0;
+        const summary = storageManager.recordTraffic(data.up, data.down);
+        this.onTrafficCallback?.({
+          up: data.up,
+          down: data.down,
+          upTotal: summary.totalUp,
+          downTotal: summary.totalDown,
+          summary,
+        });
+      },
+      (err) => {
+        console.warn('[MihomoProcess] 流量流断开:', err.message);
+        if (!this.currentStatus.running || this.isStopping) {
+          return;
+        }
+        const delayMs = Math.min(8000, 500 * Math.pow(2, this.trafficRetryCount));
+        this.trafficRetryCount = Math.min(this.trafficRetryCount + 1, 5);
+        if (this.trafficReconnectTimer) {
+          clearTimeout(this.trafficReconnectTimer);
+        }
+        this.trafficReconnectTimer = setTimeout(() => {
+          this.trafficReconnectTimer = null;
+          if (this.currentStatus.running && !this.isStopping) {
+            this.attachTrafficStream();
+          }
+        }, delayMs);
+        this.trafficReconnectTimer.unref?.();
+      }
+    );
+  }
+
+  private attachLogStream(logLevel: string = 'info'): void {
+    this.activeLogLevel = logLevel || 'info';
+    if (this.logReconnectTimer) {
+      clearTimeout(this.logReconnectTimer);
+      this.logReconnectTimer = null;
+    }
+    if (this.logStreamStopFn) {
+      this.logStreamStopFn();
+      this.logStreamStopFn = null;
+    }
+    this.logStreamActive = false;
     this.logStreamStopFn = this.apiClient.startLogStream(
-      logLevel || 'info',
+      this.activeLogLevel,
       (logData) => {
+        this.logRetryCount = 0;
+        this.logStreamActive = true;
         const rawType = (logData.type || 'info').toLowerCase();
         const level: 'debug' | 'info' | 'warn' | 'error' =
           rawType === 'error'
@@ -2018,7 +2131,23 @@ export class MihomoProcessManager {
         this.pushLog(level, logData.payload);
       },
       (err) => {
+        this.logStreamActive = false;
         console.warn('[MihomoProcess] 实时日志流断开:', err.message);
+        if (!this.currentStatus.running || this.isStopping) {
+          return;
+        }
+        const delayMs = Math.min(8000, 500 * Math.pow(2, this.logRetryCount));
+        this.logRetryCount = Math.min(this.logRetryCount + 1, 5);
+        if (this.logReconnectTimer) {
+          clearTimeout(this.logReconnectTimer);
+        }
+        this.logReconnectTimer = setTimeout(() => {
+          this.logReconnectTimer = null;
+          if (this.currentStatus.running && !this.isStopping) {
+            this.attachLogStream(this.activeLogLevel);
+          }
+        }, delayMs);
+        this.logReconnectTimer.unref?.();
       }
     );
   }
