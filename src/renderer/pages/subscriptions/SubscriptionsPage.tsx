@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { Card } from '../../components/common/Card';
 import { Button } from '../../components/common/Button';
 import { Switch } from '../../components/common/Switch';
@@ -6,7 +6,6 @@ import { Modal } from '../../components/common/Modal';
 import { showToast } from '../../components/common/Toast';
 import { confirmDialog } from '../../components/common/ConfirmDialog';
 import { useProfileStore } from '../../store/useProfileStore';
-import { smartParse } from '../../../services/importer/smart-importer';
 import {
   AlertTriangle,
   Check,
@@ -107,15 +106,43 @@ export const SubscriptionsPage: React.FC = () => {
   const [editInterval, setEditInterval] = useState<number>(0);
   const [isSavingEdit, setIsSavingEdit] = useState(false);
 
+  const previewTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const previewReqIdRef = useRef<number>(0);
+  const isMountedRef = useRef<boolean>(true);
+  const newSubNameRef = useRef<string>('');
+  newSubNameRef.current = newSubName;
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (previewTimerRef.current) {
+        clearTimeout(previewTimerRef.current);
+        previewTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const isLocalFilePathInput = (trimmed: string): boolean => {
+    if (/[\r\n]/.test(trimmed)) return false;
+    return /^[a-zA-Z]:\\|^\\\\/.test(trimmed) || /\.(?:ya?ml|json)$/i.test(trimmed);
+  };
+
   const handleUrlChange = (val: string) => {
     setNewSubUrl(val);
+    if (previewTimerRef.current) {
+      clearTimeout(previewTimerRef.current);
+      previewTimerRef.current = null;
+    }
+    const reqId = ++previewReqIdRef.current;
+
     const trimmed = val.trim();
     if (!trimmed) {
       setDetectedSummary(null);
       return;
     }
 
-    // 1. 远程 HTTP/HTTPS 订阅（排除多行节点列表与 http(s)://user:pass@host:port 单节点代理）
+    // 1. 远程 HTTP/HTTPS 订阅（同步即时识别，排除多行节点列表与 http(s)://user:pass@host:port 单节点代理）
     if (isRemoteSubscriptionInput(trimmed)) {
       let domain = '远程订阅';
       try {
@@ -130,54 +157,60 @@ export const SubscriptionsPage: React.FC = () => {
         count: 0,
         suggestion,
       });
-      if (!newSubName.trim()) {
+      if (!newSubNameRef.current.trim()) {
         setNewSubName(suggestion);
       }
       return;
     }
 
-    // 2. 单节点或多协议节点链接 / Base64 订阅包 / Clash YAML / Sing-box JSON 智能识别
-    try {
-      const res = smartParse(trimmed);
-      if (res.nodes.length > 0) {
-        const protocols = Array.from(new Set(res.nodes.map((n: any) => n.type.toUpperCase()))).join('/');
-        const autoName =
-          res.nodes.length === 1
-            ? res.nodes[0].name || `${protocols} 节点`
-            : `自定义节点集 (${res.nodes.length}个节点)`;
-        setDetectedSummary({
-          type: 'nodes',
-          count: res.nodes.length,
-          protocolText: protocols,
-          suggestion: autoName,
-        });
-        if (!newSubName.trim()) {
-          setNewSubName(autoName);
-        }
-        return;
-      }
-    } catch (_err) {
-      void _err;
-    }
-
-    // 3. 本地文件绝对路径
-    if (/^[a-zA-Z]:\\|^\\\\|\.ya?ml$|\.json$/i.test(trimmed)) {
+    // 2. 本地文件路径（同步即时识别，不走 IPC）
+    if (isLocalFilePathInput(trimmed)) {
       const fileName = trimmed.split(/[\\/]/).pop() || '本地配置';
       setDetectedSummary({
         type: 'file',
         count: 0,
         suggestion: fileName,
       });
-      if (!newSubName.trim()) {
+      if (!newSubNameRef.current.trim()) {
         setNewSubName(fileName);
       }
       return;
     }
 
-    setDetectedSummary({
-      type: 'unknown',
-      count: 0,
-    });
+    // 3. 单节点或多协议节点链接 / Base64 订阅包 / Clash YAML / Sing-box JSON：防抖 250ms 后交由主进程预览解析
+    previewTimerRef.current = setTimeout(async () => {
+      previewTimerRef.current = null;
+      try {
+        const res = await window.nexlinkAPI?.subscriptions?.previewParse?.(trimmed);
+        if (!isMountedRef.current || previewReqIdRef.current !== reqId) return;
+
+        if (res && res.count > 0) {
+          const protocols = res.protocols.join('/');
+          const autoName =
+            res.count === 1
+              ? res.firstNodeName || `${protocols || '自定义'} 节点`
+              : `自定义节点集 (${res.count}个节点)`;
+          setDetectedSummary({
+            type: 'nodes',
+            count: res.count,
+            protocolText: protocols || res.format,
+            suggestion: autoName,
+          });
+          if (!newSubNameRef.current.trim()) {
+            setNewSubName(autoName);
+          }
+          return;
+        }
+      } catch (_err) {
+        void _err;
+      }
+
+      if (!isMountedRef.current || previewReqIdRef.current !== reqId) return;
+      setDetectedSummary({
+        type: 'unknown',
+        count: 0,
+      });
+    }, 250);
   };
 
   const handlePasteFromClipboard = async () => {
@@ -224,6 +257,11 @@ export const SubscriptionsPage: React.FC = () => {
     const intervalToSave = isHttp ? newSubInterval : undefined;
 
     // 立即关闭弹窗并清空表单，避免阻塞等待远程订阅下载与核心热重载导致界面卡顿
+    if (previewTimerRef.current) {
+      clearTimeout(previewTimerRef.current);
+      previewTimerRef.current = null;
+    }
+    previewReqIdRef.current++;
     setNewSubName('');
     setNewSubUrl('');
     setNewSubInterval(DEFAULT_AUTO_UPDATE_MINUTES);
@@ -693,6 +731,11 @@ export const SubscriptionsPage: React.FC = () => {
       <Modal
         isOpen={isAddModalOpen}
         onClose={() => {
+          if (previewTimerRef.current) {
+            clearTimeout(previewTimerRef.current);
+            previewTimerRef.current = null;
+          }
+          previewReqIdRef.current++;
           setIsAddModalOpen(false);
           setNewSubInterval(DEFAULT_AUTO_UPDATE_MINUTES);
           setDetectedSummary(null);
@@ -704,6 +747,11 @@ export const SubscriptionsPage: React.FC = () => {
               variant="outline"
               size="md"
               onClick={() => {
+                if (previewTimerRef.current) {
+                  clearTimeout(previewTimerRef.current);
+                  previewTimerRef.current = null;
+                }
+                previewReqIdRef.current++;
                 setIsAddModalOpen(false);
                 setNewSubInterval(DEFAULT_AUTO_UPDATE_MINUTES);
                 setDetectedSummary(null);

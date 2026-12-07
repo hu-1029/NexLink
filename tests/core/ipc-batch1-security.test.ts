@@ -4,6 +4,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import {
+  previewParseSubscriptionContent,
   registerIpcHandlers,
   resolveCoreLifecyclePayload,
   sanitizeAndValidateSubAddPayload,
@@ -336,5 +337,46 @@ describe('Batch 1 IPC 边界与本地订阅沙箱安全防回归测试', () => {
       if (prevBaseDir) storageManager.initialize(prevBaseDir);
       fs.rmSync(baseDir, { recursive: true, force: true });
     }
+  });
+
+  it('5. previewParseSubscriptionContent & SUB_PREVIEW_PARSE: 正确返回轻量摘要并拦截非字符串及超长载荷', async () => {
+    assert.throws(() => previewParseSubscriptionContent(null), /必须为字符串/);
+    assert.throws(() => previewParseSubscriptionContent(123), /必须为字符串/);
+    assert.throws(() => previewParseSubscriptionContent('a'.repeat(10 * 1024 * 1024 + 1)), /10MB/);
+
+    const emptyRes = previewParseSubscriptionContent('   ');
+    assert.deepStrictEqual(emptyRes, { format: 'unknown', count: 0, protocols: [] });
+
+    const yamlPreview = previewParseSubscriptionContent(
+      'proxies:\n  - name: HK-01\n    type: vless\n    server: 1.1.1.1\n    port: 443\n    uuid: 11111111-2222-3333-4444-555555555555\n'
+    );
+    assert.strictEqual(yamlPreview.format, 'clash-yaml');
+    assert.strictEqual(yamlPreview.count, 1);
+    assert.deepStrictEqual(yamlPreview.protocols, ['VLESS']);
+    assert.strictEqual(yamlPreview.firstNodeName, 'HK-01');
+    assert.strictEqual('nodes' in yamlPreview, false, '预览结果不得跨 IPC 传输完整 nodes 数组');
+
+    const handlers = new Map<string, (event: any, ...args: any[]) => any>();
+    const mockIpcMain = {
+      removeHandler: (channel: string) => {
+        handlers.delete(channel);
+      },
+      handle: (channel: string, listener: (event: any, ...args: any[]) => any) => {
+        handlers.set(channel, listener);
+      },
+    };
+    const mockWindow = {
+      isDestroyed: () => true,
+      webContents: { send: () => {} },
+    } as any;
+    registerIpcHandlers(mockWindow, { ipcMainInstance: mockIpcMain });
+    const previewHandler = handlers.get(IPC_CHANNELS.SUB_PREVIEW_PARSE);
+    assert.ok(previewHandler);
+    const uriRes = await previewHandler(
+      {},
+      'vless://11111111-2222-3333-4444-555555555555@1.1.1.1:443#Node-One'
+    );
+    assert.strictEqual(uriRes.count, 1);
+    assert.strictEqual(uriRes.firstNodeName, 'Node-One');
   });
 });

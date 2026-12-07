@@ -154,6 +154,12 @@ export const nexlinkAPI = {
     }): Promise<ProfileItem> => ipcRenderer.invoke(IPC_CHANNELS.SUB_EDIT, payload),
     delete: (id: string): Promise<boolean> => ipcRenderer.invoke(IPC_CHANNELS.SUB_DELETE, id),
     toggle: (id: string): Promise<boolean> => ipcRenderer.invoke(IPC_CHANNELS.SUB_TOGGLE, id),
+    previewParse: (content: string): Promise<{
+      format: string;
+      count: number;
+      protocols: string[];
+      firstNodeName?: string;
+    }> => ipcRenderer.invoke(IPC_CHANNELS.SUB_PREVIEW_PARSE, content),
   },
 
   // 持久化存储接口

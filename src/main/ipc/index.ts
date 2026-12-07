@@ -21,6 +21,7 @@ import { storageManager, type AppPersistedState } from '../storage/store';
 import { subscriptionManager } from '../subscription/manager';
 import { resolveSafeLocalProfilePath } from '../subscription/fetcher';
 import { buildMihomoConfig } from '../core/config-builder';
+import { smartParse } from '../../services/importer/smart-importer';
 import { isValidPort } from '../../services/node/node-utils';
 import { NetworkTester } from '../services/network-tester';
 import { nodeSpeedTester } from '../services/speed-tester';
@@ -327,6 +328,45 @@ export function sanitizeAndValidateSubEditPayload(
     name,
     ...(validatedUrl !== undefined ? { url: validatedUrl } : {}),
     ...(validatedInterval !== undefined ? { autoUpdateInterval: validatedInterval } : {}),
+  };
+}
+
+const MAX_SUB_PREVIEW_BYTES = 10 * 1024 * 1024;
+
+export interface SubscriptionPreviewSummary {
+  format: string;
+  count: number;
+  protocols: string[];
+  firstNodeName?: string;
+}
+
+/**
+ * 校验并预览解析用户粘贴的订阅配置文本（仅返回轻量摘要，限制 10MB 防止超大载荷阻塞）
+ */
+export function previewParseSubscriptionContent(content: unknown): SubscriptionPreviewSummary {
+  if (typeof content !== 'string') {
+    throw new Error('订阅预览内容必须为字符串');
+  }
+  if (Buffer.byteLength(content, 'utf8') > MAX_SUB_PREVIEW_BYTES) {
+    throw new Error('订阅预览内容超过 10MB 安全上限');
+  }
+  const trimmed = content.trim();
+  if (!trimmed) {
+    return { format: 'unknown', count: 0, protocols: [] };
+  }
+  const res = smartParse(trimmed);
+  const protocols = Array.from(
+    new Set(
+      res.nodes
+        .map((n) => String(n.type || '').trim().toUpperCase())
+        .filter(Boolean)
+    )
+  );
+  return {
+    format: res.format,
+    count: res.nodes.length,
+    protocols,
+    firstNodeName: res.nodes[0]?.name || undefined,
   };
 }
 
@@ -672,6 +712,13 @@ export function registerIpcHandlers(
     await subscriptionManager.toggleSubscription(id);
     return true;
   });
+
+  ipcMain.handle(
+    IPC_CHANNELS.SUB_PREVIEW_PARSE,
+    (_, content: unknown): SubscriptionPreviewSummary => {
+      return previewParseSubscriptionContent(content);
+    }
+  );
 
   // 持久化数据接口
   ipcMain.handle(IPC_CHANNELS.DATA_LOAD_ALL, () => {
