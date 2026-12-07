@@ -223,4 +223,72 @@ describe('智能优选与订阅作用域故障转移测试 (auto-select)', () =>
       });
     }
   });
+
+  it('7. P0-5：testAllDelays 并发测速池提速且测速期间节点列表增删不被旧快照覆写', async () => {
+    const prevWindow = (globalThis as any).window;
+    const prevNodes = useProxyStore.getState().nodes;
+    const prevMethod = useProxyStore.getState().delayTestMethod;
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+
+    try {
+      (globalThis as any).window = {
+        nexlinkAPI: {
+          core: {
+            getStatus: async () => ({ running: false }),
+            testNodeDelay: async (node: { name: string }) => {
+              inFlight++;
+              maxInFlight = Math.max(maxInFlight, inFlight);
+              // 模拟在首个节点探测期间用户删除 n2 并新增 n_added
+              if (node.name === 'node-n1') {
+                useProxyStore.setState((s) => ({
+                  nodes: [
+                    ...s.nodes.filter((n) => n.id !== 'n2'),
+                    makeNode('n_added', 's1'),
+                  ],
+                }));
+              }
+              await new Promise((r) => setTimeout(r, 25));
+              inFlight--;
+              return 88;
+            },
+          },
+          storage: {
+            saveNodes: async () => {},
+          },
+        },
+      };
+
+      const initialNodes = Array.from({ length: 12 }, (_, idx) => makeNode(`n${idx + 1}`, 's1'));
+      useProxyStore.setState({
+        nodes: initialNodes,
+        delayTestMethod: 'TCP',
+        isTestingSpeed: false,
+      });
+
+      const t0 = performance.now();
+      await useProxyStore.getState().testAllDelays(false);
+      const elapsedMs = performance.now() - t0;
+
+      assert.ok(maxInFlight >= 2 && maxInFlight <= 8, `期望受控并发数在 2..8，实际 maxInFlight=${maxInFlight}`);
+      assert.ok(elapsedMs < 2000, `12 节点并发延迟测速不应像旧串行实现那样超过 2s（实际 ${elapsedMs.toFixed(1)}ms）`);
+
+      const finalIds = useProxyStore.getState().nodes.map((n) => n.id);
+      assert.strictEqual(finalIds.includes('n2'), false, '测速期间被删除的节点不得被旧快照复活');
+      assert.strictEqual(finalIds.includes('n_added'), true, '测速期间新增的节点不得被旧快照丢弃');
+      assert.strictEqual(
+        useProxyStore.getState().nodes.find((n) => n.id === 'n1')?.delay,
+        88
+      );
+    } finally {
+      (globalThis as any).window = prevWindow;
+      useProxyStore.setState({
+        nodes: prevNodes,
+        delayTestMethod: prevMethod,
+        isTestingSpeed: false,
+        testingNodeIds: [],
+      });
+    }
+  });
 });

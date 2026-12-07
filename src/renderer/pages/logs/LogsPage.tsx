@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { Card } from '../../components/common/Card';
 import { Button } from '../../components/common/Button';
+import { useVirtualList } from '../../hooks/useVirtualList';
 import {
   Pause,
   Play,
@@ -52,8 +53,10 @@ export const LogsPage: React.FC<LogsPageProps> = ({ logLevel, onOpenSettings }) 
   const [autoScroll, setAutoScroll] = useState<boolean>(true);
 
   const containerRef = useRef<HTMLDivElement>(null);
+  const listWrapperRef = useRef<HTMLDivElement>(null);
   const isPausedRef = useRef<boolean>(false);
   const autoScrollRef = useRef<boolean>(true);
+  const isProgrammaticScrollRef = useRef<boolean>(false);
   const logBufferRef = useRef<LogItem[]>([]);
   const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const clearedBeforeInitRef = useRef<boolean>(false);
@@ -137,13 +140,6 @@ export const LogsPage: React.FC<LogsPageProps> = ({ logLevel, onOpenSettings }) 
     };
   }, []);
 
-  // 3. 自动滚动到底部
-  useEffect(() => {
-    if (autoScroll && !isPaused && containerRef.current) {
-      containerRef.current.scrollTop = containerRef.current.scrollHeight;
-    }
-  }, [logs, autoScroll, isPaused]);
-
   // 暂停 / 恢复切换
   const handleTogglePause = () => {
     const nextPaused = !isPaused;
@@ -211,6 +207,57 @@ export const LogsPage: React.FC<LogsPageProps> = ({ logLevel, onOpenSettings }) 
     });
     return { filteredLogs: matched, regexError: nextRegexError };
   }, [logs, selectedLevel, filterText, caseSensitive, useRegex]);
+
+  // 虚拟列表：1000 条日志时 DOM 节点数稳定在可视区 + 上下缓冲范围内（约 20~30 条）
+  const {
+    startIndex: logStartIndex,
+    endIndex: logEndIndex,
+    paddingTop: logPaddingTop,
+    paddingBottom: logPaddingBottom,
+    recalculate: recalculateLogList,
+  } = useVirtualList({
+    count: filteredLogs.length,
+    itemHeight: 68,
+    overscan: 6,
+    containerRef: listWrapperRef,
+    scrollContainerRef: containerRef,
+  });
+
+  const visibleLogs = useMemo(() => {
+    if (logEndIndex < 0) return [];
+    return filteredLogs.slice(logStartIndex, logEndIndex + 1);
+  }, [filteredLogs, logStartIndex, logEndIndex]);
+
+  // 3. 自动滚动到底部（手动上滚时暂停自动滚动）
+  const handleContainerScroll = () => {
+    if (isProgrammaticScrollRef.current) return;
+    const el = containerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom > 40 && autoScrollRef.current) {
+      autoScrollRef.current = false;
+      setAutoScroll(false);
+    } else if (distanceFromBottom <= 8 && !autoScrollRef.current) {
+      autoScrollRef.current = true;
+      setAutoScroll(true);
+    }
+  };
+
+  useEffect(() => {
+    if (autoScroll && !isPaused && containerRef.current) {
+      const el = containerRef.current;
+      isProgrammaticScrollRef.current = true;
+      el.scrollTop = el.scrollHeight;
+      recalculateLogList();
+      const raf = window.requestAnimationFrame(() => {
+        isProgrammaticScrollRef.current = false;
+      });
+      return () => {
+        window.cancelAnimationFrame(raf);
+        isProgrammaticScrollRef.current = false;
+      };
+    }
+  }, [filteredLogs, autoScroll, isPaused, recalculateLogList]);
 
   // 日志徽章样式映射 (严格对齐 Clash Verge Rev)
   const getLevelBadgeClass = (level: string) => {
@@ -356,7 +403,8 @@ export const LogsPage: React.FC<LogsPageProps> = ({ logLevel, onOpenSettings }) 
       <Card className="flex-1 p-0 bg-white dark:bg-[#13161f] shadow-sm border border-slate-200/80 dark:border-white/5 flex flex-col overflow-hidden">
         <div
           ref={containerRef}
-          className="flex-1 overflow-y-auto p-4 space-y-3 font-mono text-[12.5px] leading-relaxed select-text"
+          onScroll={handleContainerScroll}
+          className="flex-1 overflow-y-auto p-4 font-mono text-[12.5px] leading-relaxed select-text"
         >
           {filteredLogs.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center text-slate-400 py-16 gap-2">
@@ -367,24 +415,30 @@ export const LogsPage: React.FC<LogsPageProps> = ({ logLevel, onOpenSettings }) 
               </span>
             </div>
           ) : (
-            filteredLogs.map((log) => (
-              <div
-                key={log.id}
-                className="pb-2.5 border-b border-slate-100 dark:border-white/[0.04] last:border-0 hover:bg-slate-50/50 dark:hover:bg-white/[0.02] px-1.5 py-1 rounded-lg transition-colors"
-              >
-                {/* 顶部时间与等级 */}
-                <div className="flex items-center gap-2 text-[11px] mb-1">
-                  <span className="text-slate-400 tabular-nums">{log.time}</span>
-                  <span className={getLevelBadgeClass(log.level)}>
-                    {log.level.toUpperCase()}
-                  </span>
+            <div
+              ref={listWrapperRef}
+              style={{ paddingTop: logPaddingTop, paddingBottom: logPaddingBottom }}
+              className="space-y-3"
+            >
+              {visibleLogs.map((log) => (
+                <div
+                  key={log.id}
+                  className="pb-2.5 border-b border-slate-100 dark:border-white/[0.04] last:border-0 hover:bg-slate-50/50 dark:hover:bg-white/[0.02] px-1.5 py-1 rounded-lg transition-colors"
+                >
+                  {/* 顶部时间与等级 */}
+                  <div className="flex items-center gap-2 text-[11px] mb-1">
+                    <span className="text-slate-400 tabular-nums">{log.time}</span>
+                    <span className={getLevelBadgeClass(log.level)}>
+                      {log.level.toUpperCase()}
+                    </span>
+                  </div>
+                  {/* 日志明细内容 */}
+                  <div className="text-slate-800 dark:text-slate-200 break-all whitespace-pre-wrap font-sans text-xs">
+                    {log.message}
+                  </div>
                 </div>
-                {/* 日志明细内容 */}
-                <div className="text-slate-800 dark:text-slate-200 break-all whitespace-pre-wrap font-sans text-xs">
-                  {log.message}
-                </div>
-              </div>
-            ))
+              ))}
+            </div>
           )}
         </div>
 

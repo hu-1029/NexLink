@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { Button } from '../../components/common/Button';
 import { Badge } from '../../components/common/Badge';
 import { CountryFlag } from '../../components/common/CountryFlag';
@@ -7,6 +8,7 @@ import { showToast } from '../../components/common/Toast';
 import { confirmDialog } from '../../components/common/ConfirmDialog';
 import { useProxyStore } from '../../store/useProxyStore';
 import { useProfileStore } from '../../store/useProfileStore';
+import { useVirtualList } from '../../hooks/useVirtualList';
 import { getLatencyColor } from '../../styles/theme';
 import { getNodeCountry } from '../../../services/parser/country';
 import {
@@ -15,7 +17,6 @@ import {
 } from '../../../services/node/auto-select';
 import {
   AlertCircle,
-  ArrowDown,
   ArrowRight,
   Check,
   Edit3,
@@ -23,7 +24,6 @@ import {
   Gauge,
   Grid,
   HelpCircle,
-  Info,
   Layers,
   Link2,
   List,
@@ -37,61 +37,14 @@ import {
   X,
 } from 'lucide-react';
 import type { ProxyChain, ProxyNode } from '../../../shared/types';
+import {
+  formatDownloadSpeedText,
+  NodeGridCard,
+  NodeListRow,
+  SpeedPill,
+} from './NodeCards';
 
-export function formatDownloadSpeedText(bps?: number): string {
-  if (typeof bps !== 'number') return '测速';
-  if (bps < 0) return '超时';
-  if (bps >= 1024 * 1024) return `${(bps / (1024 * 1024)).toFixed(1)} MB/s`;
-  if (bps >= 1024) return `${Math.round(bps / 1024)} KB/s`;
-  return `${Math.round(bps)} B/s`;
-}
-
-function getSpeedPillStyle(bps?: number): string {
-  if (typeof bps !== 'number') {
-    return 'bg-slate-100 text-slate-600 border-slate-200 dark:bg-white/10 dark:text-slate-300 dark:border-white/10';
-  }
-  if (bps < 0) {
-    return 'bg-rose-50 text-rose-600 border-rose-200 dark:bg-rose-500/15 dark:text-rose-400 dark:border-rose-500/30';
-  }
-  if (bps >= 5 * 1024 * 1024) {
-    return 'bg-emerald-50 text-emerald-600 border-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-400 dark:border-emerald-500/30';
-  }
-  if (bps >= 1024 * 1024) {
-    return 'bg-blue-50 text-blue-600 border-blue-200 dark:bg-blue-500/15 dark:text-blue-400 dark:border-blue-500/30';
-  }
-  return 'bg-amber-50 text-amber-600 border-amber-200 dark:bg-amber-500/15 dark:text-amber-400 dark:border-amber-500/30';
-}
-
-interface SpeedPillProps {
-  downloadSpeed?: number;
-  isTesting: boolean;
-  onClick: (e: React.MouseEvent) => void;
-  title?: string;
-}
-
-const SpeedPill: React.FC<SpeedPillProps> = ({ downloadSpeed, isTesting, onClick, title }) => {
-  if (isTesting) {
-    return (
-      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400 border border-blue-200/60 dark:border-blue-500/30 whitespace-nowrap shrink-0 select-none">
-        <ArrowDown className="w-3 h-3 animate-bounce" />
-        <span className="text-[10px]">测速中...</span>
-      </span>
-    );
-  }
-
-  return (
-    <span
-      onClick={onClick}
-      title={title || '点击测试此节点真实下载速度'}
-      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold tabular-nums border cursor-pointer hover:opacity-80 transition-opacity whitespace-nowrap shrink-0 ${getSpeedPillStyle(
-        downloadSpeed
-      )}`}
-    >
-      <ArrowDown className="w-3 h-3 shrink-0" />
-      <span>{formatDownloadSpeedText(downloadSpeed)}</span>
-    </span>
-  );
-};
+export { formatDownloadSpeedText };
 
 export const NodesPage: React.FC = () => {
   const {
@@ -132,9 +85,54 @@ export const NodesPage: React.FC = () => {
     setSubscriptionFilter,
     isAutoTesting,
     runAutoSelectCheck,
-  } = useProxyStore();
+  } = useProxyStore(
+    useShallow((s) => ({
+      nodes: s.nodes,
+      groups: s.groups,
+      selectedGroupId: s.selectedGroupId,
+      setSelectedGroupId: s.setSelectedGroupId,
+      activeNodeId: s.activeNodeId,
+      setActiveNodeId: s.setActiveNodeId,
+      testAllDelays: s.testAllDelays,
+      testSingleNodeDelay: s.testSingleNodeDelay,
+      testSingleNodeSpeed: s.testSingleNodeSpeed,
+      testAllSpeeds: s.testAllSpeeds,
+      delayTestMethod: s.delayTestMethod,
+      setDelayTestMethod: s.setDelayTestMethod,
+      isTestingSpeed: s.isTestingSpeed,
+      testingNodeIds: s.testingNodeIds,
+      isTestingDownloadSpeed: s.isTestingDownloadSpeed,
+      testingSpeedNodeIds: s.testingSpeedNodeIds,
+      testSpeedMessage: s.testSpeedMessage,
+      clearTestMessage: s.clearTestMessage,
+      clearAllNodes: s.clearAllNodes,
+      deleteNode: s.deleteNode,
+      chains: s.chains,
+      chainDelays: s.chainDelays,
+      testingChainIds: s.testingChainIds,
+      activeChainId: s.activeChainId,
+      addChain: s.addChain,
+      updateChain: s.updateChain,
+      deleteChain: s.deleteChain,
+      toggleChain: s.toggleChain,
+      setActiveChain: s.setActiveChain,
+      testChainDelay: s.testChainDelay,
+      activeOutboundMode: s.activeOutboundMode,
+      selectedOutboundName: s.selectedOutboundName,
+      setActiveOutboundMode: s.setActiveOutboundMode,
+      subscriptionFilter: s.subscriptionFilter,
+      setSubscriptionFilter: s.setSubscriptionFilter,
+      isAutoTesting: s.isAutoTesting,
+      runAutoSelectCheck: s.runAutoSelectCheck,
+    }))
+  );
 
-  const { subscriptions, activeSubscriptionId } = useProfileStore();
+  const { subscriptions, activeSubscriptionId } = useProfileStore(
+    useShallow((s) => ({
+      subscriptions: s.subscriptions,
+      activeSubscriptionId: s.activeSubscriptionId,
+    }))
+  );
 
   const selectedSubId = subscriptionFilter;
   const setSelectedSubId = setSubscriptionFilter;
@@ -153,11 +151,17 @@ export const NodesPage: React.FC = () => {
   const [chainExitId, setChainExitId] = useState('');
   const [chainEnabled, setChainEnabled] = useState(true);
 
+  const testingNodeIdSet = useMemo(() => new Set(testingNodeIds), [testingNodeIds]);
+  const testingSpeedIdSet = useMemo(() => new Set(testingSpeedNodeIds), [testingSpeedNodeIds]);
+
   // 策略卡片激活态判断
   const isAutoSelected = activeOutboundMode === 'auto' || selectedOutboundName === '⚡ 自动选择';
 
   // 严格对齐当前「所属订阅」作用域的优选候选池与当前实际优选节点
-  const autoScopedCandidates = getScopedAutoCandidates(nodes, subscriptions, selectedSubId);
+  const autoScopedCandidates = useMemo(
+    () => getScopedAutoCandidates(nodes, subscriptions, selectedSubId),
+    [nodes, subscriptions, selectedSubId]
+  );
   const scopedBestNode =
     evaluateAutoSelectCandidate({ candidates: autoScopedCandidates }).targetNode ||
     autoScopedCandidates[0];
@@ -258,132 +262,183 @@ export const NodesPage: React.FC = () => {
     }
   };
 
-  // 关联已启用的订阅源
-  const enabledSubIds = new Set(
-    subscriptions.filter((s) => s.enabled !== false).map((s) => s.id)
+  // 关联已启用的订阅源（O(N) 一次聚合统计每个订阅节点数与全部已启用总数）
+  const enabledSubIds = useMemo(
+    () => new Set(subscriptions.filter((s) => s.enabled !== false).map((s) => s.id)),
+    [subscriptions]
   );
-  const enabledNodeCount = nodes.filter(
-    (node) => !node.subscriptionId || enabledSubIds.has(node.subscriptionId)
-  ).length;
 
-  // 过滤与搜索
-  const filteredNodes = nodes.filter((node) => {
-    // 订阅归属过滤
-    if (selectedSubId !== 'all') {
-      if (node.subscriptionId !== selectedSubId) return false;
-    } else if (node.subscriptionId && !enabledSubIds.has(node.subscriptionId)) {
-      // 订阅若被关闭，默认在聚合列表中隐藏
-      return false;
-    }
-
-    const matchesSearch =
-      node.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      node.server.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      node.country?.toLowerCase().includes(searchQuery.toLowerCase());
-    const nodeType = (node.type || '').toLowerCase();
-    const filter = protocolFilter.toLowerCase();
-    let matchesProtocol = filter === 'all';
-    if (!matchesProtocol) {
-      if (nodeType === filter) {
-        matchesProtocol = true;
-      } else if (filter === 'hysteria2' && nodeType === 'hy2') {
-        matchesProtocol = true;
-      } else if (filter === 'hysteria' && nodeType === 'hy') {
-        matchesProtocol = true;
-      } else if (filter === 'tuic' && (nodeType === 'tuic5' || nodeType === 'tuic-v5')) {
-        matchesProtocol = true;
-      } else if (filter === 'ss' && nodeType === 'shadowsocks') {
-        matchesProtocol = true;
-      } else if (filter === 'ssr' && nodeType === 'shadowsocksr') {
-        matchesProtocol = true;
-      } else if (filter === 'wireguard' && nodeType === 'wg') {
-        matchesProtocol = true;
-      } else if (filter === 'mieru' && nodeType === 'mierus') {
-        matchesProtocol = true;
-      } else if (filter === 'http' && nodeType === 'https') {
-        matchesProtocol = true;
-      } else if (filter === 'socks5' && (nodeType === 'socks' || nodeType === 'socks4' || nodeType === 'socks5+tls')) {
-        matchesProtocol = true;
+  const { subNodeCountMap, enabledNodeCount } = useMemo(() => {
+    const map = new Map<string, number>();
+    let enabled = 0;
+    for (const node of nodes) {
+      if (node.subscriptionId) {
+        map.set(node.subscriptionId, (map.get(node.subscriptionId) || 0) + 1);
+      }
+      if (!node.subscriptionId || enabledSubIds.has(node.subscriptionId)) {
+        enabled++;
       }
     }
-    return matchesSearch && matchesProtocol;
-  });
+    return { subNodeCountMap: map, enabledNodeCount: enabled };
+  }, [nodes, enabledSubIds]);
+
+  // 过滤与搜索
+  const filteredNodes = useMemo(() => {
+    const query = searchQuery.toLowerCase();
+    const filter = protocolFilter.toLowerCase();
+
+    return nodes.filter((node) => {
+      // 订阅归属过滤
+      if (selectedSubId !== 'all') {
+        if (node.subscriptionId !== selectedSubId) return false;
+      } else if (node.subscriptionId && !enabledSubIds.has(node.subscriptionId)) {
+        // 订阅若被关闭，默认在聚合列表中隐藏
+        return false;
+      }
+
+      const matchesSearch =
+        !query ||
+        node.name.toLowerCase().includes(query) ||
+        node.server.toLowerCase().includes(query) ||
+        (node.country?.toLowerCase().includes(query) ?? false);
+      if (!matchesSearch) return false;
+
+      if (filter === 'all') return true;
+      const nodeType = (node.type || '').toLowerCase();
+      if (nodeType === filter) return true;
+      if (filter === 'hysteria2' && nodeType === 'hy2') return true;
+      if (filter === 'hysteria' && nodeType === 'hy') return true;
+      if (filter === 'tuic' && (nodeType === 'tuic5' || nodeType === 'tuic-v5')) return true;
+      if (filter === 'ss' && nodeType === 'shadowsocks') return true;
+      if (filter === 'ssr' && nodeType === 'shadowsocksr') return true;
+      if (filter === 'wireguard' && nodeType === 'wg') return true;
+      if (filter === 'mieru' && nodeType === 'mierus') return true;
+      if (filter === 'http' && nodeType === 'https') return true;
+      if (filter === 'socks5' && (nodeType === 'socks' || nodeType === 'socks4' || nodeType === 'socks5+tls')) {
+        return true;
+      }
+      return false;
+    });
+  }, [nodes, selectedSubId, enabledSubIds, searchQuery, protocolFilter]);
 
   // 排序节点（仅对普通节点生效，智能优选卡片始终固定置顶第1位）
-  const sortedNodes = [...filteredNodes].sort((a, b) => {
-    if (sortBy === 'delay-asc') {
-      const aValid = typeof a.delay === 'number' && a.delay > 0;
-      const bValid = typeof b.delay === 'number' && b.delay > 0;
-      if (aValid && bValid) return (a.delay || 0) - (b.delay || 0);
-      if (aValid && !bValid) return -1;
-      if (!aValid && bValid) return 1;
+  const sortedNodes = useMemo(() => {
+    if (sortBy === 'default') return filteredNodes;
+    return [...filteredNodes].sort((a, b) => {
+      if (sortBy === 'delay-asc') {
+        const aValid = typeof a.delay === 'number' && a.delay > 0;
+        const bValid = typeof b.delay === 'number' && b.delay > 0;
+        if (aValid && bValid) return (a.delay || 0) - (b.delay || 0);
+        if (aValid && !bValid) return -1;
+        if (!aValid && bValid) return 1;
+        return 0;
+      }
+      if (sortBy === 'delay-desc') {
+        const aValid = typeof a.delay === 'number' && a.delay > 0;
+        const bValid = typeof b.delay === 'number' && b.delay > 0;
+        if (aValid && bValid) return (b.delay || 0) - (a.delay || 0);
+        if (aValid && !bValid) return -1;
+        if (!aValid && bValid) return 1;
+        return 0;
+      }
+      if (sortBy === 'name-asc') {
+        return a.name.localeCompare(b.name, 'zh-CN', { numeric: true, sensitivity: 'base' });
+      }
       return 0;
-    }
-    if (sortBy === 'delay-desc') {
-      const aValid = typeof a.delay === 'number' && a.delay > 0;
-      const bValid = typeof b.delay === 'number' && b.delay > 0;
-      if (aValid && bValid) return (b.delay || 0) - (a.delay || 0);
-      if (aValid && !bValid) return -1;
-      if (!aValid && bValid) return 1;
-      return 0;
-    }
-    if (sortBy === 'name-asc') {
-      return a.name.localeCompare(b.name, 'zh-CN', { numeric: true, sensitivity: 'base' });
-    }
-    return 0;
+    });
+  }, [filteredNodes, sortBy]);
+
+  // 响应式网格列数与虚拟滚动（网格按行分组、列表逐行虚拟化）
+  const [gridCols, setGridCols] = useState<number>(() => {
+    if (typeof window === 'undefined') return 3;
+    if (window.innerWidth >= 1024) return 3;
+    if (window.innerWidth >= 768) return 2;
+    return 1;
   });
 
-  const renderNodeActions = (node: (typeof sortedNodes)[number], isNodeTesting: boolean) => {
-    const isNodeSpeedTesting = testingSpeedNodeIds.includes(node.id);
-    const isBusy = isNodeTesting || isNodeSpeedTesting;
-    return (
-      <div
-        className={`flex items-center justify-end gap-0.5 shrink-0 transition-opacity ${
-          isBusy ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
-        }`}
-      >
-        <button
-          onClick={(e) => {
-            e.stopPropagation();
-            void testSingleNodeSpeed(node.id);
-          }}
-          disabled={isBusy || isTestingDownloadSpeed}
-          className="p-1 rounded-lg text-slate-400 hover:text-blue-600 hover:bg-slate-100 dark:hover:bg-white/10 disabled:opacity-40 transition-colors"
-          title={`测试此节点延迟 (${delayTestMethod}) 与下载速度`}
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${isBusy ? 'animate-spin text-blue-500' : ''}`} />
-        </button>
-      <button
-        onClick={(e) => {
-          e.stopPropagation();
-          setInspectNode(node);
-        }}
-        className="p-1 rounded-lg text-slate-400 hover:text-blue-600 hover:bg-slate-100 dark:hover:bg-white/10 transition-colors"
-        title="查看参数"
-      >
-        <Info className="w-3.5 h-3.5" />
-      </button>
-      <button
-        onClick={async (e) => {
-          e.stopPropagation();
-          const ok = await confirmDialog({
-            title: '移除节点',
-            message: `确定要移除节点 "${node.name}" 吗？`,
-            confirmText: '移除',
-            danger: true,
-          });
-          if (ok) {
-            deleteNode(node.id);
-          }
-        }}
-        className="p-1 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-500/10 transition-colors"
-        title="删除节点"
-      >
-        <Trash2 className="w-3.5 h-3.5" />
-      </button>
-    </div>
-    );
-  };
+  useEffect(() => {
+    const handleResize = () => {
+      const next = window.innerWidth >= 1024 ? 3 : window.innerWidth >= 768 ? 2 : 1;
+      setGridCols((prev) => (prev === next ? prev : next));
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
+
+  const gridContainerRef = useRef<HTMLDivElement>(null);
+  const listContainerRef = useRef<HTMLDivElement>(null);
+
+  const autoCardOffset = shouldShowAutoCard ? 1 : 0;
+  const gridTotalCount = autoCardOffset + sortedNodes.length;
+
+  const gridVirtual = useVirtualList({
+    count: viewMode === 'grid' && selectedGroupId !== 'chain' ? gridTotalCount : 0,
+    itemHeight: 162,
+    overscan: 4,
+    containerRef: gridContainerRef,
+    lanes: gridCols,
+  });
+
+  const listVirtual = useVirtualList({
+    count: viewMode === 'list' && selectedGroupId !== 'chain' ? sortedNodes.length : 0,
+    itemHeight: 62,
+    overscan: 6,
+    containerRef: listContainerRef,
+  });
+
+  const showVirtualAutoCard = shouldShowAutoCard && gridVirtual.startIndex === 0 && gridVirtual.endIndex >= 0;
+  const visibleGridNodes = useMemo(() => {
+    if (gridVirtual.endIndex < 0) return [];
+    const nodeStart = Math.max(0, gridVirtual.startIndex - autoCardOffset);
+    const nodeEnd = Math.max(-1, gridVirtual.endIndex - autoCardOffset);
+    if (nodeEnd < nodeStart) return [];
+    return sortedNodes.slice(nodeStart, nodeEnd + 1);
+  }, [sortedNodes, gridVirtual.startIndex, gridVirtual.endIndex, autoCardOffset]);
+
+  const visibleListNodes = useMemo(() => {
+    if (listVirtual.endIndex < 0) return [];
+    return sortedNodes.slice(listVirtual.startIndex, listVirtual.endIndex + 1);
+  }, [sortedNodes, listVirtual.startIndex, listVirtual.endIndex]);
+
+  const handleSelectNode = useCallback(
+    (nodeId: string) => {
+      setActiveNodeId(nodeId);
+    },
+    [setActiveNodeId]
+  );
+
+  const handleInspectNode = useCallback((node: ProxyNode) => {
+    setInspectNode(node);
+  }, []);
+
+  const handleTestSingleDelay = useCallback(
+    (nodeId: string) => {
+      void testSingleNodeDelay(nodeId);
+    },
+    [testSingleNodeDelay]
+  );
+
+  const handleTestSingleSpeed = useCallback(
+    (nodeId: string) => {
+      void testSingleNodeSpeed(nodeId);
+    },
+    [testSingleNodeSpeed]
+  );
+
+  const handleDeleteNodeWithConfirm = useCallback(
+    async (node: ProxyNode) => {
+      const ok = await confirmDialog({
+        title: '移除节点',
+        message: `确定要移除节点 "${node.name}" 吗？`,
+        confirmText: '移除',
+        danger: true,
+      });
+      if (ok) {
+        deleteNode(node.id);
+      }
+    },
+    [deleteNode]
+  );
 
   return (
     <div className="flex flex-col gap-4 max-w-7xl mx-auto animate-in fade-in duration-200 select-none pb-8">
@@ -556,7 +611,7 @@ export const NodesPage: React.FC = () => {
             const isSelected = selectedSubId === sub.id;
             const isEnabled = sub.enabled !== false;
             const isActive = activeSubscriptionId === sub.id;
-            const subNodeCount = nodes.filter((n) => n.subscriptionId === sub.id).length;
+            const subNodeCount = subNodeCountMap.get(sub.id) || 0;
             return (
               <button
                 key={sub.id}
@@ -959,13 +1014,20 @@ export const NodesPage: React.FC = () => {
           )}
 
           {viewMode === 'grid' ? (
-        /* 网格卡片模式 (高质感磁贴) */
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+        /* 网格卡片模式 (高质感磁贴，按行虚拟化渲染) */
+        <div
+          ref={gridContainerRef}
+          style={{
+            paddingTop: gridVirtual.paddingTop,
+            paddingBottom: gridVirtual.paddingBottom,
+          }}
+          className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4"
+        >
           {/* 策略卡片：⚡ 智能优选 · 故障转移 (与顶部所属订阅范围严格对齐) */}
-          {shouldShowAutoCard && (
+          {showVirtualAutoCard && (
             <div
               onClick={() => setActiveOutboundMode('auto')}
-              className={`p-4 rounded-[20px] transition-all duration-200 cursor-pointer relative overflow-visible hover:z-30 group flex flex-col justify-between select-none ${
+              className={`p-4 min-h-[146px] rounded-[20px] transition-all duration-200 cursor-pointer relative overflow-visible hover:z-30 group flex flex-col justify-between select-none ${
                 isAutoSelected
                   ? 'bg-blue-50/30 dark:bg-blue-500/10 border-2 border-blue-500 shadow-[0_4px_20px_rgba(37,99,235,0.12)]'
                   : 'glow-card bg-white dark:bg-[#181c26] shadow-[0_2px_14px_rgba(0,0,0,0.025)]'
@@ -1079,7 +1141,7 @@ export const NodesPage: React.FC = () => {
                   {fastestNode && (
                     <SpeedPill
                       downloadSpeed={fastestNode.downloadSpeed}
-                      isTesting={testingSpeedNodeIds.includes(fastestNode.id)}
+                      isTesting={testingSpeedIdSet.has(fastestNode.id)}
                       onClick={(e) => {
                         e.stopPropagation();
                         void testSingleNodeSpeed(fastestNode.id);
@@ -1094,106 +1156,26 @@ export const NodesPage: React.FC = () => {
             </div>
           )}
 
-          {sortedNodes.map((node) => {
-            const isSelected = !isAutoSelected && !activeChainId && activeNodeId === node.id;
-            const isAutoActiveNode = isAutoSelected && !activeChainId && activeNodeId === node.id;
-            const latency = getLatencyColor(node.delay);
-            const { countryCode: displayCountry } = getNodeCountry(node);
-            const isNodeTesting = testingNodeIds.includes(node.id);
-
-            return (
-              <div
-                key={node.id}
-                onClick={() => setActiveNodeId(node.id)}
-                onDoubleClick={() => setInspectNode(node)}
-                className={`p-4 rounded-[20px] transition-all duration-200 cursor-pointer relative group flex flex-col justify-between select-none ${
-                  isSelected
-                    ? 'bg-blue-50/30 dark:bg-blue-500/10 border-2 border-blue-500 shadow-[0_4px_20px_rgba(37,99,235,0.12)]'
-                    : 'glow-card bg-white dark:bg-[#181c26] shadow-[0_2px_14px_rgba(0,0,0,0.025)]'
-                }`}
-              >
-                <div>
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <Badge protocol={node.type} />
-                      <span className="px-2 py-0.5 rounded-md text-xs font-bold bg-slate-100 dark:bg-white/5 text-slate-700 dark:text-slate-300 flex items-center gap-1.5 shadow-2xs">
-                        <CountryFlag countryCode={displayCountry} />
-                        <span>{displayCountry}</span>
-                      </span>
-                    </div>
-
-                    {/* 当前激活指示 */}
-                    {isSelected ? (
-                      <span className="w-5 h-5 rounded-full bg-blue-600 text-white flex items-center justify-center shadow-sm">
-                        <Check className="w-3 h-3 stroke-[3]" />
-                      </span>
-                    ) : isAutoActiveNode ? (
-                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 dark:bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-200/70 dark:border-emerald-500/30">
-                        优选生效中
-                      </span>
-                    ) : null}
-                  </div>
-
-                  {/* 节点名称 (突出加粗大字) */}
-                  <h3
-                    className={`text-sm font-bold mt-2.5 line-clamp-1 transition-colors ${
-                      isSelected ? 'text-blue-600 dark:text-blue-400 font-extrabold' : 'text-slate-900 dark:text-slate-100'
-                    }`}
-                  >
-                    {node.name}
-                  </h3>
-
-                  <div className="text-xs text-slate-400 truncate mt-1 tabular-nums">
-                    {node.server}:{node.port}
-                  </div>
-                </div>
-
-                <div className="mt-3.5 pt-2.5 border-t border-slate-100 dark:border-white/5 flex items-center justify-between text-xs gap-1.5">
-                  {/* 延迟胶囊与下载速度胶囊固定单行并排显示 */}
-                  <div className="flex items-center gap-1.5 flex-nowrap min-w-0">
-                    {isNodeTesting ? (
-                      <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-bold bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400 border border-blue-200/60 dark:border-blue-500/30 shadow-2xs select-none whitespace-nowrap shrink-0">
-                        <span className="flex items-center gap-0.5">
-                          <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-bounce" style={{ animationDelay: '0ms' }} />
-                          <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-bounce" style={{ animationDelay: '150ms' }} />
-                          <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-bounce" style={{ animationDelay: '300ms' }} />
-                        </span>
-                        <span className="text-[10px] tracking-tight ml-0.5">测速中...</span>
-                      </span>
-                    ) : (
-                      <span
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          testSingleNodeDelay(node.id);
-                        }}
-                        title={`点击单独测试此节点 (${delayTestMethod})`}
-                        className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-bold tabular-nums border cursor-pointer hover:opacity-80 transition-opacity whitespace-nowrap shrink-0 ${latency.bg} ${latency.text} ${latency.border}`}
-                      >
-                        <span className={`w-1.5 h-1.5 rounded-full ${latency.dot}`} />
-                        {node.delay === undefined ? '未测速' : node.delay < 0 ? '超时' : `${node.delay} ms`}
-                      </span>
-                    )}
-
-                    <SpeedPill
-                      downloadSpeed={node.downloadSpeed}
-                      isTesting={testingSpeedNodeIds.includes(node.id)}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void testSingleNodeSpeed(node.id);
-                      }}
-                    />
-                  </div>
-
-                  {renderNodeActions(node, isNodeTesting)}
-                </div>
-              </div>
-            );
-          })}
-
-
+          {visibleGridNodes.map((node) => (
+            <NodeGridCard
+              key={node.id}
+              node={node}
+              isSelected={!isAutoSelected && !activeChainId && activeNodeId === node.id}
+              isAutoActiveNode={isAutoSelected && !activeChainId && activeNodeId === node.id}
+              isNodeTesting={testingNodeIdSet.has(node.id)}
+              isNodeSpeedTesting={testingSpeedIdSet.has(node.id)}
+              isTestingDownloadSpeed={isTestingDownloadSpeed}
+              delayTestMethod={delayTestMethod}
+              onSelect={handleSelectNode}
+              onInspect={handleInspectNode}
+              onTestDelay={handleTestSingleDelay}
+              onTestSpeed={handleTestSingleSpeed}
+              onDelete={handleDeleteNodeWithConfirm}
+            />
+          ))}
         </div>
       ) : (
-        /* 独立长条卡片列表模式 */
+        /* 独立长条卡片列表模式（按可视区虚拟滚动） */
         <div className="flex flex-col gap-2.5">
           {/* 列表模式：智能优选置顶第 1 张独立长条卡片 */}
           {shouldShowAutoCard && (
@@ -1265,7 +1247,7 @@ export const NodesPage: React.FC = () => {
                 {fastestNode && (
                   <SpeedPill
                     downloadSpeed={fastestNode.downloadSpeed}
-                    isTesting={testingSpeedNodeIds.includes(fastestNode.id)}
+                    isTesting={testingSpeedIdSet.has(fastestNode.id)}
                     onClick={(e) => {
                       e.stopPropagation();
                       void testSingleNodeSpeed(fastestNode.id);
@@ -1294,91 +1276,31 @@ export const NodesPage: React.FC = () => {
             </div>
           )}
 
-          {sortedNodes.map((node) => {
-            const isSelected = !isAutoSelected && !activeChainId && activeNodeId === node.id;
-            const latency = getLatencyColor(node.delay);
-            const { countryCode: displayCountry } = getNodeCountry(node);
-            const isNodeTesting = testingNodeIds.includes(node.id);
-
-            return (
-              <div
+          <div
+            ref={listContainerRef}
+            style={{
+              paddingTop: listVirtual.paddingTop,
+              paddingBottom: listVirtual.paddingBottom,
+            }}
+            className="flex flex-col gap-2.5"
+          >
+            {visibleListNodes.map((node) => (
+              <NodeListRow
                 key={node.id}
-                onClick={() => setActiveNodeId(node.id)}
-                onDoubleClick={() => setInspectNode(node)}
-                className={`px-4 py-3 rounded-2xl transition-all duration-200 cursor-pointer select-none group grid grid-cols-[24px_minmax(0,1.4fr)_116px_minmax(0,1.2fr)_auto_88px] items-center gap-3 ${
-                  isSelected
-                    ? 'bg-blue-50/40 dark:bg-blue-500/10 border-2 border-blue-500 shadow-[0_4px_18px_rgba(37,99,235,0.12)]'
-                    : 'glow-card bg-white dark:bg-[#181c26] shadow-[0_2px_14px_rgba(0,0,0,0.025)]'
-                }`}
-              >
-                <div className="flex items-center justify-center">
-                  {isSelected ? (
-                    <span className="w-5 h-5 rounded-full bg-blue-600 text-white flex items-center justify-center shadow-sm">
-                      <Check className="w-3 h-3 stroke-[3]" />
-                    </span>
-                  ) : (
-                    <span className="w-2.5 h-2.5 rounded-full bg-slate-300 dark:bg-slate-600" />
-                  )}
-                </div>
-
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <CountryFlag countryCode={displayCountry} />
-                  <span
-                    className={`text-xs font-bold truncate ${
-                      isSelected ? 'text-blue-600 dark:text-blue-400 font-extrabold' : 'text-slate-800 dark:text-slate-100'
-                    }`}
-                  >
-                    {node.name}
-                  </span>
-                </div>
-
-                <div className="flex items-center gap-1.5 whitespace-nowrap">
-                  <Badge protocol={node.type} />
-                  <span className="text-[11px] font-bold text-slate-400 font-mono">{displayCountry}</span>
-                </div>
-
-                <div className="text-slate-500 dark:text-slate-400 text-xs font-mono truncate">
-                  {node.server}:{node.port}
-                </div>
-
-                <div className="flex justify-end items-center gap-1.5">
-                  {isNodeTesting ? (
-                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold font-mono bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400 border border-blue-200/60 dark:border-blue-500/30 whitespace-nowrap shrink-0">
-                      <span className="flex items-center gap-0.5">
-                        <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-bounce" style={{ animationDelay: '0ms' }} />
-                        <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-bounce" style={{ animationDelay: '150ms' }} />
-                        <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-bounce" style={{ animationDelay: '300ms' }} />
-                      </span>
-                      <span className="text-[10px] ml-0.5">测速中...</span>
-                    </span>
-                  ) : (
-                    <span
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        testSingleNodeDelay(node.id);
-                      }}
-                      title={`点击单独测试此节点 (${delayTestMethod})`}
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold font-mono tabular-nums border cursor-pointer hover:opacity-80 transition-opacity whitespace-nowrap shrink-0 ${latency.bg} ${latency.text} ${latency.border}`}
-                    >
-                      <span className={`w-1.5 h-1.5 rounded-full ${latency.dot}`} />
-                      {node.delay === undefined ? '未测速' : node.delay < 0 ? '超时' : `${node.delay} ms`}
-                    </span>
-                  )}
-
-                  <SpeedPill
-                    downloadSpeed={node.downloadSpeed}
-                    isTesting={testingSpeedNodeIds.includes(node.id)}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void testSingleNodeSpeed(node.id);
-                    }}
-                  />
-                </div>
-
-                {renderNodeActions(node, isNodeTesting)}
-              </div>
-            );
-          })}
+                node={node}
+                isSelected={!isAutoSelected && !activeChainId && activeNodeId === node.id}
+                isNodeTesting={testingNodeIdSet.has(node.id)}
+                isNodeSpeedTesting={testingSpeedIdSet.has(node.id)}
+                isTestingDownloadSpeed={isTestingDownloadSpeed}
+                delayTestMethod={delayTestMethod}
+                onSelect={handleSelectNode}
+                onInspect={handleInspectNode}
+                onTestDelay={handleTestSingleDelay}
+                onTestSpeed={handleTestSingleSpeed}
+                onDelete={handleDeleteNodeWithConfirm}
+              />
+            ))}
+          </div>
         </div>
       )}
     </div>

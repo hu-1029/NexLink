@@ -801,26 +801,65 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
       return;
     }
 
-    // 仅测试节点延迟（不触发下载测速）
-    for (const node of currentNodes) {
-      const startTime = Date.now();
-      const realDelay = await measureNodeDelayByMethod(node, method, 2500);
+    // 仅测试节点延迟（不触发下载测速），使用受控并发池 + 批量节流刷新状态
+    const CONCURRENCY = method === 'CONNECT' ? 6 : 8;
+    const pendingUpdates = new Map<string, number>();
+    const completedIds = new Set<string>();
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
 
-      // 保证单个节点测速动画展现时长
-      const elapsed = Date.now() - startTime;
-      if (elapsed < 380) {
-        await new Promise((r) => setTimeout(r, 380 - elapsed));
+    const flushUpdates = () => {
+      if (flushTimer !== null) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
       }
+      if (pendingUpdates.size === 0 && completedIds.size === 0) return;
+
+      const updatesSnapshot = new Map(pendingUpdates);
+      const completedSnapshot = new Set(completedIds);
+      pendingUpdates.clear();
+      completedIds.clear();
 
       set((state) => ({
-        testingNodeIds: state.testingNodeIds.filter((id) => id !== node.id),
-        nodes: state.nodes.map((n) =>
-          n.id === node.id ? { ...n, delay: realDelay, isAlive: realDelay > 0 } : n
-        ),
+        testingNodeIds: state.testingNodeIds.filter((id) => !completedSnapshot.has(id)),
+        nodes: state.nodes.map((n) => {
+          if (!updatesSnapshot.has(n.id)) return n;
+          const delay = updatesSnapshot.get(n.id)!;
+          return { ...n, delay, isAlive: delay > 0 };
+        }),
       }));
+    };
 
-      // 节点间呼吸微延时
-      await new Promise((r) => setTimeout(r, 100));
+    const scheduleFlush = () => {
+      if (pendingUpdates.size >= 4) {
+        flushUpdates();
+        return;
+      }
+      if (flushTimer === null) {
+        flushTimer = setTimeout(flushUpdates, 120);
+      }
+    };
+
+    try {
+      let cursor = 0;
+      const workerCount = Math.min(CONCURRENCY, currentNodes.length);
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (cursor < currentNodes.length) {
+          const idx = cursor++;
+          const node = currentNodes[idx];
+          let realDelay = -1;
+          try {
+            realDelay = await measureNodeDelayByMethod(node, method, 2500);
+          } catch {
+            realDelay = -1;
+          }
+          pendingUpdates.set(node.id, realDelay);
+          completedIds.add(node.id);
+          scheduleFlush();
+        }
+      });
+      await Promise.all(workers);
+    } finally {
+      flushUpdates();
     }
 
     const finalNodes = get().nodes;
