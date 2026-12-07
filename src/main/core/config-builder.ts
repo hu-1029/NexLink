@@ -163,7 +163,7 @@ export function buildMihomoConfig(options: BuildConfigOptions): string {
     mode: settings.mode || 'rule',
     // 日志级别默认采用 info（可通过系统设置随时切换为 warning/error 减少记录，或 debug 排查问题）
     'log-level': settings.logLevel || 'info',
-    ipv6: false,
+    ipv6: Boolean(settings.ipv6),
 
     // 安全约束：API 严格仅监听 127.0.0.1 本地回环地址，严禁暴露公网
     'external-controller': `127.0.0.1:${apiPort}`,
@@ -173,7 +173,7 @@ export function buildMihomoConfig(options: BuildConfigOptions): string {
       enable: typeof settings.dns?.enable === 'boolean' ? settings.dns.enable : true,
       // 仅在显式开启局域网共享 (allowLan) 时监听 0.0.0.0，默认仅绑定本地回环
       listen: settings.allowLan ? `0.0.0.0:${dnsListenPort}` : `127.0.0.1:${dnsListenPort}`,
-      ipv6: false,
+      ipv6: Boolean(settings.ipv6),
       'enhanced-mode': settings.dns?.enhancedMode || 'fake-ip',
       'fake-ip-range': '198.18.0.1/16',
       // 对齐标准网络健康白名单：微软 Windows 连通性探测域名与局域网不走 Fake-IP，彻底杜绝系统判定“无 Internet”
@@ -193,16 +193,20 @@ export function buildMihomoConfig(options: BuildConfigOptions): string {
         '119.29.29.29',
         '8.8.8.8',
       ],
-      nameserver: settings.dns?.nameservers || [
-        '223.5.5.5',
-        '119.29.29.29',
-        'https://dns.alidns.com/dns-query',
-        'https://doh.pub/dns-query',
-      ],
-      fallback: settings.dns?.fallbacks || [
-        'https://1.1.1.1/dns-query',
-        'https://8.8.8.8/dns-query',
-      ],
+      nameserver: settings.dns?.nameservers?.length
+        ? settings.dns.nameservers
+        : [
+            '223.5.5.5',
+            '119.29.29.29',
+            'https://dns.alidns.com/dns-query',
+            'https://doh.pub/dns-query',
+          ],
+      fallback: settings.dns?.fallbacks?.length
+        ? settings.dns.fallbacks
+        : [
+            'https://1.1.1.1/dns-query',
+            'https://8.8.8.8/dns-query',
+          ],
       'fallback-filter': {
         geoip: true,
         'geoip-code': 'CN',

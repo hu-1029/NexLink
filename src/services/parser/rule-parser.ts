@@ -17,6 +17,84 @@ export const SUPPORTED_RULE_TYPES = new Set([
   'PROCESS-NAME',
 ]);
 
+const BUILTIN_RULE_TARGETS = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS']);
+
+function isValidIPv4Address(ip: string): boolean {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return false;
+  return parts.every((seg) => /^\d{1,3}$/.test(seg) && Number(seg) >= 0 && Number(seg) <= 255);
+}
+
+function parseIPv4OrCidr(line: string): string | null {
+  const slashIdx = line.indexOf('/');
+  const ip = slashIdx >= 0 ? line.slice(0, slashIdx) : line;
+  if (!isValidIPv4Address(ip)) return null;
+
+  if (slashIdx >= 0) {
+    const prefixStr = line.slice(slashIdx + 1);
+    if (!/^\d{1,2}$/.test(prefixStr)) return null;
+    const prefix = Number(prefixStr);
+    if (!Number.isInteger(prefix) || prefix < 0 || prefix > 32) return null;
+    return `${ip}/${prefix}`;
+  }
+  return `${ip}/32`;
+}
+
+function isValidIPv6Address(ip: string): boolean {
+  if (!ip || ip.includes(':::') || !ip.includes(':')) return false;
+  const doubleColonParts = ip.split('::');
+  if (doubleColonParts.length > 2) return false;
+
+  const parseGroups = (seg: string): string[] | null => {
+    if (!seg) return [];
+    const groups = seg.split(':');
+    for (let i = 0; i < groups.length; i++) {
+      const g = groups[i];
+      if (!g) return null;
+      // 仅末尾允许 IPv4 映射后缀 (如 ::ffff:192.0.2.128)
+      if (i === groups.length - 1 && g.includes('.')) {
+        if (!isValidIPv4Address(g)) return null;
+      } else if (!/^[0-9a-fA-F]{1,4}$/.test(g)) {
+        return null;
+      }
+    }
+    return groups;
+  };
+
+  if (doubleColonParts.length === 1) {
+    const groups = parseGroups(doubleColonParts[0]);
+    if (!groups) return false;
+    const hasEmbeddedV4 = groups[groups.length - 1]?.includes('.');
+    const totalWords = groups.length + (hasEmbeddedV4 ? 1 : 0);
+    return totalWords === 8;
+  }
+
+  const left = parseGroups(doubleColonParts[0]);
+  const right = parseGroups(doubleColonParts[1]);
+  if (!left || !right) return false;
+  const leftHasV4 = left.length > 0 && left[left.length - 1].includes('.');
+  if (leftHasV4) return false;
+  const rightHasV4 = right.length > 0 && right[right.length - 1].includes('.');
+  const totalWords = left.length + right.length + (rightHasV4 ? 1 : 0);
+  return totalWords < 8;
+}
+
+function parseIPv6OrCidr(line: string): string | null {
+  const slashIdx = line.indexOf('/');
+  const rawIp = slashIdx >= 0 ? line.slice(0, slashIdx) : line;
+  const cleanIp = rawIp.startsWith('[') && rawIp.endsWith(']') ? rawIp.slice(1, -1) : rawIp;
+  if (!isValidIPv6Address(cleanIp)) return null;
+
+  if (slashIdx >= 0) {
+    const prefixStr = line.slice(slashIdx + 1);
+    if (!/^\d{1,3}$/.test(prefixStr)) return null;
+    const prefix = Number(prefixStr);
+    if (!Number.isInteger(prefix) || prefix < 0 || prefix > 128) return null;
+    return `${cleanIp}/${prefix}`;
+  }
+  return `${cleanIp}/128`;
+}
+
 /**
  * 格式化单行规则字符串
  */
@@ -78,11 +156,12 @@ export function normalizeRuleLine(
       }
     }
 
-    let target = rawTarget || defaultTarget;
+    let target = rawTarget?.trim() || defaultTarget;
     const upperTarget = target.toUpperCase();
-    if (upperTarget === 'DIRECT' || upperTarget === 'REJECT' || upperTarget === 'REJECT-DROP' || upperTarget === 'PASS') {
+    if (BUILTIN_RULE_TARGETS.has(upperTarget)) {
       target = upperTarget;
-    } else {
+    } else if (upperTarget === 'PROXY' || /[\r\n\0]/.test(target)) {
+      // 通用占位别名 PROXY 归一到默认出站组；其余合法自定义策略组（如 "🔗 链式代理"）予以保留
       target = defaultTarget;
     }
 
@@ -91,16 +170,22 @@ export function normalizeRuleLine(
       : `${ruleType},${value},${target}`;
   }
 
-  // 4. 纯域名格式检测 (如 google.com / sub.domain.org / *.domain.com)
-  const cleanedDomain = line.startsWith('*.') ? line.substring(2) : line;
-  if (/^[a-zA-Z0-9][-a-zA-Z0-9]*(\.[a-zA-Z0-9][-a-zA-Z0-9]*)+$/.test(cleanedDomain)) {
-    return `DOMAIN-SUFFIX,${cleanedDomain},${defaultTarget}`;
+  // 4. 纯 IPv4 / CIDR 格式检测 (如 1.2.3.4 或 10.0.0.0/8，每段校验 0-255；非法点分数字禁止落入域名分支)
+  if (/^\d+\.\d+\.\d+\.\d+(\/\d+)?$/.test(line)) {
+    const ipv4Cidr = parseIPv4OrCidr(line);
+    return ipv4Cidr ? `IP-CIDR,${ipv4Cidr},${defaultTarget}` : null;
   }
 
-  // 5. 纯 IPv4 / CIDR 格式检测 (如 1.2.3.4 或 10.0.0.0/8)
-  if (/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(\/\d{1,2})?$/.test(line)) {
-    const val = line.includes('/') ? line : `${line}/32`;
-    return `IP-CIDR,${val},${defaultTarget}`;
+  // 5. 纯 IPv6 / IPv6 CIDR 格式检测 (如 2001:db8::1 或 2400:3200::/32)
+  const ipv6Cidr = parseIPv6OrCidr(line);
+  if (ipv6Cidr) {
+    return `IP-CIDR6,${ipv6Cidr},${defaultTarget}`;
+  }
+
+  // 6. 纯域名格式检测 (如 google.com / sub.domain.org / *.domain.com；末尾顶级域不可为纯数字)
+  const cleanedDomain = line.startsWith('*.') ? line.substring(2) : line;
+  if (/^[a-zA-Z0-9][-a-zA-Z0-9]*(\.[a-zA-Z0-9][-a-zA-Z0-9]*)*\.[a-zA-Z][-a-zA-Z0-9]*$/.test(cleanedDomain)) {
+    return `DOMAIN-SUFFIX,${cleanedDomain},${defaultTarget}`;
   }
 
   return null;

@@ -710,4 +710,138 @@ describe('11. 全协议 URI 前缀补齐、漏参修复与 Mihomo 实机预检�
       }
     }
   });
+
+  it('7. P1-12：IPv6开关、DNS空数组兜底、VLESS Reality严格校验、WireGuard MTU与peers、VMess xhttp 实测校验', async () => {
+    // 1) VLESS security='reality' 缺失 reality/publicKey 必须直接报错拒绝畸形节点
+    assert.throws(
+      () =>
+        proxyNodeToMihomo({
+          id: 'bad-vless-reality-1',
+          name: 'BadRealityNoObj',
+          type: 'vless',
+          server: '1.1.1.1',
+          port: 443,
+          protocolConfig: { uuid: '11111111-2222-3333-4444-555555555555', security: 'reality' },
+        }),
+      /publicKey/
+    );
+    assert.throws(
+      () =>
+        proxyNodeToMihomo({
+          id: 'bad-vless-reality-2',
+          name: 'BadRealityEmptyKey',
+          type: 'vless',
+          server: '1.1.1.1',
+          port: 443,
+          protocolConfig: {
+            uuid: '11111111-2222-3333-4444-555555555555',
+            security: 'reality',
+            reality: { publicKey: '   ' },
+          },
+        }),
+      /publicKey/
+    );
+
+    // 2) WireGuard MTU 校验：非数字/越界回退 1420，合法范围 576..9000 保留
+    const wgNanMtu = parseWireGuard(
+      'wg://AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=@162.159.192.1:2408?publickey=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=&mtu=abc#WG-NaN'
+    );
+    assert.strictEqual((wgNanMtu.protocolConfig as any).mtu, 1420);
+    const wgLowMtu = parseWireGuard(
+      'wg://AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=@162.159.192.1:2408?publickey=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=&mtu=100#WG-Low'
+    );
+    assert.strictEqual((wgLowMtu.protocolConfig as any).mtu, 1420);
+    const wgHighMtu = parseWireGuard(
+      'wg://AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=@162.159.192.1:2408?publickey=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=&mtu=9999#WG-High'
+    );
+    assert.strictEqual((wgHighMtu.protocolConfig as any).mtu, 1420);
+    const wgOkMtu = parseWireGuard(
+      'wg://AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=@162.159.192.1:2408?publickey=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=&mtu=1280#WG-OK'
+    );
+    assert.strictEqual((wgOkMtu.protocolConfig as any).mtu, 1280);
+
+    // 3) WireGuard 多 peers 映射 (包含 IPv6 endpoint) & VMess xhttp/splithttp 解析与转换
+    const wgMultiNode: any = {
+      id: 'wg-multi',
+      name: 'WG-MultiPeers',
+      type: 'wireguard',
+      server: '162.159.192.1',
+      port: 2408,
+      protocolConfig: {
+        privateKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+        ip: '172.16.0.2/32',
+        mtu: 1280,
+        peers: [
+          {
+            publicKey: 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=',
+            endpoint: '162.159.192.1:2408',
+            allowedIps: ['0.0.0.0/0'],
+          },
+          {
+            publicKey: 'CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=',
+            endpoint: '[2001:db8::1]:51820',
+            allowedIps: ['::/0'],
+          },
+        ],
+      },
+    };
+    const mWgMulti = proxyNodeToMihomo(wgMultiNode);
+    assert.strictEqual(Array.isArray(mWgMulti.peers), true);
+    assert.strictEqual(mWgMulti.peers.length, 2);
+    assert.strictEqual(mWgMulti.peers[1].server, '2001:db8::1');
+    assert.strictEqual(mWgMulti.peers[1].port, 51820);
+
+    const vmessXhttpUri = `vmess://${safeBase64Encode(
+      JSON.stringify({
+        v: '2',
+        ps: 'VMess-XHTTP-JSON',
+        add: 'xhttp-vmess.example.com',
+        port: '443',
+        id: '550e8400-e29b-41d4-a716-446655440000',
+        aid: '0',
+        net: 'splithttp',
+        path: '/split-path',
+        host: 'cdn.example.com',
+        tls: 'tls',
+        mode: 'packet-up',
+      })
+    )}`;
+    const parsedVmessXhttp = parseVmess(vmessXhttpUri);
+    const mVmessXhttp = proxyNodeToMihomo(parsedVmessXhttp);
+    assert.strictEqual(mVmessXhttp.network, 'xhttp');
+    assert.strictEqual(mVmessXhttp['xhttp-opts'].path, '/split-path');
+    assert.strictEqual(mVmessXhttp['xhttp-opts'].host, 'cdn.example.com');
+    assert.strictEqual(mVmessXhttp['xhttp-opts'].mode, 'packet-up');
+
+    // 4) buildMihomoConfig: ipv6 可配 + DNS nameservers/fallbacks 空数组 [] 兜底
+    const yamlConfig = buildMihomoConfig({
+      nodes: [wgMultiNode, parsedVmessXhttp],
+      settings: {
+        ...DEFAULT_SETTINGS,
+        ipv6: true,
+        dns: {
+          ...DEFAULT_SETTINGS.dns,
+          nameservers: [],
+          fallbacks: [],
+        },
+      },
+      apiSecret: 'test-secret',
+    });
+    assert.match(yamlConfig, /ipv6:\s*true/);
+    assert.match(yamlConfig, /223\.5\.5\.5/);
+    assert.match(yamlConfig, /1\.1\.1\.1/);
+
+    const mihomoBin = path.resolve(process.cwd(), 'resources', 'mihomo', 'mihomo.exe');
+    const runtimeDir = path.resolve(process.cwd(), 'data', 'runtime');
+    if (process.platform === 'win32' && fs.existsSync(mihomoBin) && fs.existsSync(runtimeDir)) {
+      const tmpConfig = path.join(os.tmpdir(), `nexlink-p1-12-${Date.now()}.yaml`);
+      try {
+        fs.writeFileSync(tmpConfig, yamlConfig, 'utf8');
+        const check = await validateMihomoConfig(mihomoBin, tmpConfig, runtimeDir);
+        assert.strictEqual(check.valid, true, `P1-12 Mihomo -t 预检失败: ${check.error}`);
+      } finally {
+        if (fs.existsSync(tmpConfig)) fs.unlinkSync(tmpConfig);
+      }
+    }
+  });
 });

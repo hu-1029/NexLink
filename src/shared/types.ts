@@ -75,6 +75,11 @@ export interface VmessConfig {
     path?: string;
     host?: string[];
   };
+  xhttp?: {
+    path?: string;
+    host?: string;
+    mode?: string;
+  };
 }
 
 export interface ShadowsocksConfig {
@@ -391,6 +396,7 @@ export interface AppSettings {
   mixedPort: number;
   apiPort: number;
   allowLan: boolean;
+  ipv6?: boolean;
   logLevel: 'debug' | 'info' | 'warning' | 'error';
   logLevelMigrated?: boolean;
   mode?: 'rule' | 'global' | 'direct';

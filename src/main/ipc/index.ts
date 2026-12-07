@@ -11,6 +11,7 @@ import type {
 } from '../../shared/types';
 import { mihomoManager } from '../core/mihomo-process';
 import { systemProxyManager } from '../network/system-proxy';
+import { getPreferredPhysicalIPv4 } from '../network/interface-utils';
 import { checkTunPrerequisites, isCurrentProcessAdmin, restartAsAdmin } from '../network/tun-checker';
 import {
   backupUnverifiedMihomoBinary,
@@ -109,6 +110,9 @@ export function resolveCoreLifecyclePayload(
     }
     if (inputSettings.allowLan !== undefined && typeof inputSettings.allowLan !== 'boolean') {
       throw new Error('无效的核心启动参数: allowLan 必须为布尔值');
+    }
+    if (inputSettings.ipv6 !== undefined && typeof inputSettings.ipv6 !== 'boolean') {
+      throw new Error('无效的核心启动参数: ipv6 必须为布尔值');
     }
     if (inputSettings.systemProxy !== undefined && typeof inputSettings.systemProxy !== 'boolean') {
       throw new Error('无效的核心启动参数: systemProxy 必须为布尔值');
@@ -781,6 +785,9 @@ export function registerIpcHandlers(
       if (targetMixedPort === targetApiPort) {
         throw new Error(`端口冲突: 混合代理端口与控制端口不能相同 (${targetMixedPort})`);
       }
+      if (newSettings.ipv6 !== undefined && typeof newSettings.ipv6 !== 'boolean') {
+        throw new Error('无效的设置参数: ipv6 必须为布尔值');
+      }
       if (
         newSettings.logLevel !== undefined &&
         (typeof newSettings.logLevel !== 'string' || !VALID_LOG_LEVELS.has(newSettings.logLevel))
@@ -835,6 +842,8 @@ export function registerIpcHandlers(
         JSON.stringify(newSettings.customRules) !== JSON.stringify(prevSettings.customRules);
       const lanChanged =
         typeof newSettings.allowLan === 'boolean' && newSettings.allowLan !== prevSettings.allowLan;
+      const ipv6Changed =
+        typeof newSettings.ipv6 === 'boolean' && Boolean(newSettings.ipv6) !== Boolean(prevSettings.ipv6);
       const chainsChanged =
         Array.isArray(newSettings.proxyChains) &&
         JSON.stringify(newSettings.proxyChains) !== JSON.stringify(prevSettings.proxyChains);
@@ -848,6 +857,7 @@ export function registerIpcHandlers(
         dnsChanged ||
         customRulesChanged ||
         lanChanged ||
+        ipv6Changed ||
         chainsChanged;
 
       const isCoreRunning = mihomoManager.getStatus().running;
@@ -1092,30 +1102,7 @@ export function registerIpcHandlers(
   );
 
   ipcMain.handle(IPC_CHANNELS.SYS_GET_LAN_IP, async (): Promise<string> => {
-    try {
-      const os = await import('os');
-      const interfaces = os.networkInterfaces();
-      const candidates: string[] = [];
-
-      for (const name of Object.keys(interfaces)) {
-        const netList = interfaces[name];
-        if (!netList) continue;
-        for (const net of netList) {
-          if (net.family === 'IPv4' && !net.internal) {
-            if (net.address.startsWith('192.168.') || net.address.startsWith('10.')) {
-              return net.address;
-            }
-            if (/^172\.(1[6-9]|2\d|3[01])\./.test(net.address)) {
-              return net.address;
-            }
-            candidates.push(net.address);
-          }
-        }
-      }
-      return candidates[0] || '127.0.0.1';
-    } catch {
-      return '127.0.0.1';
-    }
+    return getPreferredPhysicalIPv4()?.address || '127.0.0.1';
   });
 
   ipcMain.handle(

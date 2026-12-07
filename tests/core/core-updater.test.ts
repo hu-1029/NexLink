@@ -340,4 +340,41 @@ describe('Mihomo 内核更新与服务指纹同步测试', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('9. P1-12：updateGeoDatabases 离线分支同时原子更新 geoip.metadb 与 geosite.dat，拦截 HTML 错误页与符号链接', async () => {
+    const { mihomoManager } = await import('../../src/main/core/mihomo-process');
+    const tmpRuntimeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexlink-geo-both-test-'));
+    const origGetRuntimeDir = mihomoManager.getRuntimeDir.bind(mihomoManager);
+    const origGetStatus = mihomoManager.getStatus.bind(mihomoManager);
+    (mihomoManager as any).getRuntimeDir = () => tmpRuntimeDir;
+    (mihomoManager as any).getStatus = () => ({ running: false });
+
+    try {
+      const coreUpdater = new CoreUpdaterService();
+      const validGeoIp = Buffer.alloc(120 * 1024, 0x11);
+      Buffer.from('\xab\xcd\xefMaxMind.com', 'latin1').copy(validGeoIp, validGeoIp.length - 32);
+      const validGeoSite = Buffer.alloc(130 * 1024, 0x22);
+
+      // 1) geosite.dat 返回 HTML 错误页应拒绝写入
+      const htmlBuf = Buffer.concat([Buffer.from('<!DOCTYPE html><html>404</html>', 'utf8'), Buffer.alloc(120 * 1024, 0x20)]);
+      const badSiteRes = await coreUpdater.updateGeoDatabases({
+        fetchBuffer: async (url: string) => (url.includes('geosite.dat') ? htmlBuf : validGeoIp),
+      });
+      assert.equal(badSiteRes.success, false);
+      assert.match(badSiteRes.message, /geosite\.dat.*HTML/);
+
+      // 2) 两者均有效时，均应原子写入成功且无 .tmp 残留
+      const okRes = await coreUpdater.updateGeoDatabases({
+        fetchBuffer: async (url: string) => (url.includes('geosite.dat') ? validGeoSite : validGeoIp),
+      });
+      assert.equal(okRes.success, true);
+      assert.deepEqual(fs.readFileSync(path.join(tmpRuntimeDir, 'geoip.metadb')), validGeoIp);
+      assert.deepEqual(fs.readFileSync(path.join(tmpRuntimeDir, 'geosite.dat')), validGeoSite);
+      assert.equal(fs.readdirSync(tmpRuntimeDir).some((f) => f.includes('.tmp.')), false);
+    } finally {
+      (mihomoManager as any).getRuntimeDir = origGetRuntimeDir;
+      (mihomoManager as any).getStatus = origGetStatus;
+      fs.rmSync(tmpRuntimeDir, { recursive: true, force: true });
+    }
+  });
 });

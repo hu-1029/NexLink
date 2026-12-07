@@ -86,6 +86,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [silentStart, setSilentStart] = useState(settings?.silentStart || false);
   const [mixedPort, setMixedPort] = useState(settings?.mixedPort || 7890);
   const [apiPort, setApiPort] = useState(settings?.apiPort || 9097);
+  const [ipv6Enabled, setIpv6Enabled] = useState(Boolean(settings?.ipv6));
   const [tunStack, setTunStack] = useState<'mixed' | 'gvisor' | 'system'>(settings?.tunStack || 'mixed');
   const [tunServiceStatus, setTunServiceStatus] = useState<TunServiceStatus | null>(null);
   const [wintunStatus, setWintunStatus] = useState<WintunDriverStatus | null>(null);
@@ -488,6 +489,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       if (typeof settings.silentStart === 'boolean') setSilentStart(settings.silentStart);
       if (settings.mixedPort) setMixedPort(settings.mixedPort);
       if (settings.apiPort) setApiPort(settings.apiPort);
+      if (typeof settings.ipv6 === 'boolean') setIpv6Enabled(settings.ipv6);
       if (settings.tunStack) setTunStack(settings.tunStack);
       if (typeof settings.bypassList === 'string' && settings.bypassList.trim()) {
         setBypassList(settings.bypassList);
@@ -509,6 +511,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           if (s.mixedPort) setMixedPort(s.mixedPort);
           if (s.apiPort) setApiPort(s.apiPort);
           if (typeof s.tunMode === 'boolean') setTunMode(s.tunMode);
+          if (typeof s.ipv6 === 'boolean') setIpv6Enabled(s.ipv6);
           if (typeof s.autoLaunch === 'boolean') setAutoLaunch(s.autoLaunch);
           if (typeof s.silentStart === 'boolean') setSilentStart(s.silentStart);
         })
@@ -1441,6 +1444,25 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 {mixedPort + 1 <= 65535 && mixedPort + 1 !== apiPort ? mixedPort + 1 : '集成于混合端口'}
               </div>
             </div>
+          </div>
+
+          <div className="border-t border-slate-100 dark:border-white/5 pt-3 flex items-center justify-between">
+            <div className="pr-3 min-w-0">
+              <span className="text-sm font-bold text-slate-800 dark:text-slate-200 block">
+                IPv6 网络与 DNS 解析
+              </span>
+              <span className="text-xs text-slate-400 block mt-0.5">
+                开启后将允许核心与 DNS 处理 IPv6 流量（默认关闭以避免无 v6 环境连接延迟）
+              </span>
+            </div>
+            <Switch
+              checked={ipv6Enabled}
+              onChange={(val) => {
+                setIpv6Enabled(val);
+                handleUpdate({ ipv6: val });
+              }}
+              size="md"
+            />
           </div>
         </Card>
 

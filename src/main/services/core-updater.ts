@@ -1172,8 +1172,27 @@ export class CoreUpdaterService {
     }
   }
 
+  private async writeGeoFileAtomically(targetPath: string, fileName: string, buf: Buffer): Promise<void> {
+    if (fs.existsSync(targetPath) && fs.lstatSync(targetPath).isSymbolicLink()) {
+      throw new Error(`${fileName} 目标路径为符号链接，已拒绝覆盖`);
+    }
+    const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}`;
+    try {
+      fs.writeFileSync(tmpPath, buf);
+      fs.renameSync(tmpPath, targetPath);
+    } finally {
+      if (fs.existsSync(tmpPath)) {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+    }
+  }
+
   /**
-   * 更新 GeoIP / GeoSite 规则库：核心运行时优先走 Mihomo 热更新 API（免重启）；未运行时直接拉取 geoip.metadb
+   * 更新 GeoIP / GeoSite 规则库：核心运行时优先走 Mihomo 热更新 API（免重启）；未运行时离线同步拉取 geoip.metadb 与 geosite.dat
    */
   public async updateGeoDatabases(options?: {
     fetchBuffer?: (url: string) => Promise<Buffer>;
@@ -1191,43 +1210,58 @@ export class CoreUpdaterService {
         throw new Error(apiRes.error || 'Mihomo 热更新 Geo 数据库失败');
       }
 
-      // 核心未运行时，直接下载最新 geoip.metadb 到运行时目录
+      // 核心未运行时，离线同步下载最新 geoip.metadb 与 geosite.dat 到运行时目录
       const runtimeDir = mihomoManager.getRuntimeDir();
       if (!runtimeDir) {
         throw new Error('运行时目录未初始化');
       }
-      const geoUrl = 'https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/geoip.metadb';
-      const buf = options?.fetchBuffer
-        ? await options.fetchBuffer(geoUrl)
-        : await fetchBufferSmart(geoUrl, {}, 45000, undefined, 64 * 1024 * 1024);
-      if (buf.length < 100 * 1024) {
+
+      const fetchFile = async (url: string): Promise<Buffer> => {
+        return options?.fetchBuffer
+          ? await options.fetchBuffer(url)
+          : await fetchBufferSmart(url, {}, 45000, undefined, 64 * 1024 * 1024);
+      };
+
+      const geoIpUrl = 'https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/geoip.metadb';
+      const geoSiteUrl = 'https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/geosite.dat';
+
+      const [geoIpBuf, geoSiteBuf] = await Promise.all([
+        fetchFile(geoIpUrl),
+        fetchFile(geoSiteUrl),
+      ]);
+
+      if (geoIpBuf.length < 100 * 1024) {
         throw new Error('下载的 geoip.metadb 文件大小异常，已放弃覆盖');
       }
       const mmdbMarker = Buffer.from('\xab\xcd\xefMaxMind.com', 'latin1');
-      if (buf.lastIndexOf(mmdbMarker) < 0) {
+      if (geoIpBuf.lastIndexOf(mmdbMarker) < 0) {
         throw new Error('下载的 geoip.metadb 格式校验失败（缺少 MaxMind 元数据标记）');
       }
+
+      if (geoSiteBuf.length < 100 * 1024) {
+        throw new Error('下载的 geosite.dat 文件大小异常，已放弃覆盖');
+      }
+      const geoSiteHead = geoSiteBuf.subarray(0, 256).toString('utf8').trimStart().toLowerCase();
+      if (geoSiteHead.startsWith('<!doctype html') || geoSiteHead.startsWith('<html')) {
+        throw new Error('下载的 geosite.dat 格式校验失败（响应为 HTML 错误页）');
+      }
+
       fs.mkdirSync(runtimeDir, { recursive: true });
-      const geoPath = path.join(runtimeDir, 'geoip.metadb');
-      if (fs.existsSync(geoPath) && fs.lstatSync(geoPath).isSymbolicLink()) {
+      const geoIpPath = path.join(runtimeDir, 'geoip.metadb');
+      const geoSitePath = path.join(runtimeDir, 'geosite.dat');
+      if (fs.existsSync(geoIpPath) && fs.lstatSync(geoIpPath).isSymbolicLink()) {
         throw new Error('geoip.metadb 目标路径为符号链接，已拒绝覆盖');
       }
-      const tmpGeoPath = path.join(runtimeDir, `geoip.metadb.tmp.${process.pid}.${Date.now()}`);
-      try {
-        fs.writeFileSync(tmpGeoPath, buf);
-        fs.renameSync(tmpGeoPath, geoPath);
-      } finally {
-        if (fs.existsSync(tmpGeoPath)) {
-          try {
-            fs.unlinkSync(tmpGeoPath);
-          } catch {
-            // ignore cleanup failure
-          }
-        }
+      if (fs.existsSync(geoSitePath) && fs.lstatSync(geoSitePath).isSymbolicLink()) {
+        throw new Error('geosite.dat 目标路径为符号链接，已拒绝覆盖');
       }
+      await this.writeGeoFileAtomically(geoIpPath, 'geoip.metadb', geoIpBuf);
+      await this.writeGeoFileAtomically(geoSitePath, 'geosite.dat', geoSiteBuf);
+
+      const totalMb = ((geoIpBuf.length + geoSiteBuf.length) / (1024 * 1024)).toFixed(1);
       return {
         success: true,
-        message: `GeoIP 规则库已更新至最新版 (${(buf.length / (1024 * 1024)).toFixed(1)} MB)`,
+        message: `GeoIP / GeoSite 规则库已更新至最新版 (共 ${totalMb} MB)`,
       };
     } catch (err: any) {
       return {

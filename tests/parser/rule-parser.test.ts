@@ -88,4 +88,33 @@ doubleclick.net
     assert.ok(rules.includes('DOMAIN-SUFFIX,analytics.google.com,REJECT'));
     assert.ok(rules.includes('DOMAIN-SUFFIX,doubleclick.net,REJECT'));
   });
+
+  it('6. P1-12：保留自定义策略组目标、严格校验 IPv4 段值并识别 IPv6/CIDR6', () => {
+    // 自定义策略组保留（含 Emoji 策略组、链式代理、Region 组），而 PROXY 仍映射为 defaultTarget
+    assert.strictEqual(
+      normalizeRuleLine('DOMAIN-SUFFIX,openai.com,🔗 链式代理'),
+      'DOMAIN-SUFFIX,openai.com,🔗 链式代理'
+    );
+    assert.strictEqual(
+      normalizeRuleLine('DOMAIN-SUFFIX,netflix.com,🇭🇰 香港节点,no-resolve'),
+      'DOMAIN-SUFFIX,netflix.com,🇭🇰 香港节点,no-resolve'
+    );
+    assert.strictEqual(
+      normalizeRuleLine('DOMAIN-SUFFIX,example.com,PROXY'),
+      'DOMAIN-SUFFIX,example.com,🚀 节点选择'
+    );
+
+    // IPv4 每段必须 0..255，掩码必须 0..32
+    assert.strictEqual(normalizeRuleLine('999.0.0.1'), null);
+    assert.strictEqual(normalizeRuleLine('256.1.1.1/24'), null);
+    assert.strictEqual(normalizeRuleLine('1.2.3.4/33'), null);
+    assert.strictEqual(normalizeRuleLine('1.2.3.4'), 'IP-CIDR,1.2.3.4/32,🚀 节点选择');
+
+    // 纯 IPv6 与 IPv6 CIDR 自动识别并输出 IP-CIDR6
+    assert.strictEqual(normalizeRuleLine('2001:db8::1'), 'IP-CIDR6,2001:db8::1/128,🚀 节点选择');
+    assert.strictEqual(normalizeRuleLine('2400:3200::/32', 'DIRECT'), 'IP-CIDR6,2400:3200::/32,DIRECT');
+    assert.strictEqual(normalizeRuleLine('::ffff:192.0.2.1'), 'IP-CIDR6,::ffff:192.0.2.1/128,🚀 节点选择');
+    assert.strictEqual(normalizeRuleLine('2001:db8::gggg'), null);
+    assert.strictEqual(normalizeRuleLine('2001:db8::/129'), null);
+  });
 });

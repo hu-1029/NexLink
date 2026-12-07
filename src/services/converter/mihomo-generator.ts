@@ -138,6 +138,91 @@ function sanitizePlainValue(value: unknown, depth: number = 0): unknown {
   return sanitized;
 }
 
+function applyCommonTransportOpts(
+  base: Record<string, any>,
+  transportCfg: {
+    network?: string;
+    sni?: string;
+    ws?: { path?: string; headers?: Record<string, string> };
+    grpc?: { serviceName?: string };
+    h2?: { path?: string; host?: string[] };
+    xhttp?: { path?: string; host?: string; mode?: string };
+    obfs?: string;
+  },
+  rawCfg?: Record<string, any>
+): void {
+  const network = transportCfg.network;
+  if (network === 'ws' && transportCfg.ws) {
+    base['ws-opts'] = {
+      path: transportCfg.ws.path || '/',
+      headers: sanitizePlainValue(transportCfg.ws.headers || {}) as Record<string, string>,
+    };
+  } else if (network === 'grpc' && transportCfg.grpc) {
+    base['grpc-opts'] = {
+      'grpc-service-name': transportCfg.grpc.serviceName || '',
+    };
+  } else if (network === 'h2') {
+    const h2Host =
+      transportCfg.h2?.host && transportCfg.h2.host.length > 0
+        ? transportCfg.h2.host
+        : transportCfg.sni
+          ? [transportCfg.sni]
+          : undefined;
+    base['h2-opts'] = {
+      ...(h2Host ? { host: h2Host } : {}),
+      path: transportCfg.h2?.path || '/',
+    };
+  } else if (
+    network === 'xhttp' ||
+    network === 'splithttp' ||
+    Boolean(rawCfg && (rawCfg.xhttp || rawCfg.obfs === 'xhttp'))
+  ) {
+    const xhttpOpts = transportCfg.xhttp || rawCfg?.xhttp;
+    const xhttpHost = xhttpOpts?.host || transportCfg.ws?.headers?.Host || transportCfg.ws?.headers?.host;
+    base.network = 'xhttp';
+    base['xhttp-opts'] = {
+      mode: xhttpOpts?.mode || 'auto',
+      path: xhttpOpts?.path || transportCfg.ws?.path || '/xhttp',
+      ...(xhttpHost ? { host: xhttpHost } : {}),
+    };
+  }
+}
+
+function parseWireGuardPeerEndpoint(
+  endpoint: string,
+  fallbackPort: number
+): { server: string; port: number } | null {
+  const trimmed = endpoint.trim();
+  if (!trimmed) return null;
+
+  if (trimmed.startsWith('[')) {
+    const closeIdx = trimmed.indexOf(']');
+    if (closeIdx <= 1) return null;
+    const server = trimmed.slice(1, closeIdx).trim();
+    const rest = trimmed.slice(closeIdx + 1).trim();
+    if (!server) return null;
+    if (rest.startsWith(':')) {
+      const port = Number(rest.slice(1));
+      if (Number.isInteger(port) && port >= 1 && port <= 65535) {
+        return { server, port };
+      }
+    }
+    return { server, port: fallbackPort };
+  }
+
+  const lastColon = trimmed.lastIndexOf(':');
+  const firstColon = trimmed.indexOf(':');
+  if (lastColon > 0 && lastColon === firstColon) {
+    const server = trimmed.slice(0, lastColon).trim();
+    const port = Number(trimmed.slice(lastColon + 1));
+    if (server && Number.isInteger(port) && port >= 1 && port <= 65535) {
+      return { server, port };
+    }
+  }
+
+  return { server: trimmed, port: fallbackPort };
+}
+
 export function proxyNodeToMihomo(node: ProxyNode): Record<string, any> {
   const base: Record<string, any> = {
     name: node.name,
@@ -163,9 +248,9 @@ export function proxyNodeToMihomo(node: ProxyNode): Record<string, any> {
       if (vless.encryption && vless.encryption !== 'none') base.encryption = vless.encryption;
       base.network = vless.network || 'tcp';
 
-      if (vless.security === 'reality' && vless.reality) {
+      if (vless.security === 'reality') {
         const realityPubKey = resolveCredential(
-          vless.reality.publicKey,
+          vless.reality?.publicKey,
           raw['reality-opts']?.['public-key'],
           raw['reality-opts']?.public_key
         );
@@ -175,8 +260,8 @@ export function proxyNodeToMihomo(node: ProxyNode): Record<string, any> {
         base.tls = true;
         base['reality-opts'] = {
           'public-key': realityPubKey,
-          'short-id': vless.reality.shortId || '',
-          ...(vless.reality.spiderX ? { 'spider-x': vless.reality.spiderX } : {}),
+          'short-id': vless.reality?.shortId || '',
+          ...(vless.reality?.spiderX ? { 'spider-x': vless.reality.spiderX } : {}),
         };
         if (vless.fingerprint) base['client-fingerprint'] = vless.fingerprint;
       } else if (vless.security === 'tls') {
@@ -188,34 +273,7 @@ export function proxyNodeToMihomo(node: ProxyNode): Record<string, any> {
       if (vless.alpn && vless.alpn.length > 0) base.alpn = vless.alpn;
       if (vless.skipCertVerify) base['skip-cert-verify'] = true;
 
-      if (vless.network === 'ws' && vless.ws) {
-        base['ws-opts'] = {
-          path: vless.ws.path || '/',
-          headers: sanitizePlainValue(vless.ws.headers || {}) as Record<string, string>,
-        };
-      } else if (vless.network === 'grpc' && vless.grpc) {
-        base['grpc-opts'] = {
-          'grpc-service-name': vless.grpc.serviceName || '',
-        };
-      } else if (vless.network === 'h2') {
-        const h2Host =
-          vless.h2?.host && vless.h2.host.length > 0
-            ? vless.h2.host
-            : vless.sni
-              ? [vless.sni]
-              : undefined;
-        base['h2-opts'] = {
-          ...(h2Host ? { host: h2Host } : {}),
-          path: vless.h2?.path || '/',
-        };
-      } else if (vless.network === 'xhttp' || vless.network === 'splithttp' || (cfg && (cfg.xhttp || cfg.obfs === 'xhttp'))) {
-        base.network = 'xhttp';
-        base['xhttp-opts'] = {
-          mode: vless.xhttp?.mode || cfg?.xhttp?.mode || 'auto',
-          path: vless.xhttp?.path || cfg?.xhttp?.path || vless.ws?.path || '/xhttp',
-          ...(vless.xhttp?.host || cfg?.xhttp?.host ? { host: vless.xhttp?.host || cfg?.xhttp?.host } : {}),
-        };
-      }
+      applyCommonTransportOpts(base, vless, cfg);
       break;
     }
 
@@ -238,27 +296,7 @@ export function proxyNodeToMihomo(node: ProxyNode): Record<string, any> {
         if ((vmess as any).skipCertVerify) base['skip-cert-verify'] = true;
       }
 
-      if (vmess.network === 'ws' && vmess.ws) {
-        base['ws-opts'] = {
-          path: vmess.ws.path || '/',
-          headers: sanitizePlainValue(vmess.ws.headers || {}) as Record<string, string>,
-        };
-      } else if (vmess.network === 'grpc' && vmess.grpc) {
-        base['grpc-opts'] = {
-          'grpc-service-name': vmess.grpc.serviceName || '',
-        };
-      } else if (vmess.network === 'h2') {
-        const h2Host =
-          vmess.h2?.host && vmess.h2.host.length > 0
-            ? vmess.h2.host
-            : vmess.sni
-              ? [vmess.sni]
-              : undefined;
-        base['h2-opts'] = {
-          ...(h2Host ? { host: h2Host } : {}),
-          path: vmess.h2?.path || '/',
-        };
-      }
+      applyCommonTransportOpts(base, vmess, cfg);
       break;
     }
 
@@ -432,6 +470,32 @@ export function proxyNodeToMihomo(node: ProxyNode): Record<string, any> {
       if (wg.presharedKey) base['preshared-key'] = wg.presharedKey;
       if (Array.isArray(wg.reserved) && wg.reserved.length === 3) base.reserved = wg.reserved;
       if (wg.mtu) base.mtu = wg.mtu;
+      if (Array.isArray(wg.peers) && wg.peers.length > 0) {
+        const mappedPeers = wg.peers
+          .map((peer) => {
+            if (!peer || typeof peer !== 'object' || !peer.publicKey) return null;
+            const parsedEndpoint = parseWireGuardPeerEndpoint(String(peer.endpoint || ''), node.port);
+            const peerServer = parsedEndpoint?.server || node.server;
+            const peerPort = parsedEndpoint?.port || node.port;
+            if (!peerServer || !peerPort) return null;
+            const mihomoPeer: Record<string, any> = {
+              server: peerServer,
+              port: peerPort,
+              'public-key': peer.publicKey,
+            };
+            if (Array.isArray(peer.allowedIps) && peer.allowedIps.length > 0) {
+              mihomoPeer['allowed-ips'] = peer.allowedIps.filter(
+                (ip): ip is string => typeof ip === 'string' && ip.trim().length > 0
+              );
+            }
+            return mihomoPeer;
+          })
+          .filter((p): p is Record<string, any> => p !== null);
+
+        if (mappedPeers.length > 0) {
+          base.peers = mappedPeers;
+        }
+      }
       break;
     }
 

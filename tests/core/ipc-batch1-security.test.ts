@@ -1,8 +1,12 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'fs';
+import http from 'http';
+import net from 'net';
 import os from 'os';
 import path from 'path';
+import { getPreferredPhysicalIPv4 } from '../../src/main/network/interface-utils';
+import { getPhysicalInterfaceName, measureTargetThroughProxy } from '../../src/main/services/speed-tester';
 import {
   previewParseSubscriptionContent,
   registerIpcHandlers,
@@ -378,5 +382,159 @@ describe('Batch 1 IPC 边界与本地订阅沙箱安全防回归测试', () => {
     );
     assert.strictEqual(uriRes.count, 1);
     assert.strictEqual(uriRes.firstNodeName, 'Node-One');
+  });
+
+  it('6. getPreferredPhysicalIPv4: 过滤虚拟网卡与无效 IP，按私网段与物理网卡名优先级返回', () => {
+    const info = (address: string, internal = false, family: 'IPv4' | 'IPv6' = 'IPv4'): os.NetworkInterfaceInfo =>
+      ({
+        address,
+        netmask: '255.255.255.0',
+        family,
+        mac: '00:00:00:00:00:00',
+        internal,
+        cidr: `${address}/24`,
+      }) as os.NetworkInterfaceInfo;
+
+    // 包含 Meta/NexLink/vEthernet/WSL/VMware/Docker/utun/Tailscale/ZeroTier/Clash/TAP/198.18.*/169.254.*
+    const res1 = getPreferredPhysicalIPv4({
+      Loopback: [info('127.0.0.1', true)],
+      Meta: [info('198.18.0.1')],
+      NexLink: [info('192.168.99.1')],
+      'vEthernet (WSL)': [info('172.25.16.1')],
+      'VMware Network Adapter VMnet8': [info('192.168.188.1')],
+      'Docker Desktop': [info('192.168.65.1')],
+      utun3: [info('198.18.0.2')],
+      Tailscale: [info('100.64.0.1')],
+      'ZeroTier One': [info('10.147.20.1')],
+      Clash: [info('198.18.0.5')],
+      'TAP-Windows Adapter': [info('10.0.8.2')],
+      'Custom LinkLocal': [info('169.254.12.34')],
+      'enp3s0': [info('172.16.5.10')],
+      'CorpVPN': [info('10.10.1.50')],
+      'WLAN': [info('192.168.1.105')],
+    });
+    assert.deepStrictEqual(res1, { name: 'WLAN', address: '192.168.1.105' });
+
+    // 验证 192.168.* > 10.* > 172.16-31.* 且不误杀 Ethernet
+    const res2 = getPreferredPhysicalIPv4({
+      'Ethernet': [info('172.20.0.8')],
+      'Adapter A': [info('10.2.3.4')],
+    });
+    assert.deepStrictEqual(res2, { name: 'Adapter A', address: '10.2.3.4' });
+
+    const res3 = getPreferredPhysicalIPv4({
+      'Ethernet': [info('172.20.0.8')],
+      'PublicOnly': [info('203.0.113.5')],
+    });
+    assert.deepStrictEqual(res3, { name: 'Ethernet', address: '172.20.0.8' });
+  });
+
+  it('7. getPreferredPhysicalIPv4 兜底逻辑与 SYS_GET_LAN_IP / getPhysicalInterfaceName 集成', async () => {
+    const info = (address: string, internal = false): os.NetworkInterfaceInfo =>
+      ({
+        address,
+        netmask: '255.255.255.0',
+        family: 'IPv4',
+        mac: '00:00:00:00:00:00',
+        internal,
+        cidr: `${address}/24`,
+      }) as os.NetworkInterfaceInfo;
+
+    // 所有适配器均在虚拟黑名单内时，回退至首个非回环、非 198.18.* 的外部 IPv4
+    const fallback = getPreferredPhysicalIPv4({
+      Loopback: [info('127.0.0.1', true)],
+      Meta: [info('198.18.0.1')],
+      'vEthernet (Default Switch)': [info('172.28.112.1')],
+    });
+    assert.deepStrictEqual(fallback, { name: 'vEthernet (Default Switch)', address: '172.28.112.1' });
+
+    // 无任何有效 IPv4 时返回 null
+    assert.strictEqual(
+      getPreferredPhysicalIPv4({
+        Loopback: [info('127.0.0.1', true)],
+        Meta: [info('198.18.0.1')],
+      }),
+      null
+    );
+
+    // 验证真实调用不会抛异常且 IPC 与 speed-tester 复用正常
+    const physicalName = getPhysicalInterfaceName();
+    assert.ok(physicalName === undefined || typeof physicalName === 'string');
+
+    const handlers = new Map<string, (event: any, ...args: any[]) => any>();
+    const mockIpcMain = {
+      removeHandler: (channel: string) => handlers.delete(channel),
+      handle: (channel: string, listener: (event: any, ...args: any[]) => any) => {
+        handlers.set(channel, listener);
+      },
+    };
+    const mockWindow = { isDestroyed: () => true, webContents: { send: () => {} } } as any;
+    registerIpcHandlers(mockWindow, { ipcMainInstance: mockIpcMain });
+    const lanIpHandler = handlers.get(IPC_CHANNELS.SYS_GET_LAN_IP);
+    assert.ok(lanIpHandler);
+    const lanIp = await lanIpHandler({});
+    assert.ok(typeof lanIp === 'string' && net.isIPv4(lanIp));
+  });
+
+  it('8. measureTargetThroughProxy: abort 后到达的 CONNECT socket 会被立即销毁，无连接泄漏', async () => {
+    let serverSocketClosed = false;
+    let serverSocketRef: net.Socket | null = null;
+
+    const proxyServer = http.createServer((_req, res) => {
+      res.writeHead(405);
+      res.end();
+    });
+
+    const connectReceived = new Promise<void>((resolveConnect) => {
+      proxyServer.on('connect', (_req, clientSocket) => {
+        serverSocketRef = clientSocket;
+        clientSocket.resume();
+        clientSocket.on('end', () => {
+          serverSocketClosed = true;
+          clientSocket.destroy();
+        });
+        clientSocket.on('close', () => {
+          serverSocketClosed = true;
+        });
+        clientSocket.on('error', () => {
+          serverSocketClosed = true;
+        });
+        resolveConnect();
+        // 先立刻响应 200 Connection Established，紧邻客户端 abort，触发 connect 与 abort 竞态
+        clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      });
+    });
+
+    await new Promise<void>((resolveListen) => {
+      proxyServer.listen(0, '127.0.0.1', () => resolveListen());
+    });
+
+    const address = proxyServer.address() as net.AddressInfo;
+    const controller = new AbortController();
+
+    try {
+      const measurePromise = measureTargetThroughProxy(
+        address.port,
+        { host: 'example.com', port: 443, path: '/' },
+        controller.signal
+      );
+
+      await connectReceived;
+      controller.abort();
+      const bps = await measurePromise;
+      assert.strictEqual(bps, -1);
+
+      // 等待连接完全关闭并销毁（不超过 500ms）
+      const deadline = Date.now() + 500;
+      while (!serverSocketClosed && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.strictEqual(serverSocketClosed, true, 'abort 竞态下服务端 CONNECT socket 必须及时关闭断开');
+    } finally {
+      if (serverSocketRef && !(serverSocketRef as net.Socket).destroyed) {
+        (serverSocketRef as net.Socket).destroy();
+      }
+      await new Promise<void>((resolveClose) => proxyServer.close(() => resolveClose()));
+    }
   });
 });

@@ -12,8 +12,9 @@ import { MihomoApiClient } from '../core/api-client';
 import { isPortAvailable } from '../core/mihomo-process';
 import { proxyNodeToMihomo } from '../../services/converter/mihomo-generator';
 import { isValidPort, isValidServer } from '../../services/node/node-utils';
+import { getPreferredPhysicalIPv4 } from '../network/interface-utils';
 
-interface SpeedTestTarget {
+export interface SpeedTestTarget {
   host: string;
   port: number;
   path: string;
@@ -38,40 +39,7 @@ export interface SpeedTestProgressItem {
  * 查找物理网卡名称，使测速子进程直连物理网卡出站，避免被活跃的 TUN 虚拟网卡回环劫持
  */
 export function getPhysicalInterfaceName(): string | undefined {
-  try {
-    const ifaces = os.networkInterfaces();
-    for (const [name, addrs] of Object.entries(ifaces)) {
-      const lower = name.toLowerCase();
-      if (
-        lower.includes('meta') ||
-        lower.includes('wintun') ||
-        lower.includes('tun') ||
-        lower.includes('tap') ||
-        lower.includes('docker') ||
-        lower.includes('vmware') ||
-        lower.includes('tailscale') ||
-        lower.includes('wireguard') ||
-        lower.includes('wsl') ||
-        lower.includes('vethernet') ||
-        lower.includes('loopback')
-      ) {
-        continue;
-      }
-      for (const addr of addrs || []) {
-        if (
-          addr.family === 'IPv4' &&
-          !addr.internal &&
-          !addr.address.startsWith('198.18.') &&
-          !addr.address.startsWith('169.254.')
-        ) {
-          return name;
-        }
-      }
-    }
-  } catch {
-    // ignore
-  }
-  return undefined;
+  return getPreferredPhysicalIPv4()?.name;
 }
 
 /**
@@ -169,7 +137,7 @@ function buildSpeedTestMihomoConfig(
 /**
  * 经本地临时 Mihomo HTTP CONNECT 隧道测量单个目标 URL 的下载吞吐速度 (bytes/s)
  */
-async function measureTargetThroughProxy(
+export async function measureTargetThroughProxy(
   proxyPort: number,
   target: SpeedTestTarget,
   abortSignal: AbortSignal
@@ -252,11 +220,19 @@ async function measureTargetThroughProxy(
     connectReq.on('error', (err) => finish(-1, `CONNECT 错误: ${err.message}`));
 
     connectReq.on('connect', (res, socket) => {
+      if (settled || abortSignal.aborted) {
+        try { socket.destroy(); } catch { /* ignore */ }
+        return;
+      }
       if (res.statusCode !== 200) {
-        socket.destroy();
+        try { socket.destroy(); } catch { /* ignore */ }
         return finish(-1, `CONNECT 状态码 ${res.statusCode}`);
       }
       connectSocket = socket;
+      socket.once('error', (err) => {
+        if (firstPayloadAt > 0) finalizeMeasured();
+        else finish(-1, `Socket 错误: ${err.message}`);
+      });
 
       tlsSocket = tls.connect({
         socket,
@@ -265,12 +241,18 @@ async function measureTargetThroughProxy(
       });
 
       tlsSocket.once('error', (err) => {
+        try { tlsSocket?.destroy(); } catch { /* ignore */ }
+        try { socket.destroy(); } catch { /* ignore */ }
         if (firstPayloadAt > 0) finalizeMeasured();
         else finish(-1, `TLS 错误: ${err.message}`);
       });
 
       tlsSocket.once('secureConnect', () => {
-        if (settled || abortSignal.aborted) return;
+        if (settled || abortSignal.aborted) {
+          try { tlsSocket?.destroy(); } catch { /* ignore */ }
+          try { socket.destroy(); } catch { /* ignore */ }
+          return finish(-1, 'aborted');
+        }
         const httpReq = [
           `GET ${target.path} HTTP/1.1`,
           `Host: ${target.host}`,

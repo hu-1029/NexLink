@@ -48,6 +48,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   mixedPort: 7890,
   apiPort: 9097,
   allowLan: false,
+  ipv6: false,
   logLevel: 'info',
   logLevelMigrated: false,
   mode: 'rule',

@@ -356,12 +356,15 @@ export function parseVmess(rawUri: string, subscriptionId: string = ''): ProxyNo
       const net = (data.net || 'tcp').toLowerCase();
       const tls = (data.tls || 'none').toLowerCase();
       const country = detectCountry(name, server);
+      const normalizedNet = ['ws', 'grpc', 'h2', 'tcp', 'xhttp', 'splithttp'].includes(net)
+        ? (net === 'splithttp' ? 'xhttp' : (net as VmessConfig['network']))
+        : 'tcp';
 
       const vmessConfig: VmessConfig = {
         uuid,
         alterId: Number(data.aid) || 0,
         cipher: data.scy || 'auto',
-        network: ['ws', 'grpc', 'h2', 'tcp'].includes(net) ? net : 'tcp',
+        network: normalizedNet,
         security: tls === 'tls' ? 'tls' : 'none',
         sni: data.sni || data.peer || data.host || undefined,
         alpn: data.alpn ? String(data.alpn).split(',').map((s: string) => s.trim()).filter(Boolean) : undefined,
@@ -369,23 +372,31 @@ export function parseVmess(rawUri: string, subscriptionId: string = ''): ProxyNo
         skipCertVerify:
           parseBooleanParam(String(data['skip-cert-verify'] ?? data.allowInsecure ?? data.insecure ?? '')) || undefined,
         ws:
-          net === 'ws'
+          normalizedNet === 'ws'
             ? {
                 path: data.path || '/',
                 headers: data.host ? { Host: data.host } : undefined,
               }
             : undefined,
         grpc:
-          net === 'grpc'
+          normalizedNet === 'grpc'
             ? {
                 serviceName: data.path || data.serviceName || undefined,
               }
             : undefined,
         h2:
-          net === 'h2'
+          normalizedNet === 'h2'
             ? {
                 path: data.path || '/',
                 host: data.host ? String(data.host).split(',').map((s: string) => s.trim()).filter(Boolean) : undefined,
+              }
+            : undefined,
+        xhttp:
+          normalizedNet === 'xhttp'
+            ? {
+                path: data.path || '/xhttp',
+                host: data.host || undefined,
+                mode: data.mode || 'auto',
               }
             : undefined,
       };
@@ -448,13 +459,15 @@ export function parseVmess(rawUri: string, subscriptionId: string = ''): ProxyNo
       params.get('obfs') ||
       ''
     ).toLowerCase();
-    let net: 'ws' | 'grpc' | 'h2' | 'tcp' = 'tcp';
+    let net: 'ws' | 'grpc' | 'h2' | 'tcp' | 'xhttp' | 'splithttp' = 'tcp';
     if (rawNet === 'websocket' || rawNet === 'ws') {
       net = 'ws';
     } else if (rawNet === 'grpc') {
       net = 'grpc';
     } else if (rawNet === 'h2' || rawNet === 'http') {
       net = 'h2';
+    } else if (rawNet === 'xhttp' || rawNet === 'splithttp') {
+      net = 'xhttp';
     } else if (!rawNet && params.has('path')) {
       net = 'ws';
     }
@@ -530,6 +543,14 @@ export function parseVmess(rawUri: string, subscriptionId: string = ''): ProxyNo
             ? {
                 path: wsPath,
                 host: wsHost ? wsHost.split(',').map((s) => s.trim()).filter(Boolean) : undefined,
+              }
+            : undefined,
+        xhttp:
+          net === 'xhttp'
+            ? {
+                path: params.get('path') || '/xhttp',
+                host: wsHost,
+                mode: params.get('mode') || 'auto',
               }
             : undefined,
       },
@@ -1189,7 +1210,9 @@ export function parseWireGuard(rawUri: string, subscriptionId: string = ''): Pro
 
   const presharedKey =
     params.get('presharedkey') || params.get('presharedKey') || params.get('preshared-key') || undefined;
-  const mtu = params.get('mtu') ? Number(params.get('mtu')) : 1420;
+  const rawMtu = params.get('mtu')?.trim();
+  const parsedMtu = rawMtu && /^\d+$/.test(rawMtu) ? Number(rawMtu) : NaN;
+  const mtu = Number.isInteger(parsedMtu) && parsedMtu >= 576 && parsedMtu <= 9000 ? parsedMtu : 1420;
 
   const wgConfig: WireGuardConfig = {
     privateKey,

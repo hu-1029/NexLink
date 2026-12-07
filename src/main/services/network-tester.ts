@@ -1,7 +1,7 @@
 import net from 'net';
-import os from 'os';
 import { execFile } from 'child_process';
 import type { MihomoProcessManager } from '../core/mihomo-process';
+import { getPreferredPhysicalIPv4 } from '../network/interface-utils';
 
 const SAFE_HOST_REGEX = /^[a-zA-Z0-9._:-]+$/;
 
@@ -16,40 +16,7 @@ export class NetworkTester {
    * 自动发现宿主机真实物理网卡 IPv4 地址 (绕过 TUN / Fake-IP 虚拟网卡劫持)
    */
   private getPhysicalLocalAddress(): string | undefined {
-    try {
-      const ifaces = os.networkInterfaces();
-      for (const [name, addrs] of Object.entries(ifaces)) {
-        const lower = name.toLowerCase();
-        if (
-          lower.includes('meta') ||
-          lower.includes('wintun') ||
-          lower.includes('tun') ||
-          lower.includes('tap') ||
-          lower.includes('docker') ||
-          lower.includes('vmware') ||
-          lower.includes('tailscale') ||
-          lower.includes('wireguard') ||
-          lower.includes('wsl') ||
-          lower.includes('vethernet') ||
-          lower.includes('loopback')
-        ) {
-          continue;
-        }
-        for (const a of addrs || []) {
-          if (
-            a.family === 'IPv4' &&
-            !a.internal &&
-            !a.address.startsWith('198.18.') &&
-            !a.address.startsWith('169.254.')
-          ) {
-            return a.address;
-          }
-        }
-      }
-    } catch {
-      // 容错兜底
-    }
-    return undefined;
+    return getPreferredPhysicalIPv4()?.address;
   }
 
   /**
