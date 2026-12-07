@@ -4,11 +4,14 @@
  * 本地 127.0.0.1 独立密钥 RESTful API 对接、流量实时推送与 Windows 代理安全回滚
  */
 
-import { ChildProcess, execFileSync, spawn } from 'child_process';
+import { ChildProcess, execFile, execFileSync, spawn } from 'child_process';
 import crypto from 'crypto';
 import fs from 'fs';
 import net from 'net';
 import path from 'path';
+import util from 'util';
+
+const execFileAsync = util.promisify(execFile);
 import type { AppSettings, CoreLifecycleState, CoreStatus, LogItem, ProxyNode, TrafficStats, TunServiceStatus } from '../../shared/types';
 import { resolveCoreLifecycleState } from '../../shared/core-status';
 import { isCurrentProcessAdmin } from '../network/tun-checker';
@@ -75,6 +78,36 @@ export async function canConnectToPort(
 }
 
 /**
+ * 解析 netstat -ano -p tcp 输出并提取指定端口上的 LISTENING PID 映射
+ */
+function parseNetstatListeningPids(out: string, ports: number[]): Map<number, number[]> {
+  const result = new Map<number, Set<number>>();
+  const validPorts = new Set(ports.filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535));
+  for (const p of validPorts) {
+    result.set(p, new Set<number>());
+  }
+  if (validPorts.size === 0) return new Map();
+
+  for (const line of out.split(/\r?\n/)) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length < 5 || parts[3] !== 'LISTENING') continue;
+    const colonIdx = parts[1].lastIndexOf(':');
+    if (colonIdx === -1) continue;
+    const port = parseInt(parts[1].slice(colonIdx + 1), 10);
+    const set = result.get(port);
+    if (!set) continue;
+    const pid = parseInt(parts[4], 10);
+    if (!isNaN(pid) && pid > 0) set.add(pid);
+  }
+
+  const output = new Map<number, number[]>();
+  for (const [port, set] of result.entries()) {
+    output.set(port, Array.from(set));
+  }
+  return output;
+}
+
+/**
  * 检测本地指定端口当前是否处于 LISTENING 监听状态，并提取其 OwningProcess PID
  */
 export function getListeningPidsForPort(port: number): number[] {
@@ -86,18 +119,25 @@ export function getListeningPidsForPort(port: number): number[] {
       timeout: 2000,
       windowsHide: true,
     });
-    const suffix = `:${port}`;
-    const pids = new Set<number>();
-    for (const line of out.split(/\r?\n/)) {
-      const parts = line.trim().split(/\s+/);
-      if (parts.length >= 5 && parts[3] === 'LISTENING' && parts[1].endsWith(suffix)) {
-        const pid = parseInt(parts[4], 10);
-        if (!isNaN(pid) && pid > 0) pids.add(pid);
-      }
-    }
-    return Array.from(pids);
+    return parseNetstatListeningPids(out, [port]).get(port) || [];
   } catch {
     return [];
+  }
+}
+
+async function getListeningPidsMapAsync(ports: number[]): Promise<Map<number, number[]>> {
+  if (process.platform !== 'win32') return new Map();
+  const validPorts = ports.filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535);
+  if (validPorts.length === 0) return new Map();
+  try {
+    const { stdout } = await execFileAsync('netstat.exe', ['-ano', '-p', 'tcp'], {
+      encoding: 'utf8',
+      timeout: 2000,
+      windowsHide: true,
+    });
+    return parseNetstatListeningPids(stdout, validPorts);
+  } catch {
+    return new Map();
   }
 }
 
@@ -404,15 +444,35 @@ export function buildWin32HandleVerifyAndTerminateScript(
  * - 身份无法确认或进程已退出时必须放弃终止（fail-closed）。
  * - 绝不调用 taskkill /PID。
  */
-export function terminateVerifiedOrphanProcess(
+function buildOrphanVerifyEncodedCommand(
+  pid: number,
+  expectedExePath?: string,
+  expectedRuntimeDir?: string,
+  expectedStartedAt?: number
+): string {
+  const script = buildWin32HandleVerifyAndTerminateScript(
+    pid,
+    expectedExePath,
+    expectedRuntimeDir,
+    expectedStartedAt
+  );
+  return Buffer.from(script, 'utf16le').toString('base64');
+}
+
+function parseOrphanTerminateResult(stdout: string): boolean {
+  const trimmed = (stdout || '').trim();
+  if (!trimmed) return false;
+  const parsed = JSON.parse(trimmed) as { terminated?: boolean; reason?: string };
+  return Boolean(parsed?.terminated);
+}
+
+function tryTerminateOrphanViaDeps(
   pid: number,
   expectedExePath?: string,
   expectedRuntimeDir?: string,
   expectedStartedAt?: number,
   deps?: TerminateOrphanDeps
-): boolean {
-  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
-
+): boolean | null {
   if (deps?.openHandle) {
     const handle = deps.openHandle(pid);
     if (!handle) return false;
@@ -432,27 +492,84 @@ export function terminateVerifiedOrphanProcess(
   if (deps?.runNativeWin32) {
     return Boolean(deps.runNativeWin32(pid, expectedExePath, expectedRuntimeDir, expectedStartedAt)?.terminated);
   }
+  return null;
+}
+
+export function terminateVerifiedOrphanProcess(
+  pid: number,
+  expectedExePath?: string,
+  expectedRuntimeDir?: string,
+  expectedStartedAt?: number,
+  deps?: TerminateOrphanDeps
+): boolean {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
+
+  const depsResult = tryTerminateOrphanViaDeps(
+    pid,
+    expectedExePath,
+    expectedRuntimeDir,
+    expectedStartedAt,
+    deps
+  );
+  if (depsResult !== null) return depsResult;
 
   if (process.platform !== 'win32') {
     return false;
   }
 
   try {
-    const script = buildWin32HandleVerifyAndTerminateScript(
+    const encoded = buildOrphanVerifyEncodedCommand(
       pid,
       expectedExePath,
       expectedRuntimeDir,
       expectedStartedAt
     );
-    const encoded = Buffer.from(script, 'utf16le').toString('base64');
     const out = execFileSync(
       'powershell.exe',
       ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
       { encoding: 'utf8', timeout: 3500, windowsHide: true }
-    ).trim();
-    if (!out) return false;
-    const parsed = JSON.parse(out) as { terminated?: boolean; reason?: string };
-    return Boolean(parsed?.terminated);
+    );
+    return parseOrphanTerminateResult(out);
+  } catch {
+    return false;
+  }
+}
+
+export async function terminateVerifiedOrphanProcessAsync(
+  pid: number,
+  expectedExePath?: string,
+  expectedRuntimeDir?: string,
+  expectedStartedAt?: number,
+  deps?: TerminateOrphanDeps
+): Promise<boolean> {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
+
+  const depsResult = tryTerminateOrphanViaDeps(
+    pid,
+    expectedExePath,
+    expectedRuntimeDir,
+    expectedStartedAt,
+    deps
+  );
+  if (depsResult !== null) return depsResult;
+
+  if (process.platform !== 'win32') {
+    return false;
+  }
+
+  try {
+    const encoded = buildOrphanVerifyEncodedCommand(
+      pid,
+      expectedExePath,
+      expectedRuntimeDir,
+      expectedStartedAt
+    );
+    const { stdout } = await execFileAsync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+      { encoding: 'utf8', timeout: 3500, windowsHide: true }
+    );
+    return parseOrphanTerminateResult(stdout);
   } catch {
     return false;
   }
@@ -914,7 +1031,7 @@ export class MihomoProcessManager {
   private async killOrphanedMihomo(): Promise<void> {
     const rec = this.readAndConsumePidFile();
     if (rec) {
-      const terminated = terminateVerifiedOrphanProcess(
+      const terminated = await terminateVerifiedOrphanProcessAsync(
         rec.pid,
         rec.exePath || this.mihomoExePath,
         rec.runtimeDir || this.runtimeDir,
@@ -926,7 +1043,7 @@ export class MihomoProcessManager {
         console.log(`[MihomoProcess] PID 文件记录的 PID ${rec.pid} 未通过归属校验或已退出，跳过清理`);
       }
     }
-    this.cleanupTunRoutesSync();
+    await this.cleanupTunRoutesAsync();
   }
 
   /**
@@ -942,6 +1059,44 @@ export class MihomoProcessManager {
         }
       }
     }
+  }
+
+  /**
+   * 异步检测并清理霸占指定端口的残留 mihomo 进程（避免阻塞主进程事件循环）
+   */
+  public async autoHealPortCollisionsAsync(ports: number[]): Promise<void> {
+    if (process.platform !== 'win32') return;
+    const pidMap = await getListeningPidsMapAsync(ports);
+    for (const [port, pids] of pidMap.entries()) {
+      for (const pid of pids) {
+        if (await terminateVerifiedOrphanProcessAsync(pid, this.mihomoExePath, this.runtimeDir)) {
+          console.log(`[MihomoProcess] 发现端口 ${port} 被本客户端残留 mihomo 核心 (PID ${pid}) 占用，已通过原生句柄安全终止`);
+        }
+      }
+    }
+  }
+
+  /**
+   * 异步清理残留的 TUN 路由黑洞与 Fake-IP 映射，并同步刷新 Windows 系统 DNS 解析器缓存（非阻塞）
+   */
+  public async cleanupTunRoutesAsync(): Promise<void> {
+    if (process.platform !== 'win32') return;
+    if (!this.tunActivatedInSession) return;
+    this.tunActivatedInSession = false;
+
+    const runIgnore = (file: string, args: string[], timeout: number) =>
+      execFileAsync(file, args, { timeout, windowsHide: true }).catch(() => {});
+
+    await Promise.all([
+      runIgnore('route.exe', ['delete', '0.0.0.0', '198.18.0.2'], 1500),
+      runIgnore('route.exe', ['delete', '198.18.0.0'], 1500),
+      runIgnore(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', 'Clear-DnsClientCache -ErrorAction SilentlyContinue'],
+        2000
+      ),
+      runIgnore('ipconfig.exe', ['/flushdns'], 1500),
+    ]);
   }
 
   /**
@@ -1004,7 +1159,7 @@ export class MihomoProcessManager {
   /**
    * 强力终极清算：确保本软件关联的 Mihomo 进程被彻底杀死，绝不允许任何孤儿进程留在后台霸占端口
    */
-  public forceKillAllSync(skipPid?: number): void {
+  public forceKillAllSync(skipPid?: number, options?: { skipRouteCleanup?: boolean }): void {
     this.stopServiceWatchdog();
     const rec = this.readAndConsumePidFile();
     const proc = this.process;
@@ -1033,7 +1188,9 @@ export class MihomoProcessManager {
     const apiPort = this.currentStatus.apiPort || 9097;
     this.autoHealPortCollisions([mixedPort, apiPort]);
 
-    this.cleanupTunRoutesSync();
+    if (!options?.skipRouteCleanup) {
+      this.cleanupTunRoutesSync();
+    }
     this.currentStatus.running = false;
     this.currentStatus.tunActive = false;
     if (!this.isStopping && this.currentStatus.state !== 'starting') {
@@ -1105,7 +1262,7 @@ export class MihomoProcessManager {
 
       // 4. 清理残留孤儿进程并对端口执行智能自愈
       await this.killOrphanedMihomo();
-      this.autoHealPortCollisions([mixedPort, apiPort]);
+      await this.autoHealPortCollisionsAsync([mixedPort, apiPort]);
 
       // 5. 端口占用预检与智能自愈：在拉起前检查代理端口与控制端口
       let isMixedPortAvail = await isPortAvailable(mixedPort);
@@ -1113,7 +1270,7 @@ export class MihomoProcessManager {
 
       // 若端口暂时未释放，尝试自愈清理并重试
       if (!isMixedPortAvail || !isApiPortAvail) {
-        this.autoHealPortCollisions([mixedPort, apiPort]);
+        await this.autoHealPortCollisionsAsync([mixedPort, apiPort]);
         for (let i = 0; i < 8; i++) {
           await new Promise((resolve) => setTimeout(resolve, 80));
           if (!isMixedPortAvail) isMixedPortAvail = await isPortAvailable(mixedPort);
@@ -1124,8 +1281,9 @@ export class MihomoProcessManager {
 
       // 若仍被占用，二次终极核销清理孤儿进程并再次探测
       if (!isMixedPortAvail || !isApiPortAvail) {
-        this.forceKillAllSync();
-        this.autoHealPortCollisions([mixedPort, apiPort]);
+        this.forceKillAllSync(undefined, { skipRouteCleanup: true });
+        await this.cleanupTunRoutesAsync();
+        await this.autoHealPortCollisionsAsync([mixedPort, apiPort]);
         for (let i = 0; i < 5; i++) {
           await new Promise((resolve) => setTimeout(resolve, 100));
           if (!isMixedPortAvail) isMixedPortAvail = await isPortAvailable(mixedPort);
@@ -1554,7 +1712,7 @@ export class MihomoProcessManager {
     // 1. 停止流量监听、日志监听及其自动重连定时器
     this.detachRealtimeStreams();
     try {
-      storageManager.flushTrafficHistory();
+      await storageManager.flushAllAsync();
     } catch (_e) {
       void _e;
     }
@@ -1589,7 +1747,8 @@ export class MihomoProcessManager {
     this.closeLogStream();
 
     // 4. 清算可能残留的孤儿进程与路由黑洞（跳过已由活跃句柄安全终止的同一 PID，杜绝重复终止）
-    this.forceKillAllSync(killedLive ? proc?.pid : undefined);
+    this.forceKillAllSync(killedLive ? proc?.pid : undefined, { skipRouteCleanup: true });
+    await this.cleanupTunRoutesAsync();
 
     if (wasTunActive) {
       await tunServiceManager.cleanupRoutesViaService().catch(() => {});
@@ -1607,7 +1766,7 @@ export class MihomoProcessManager {
 
     // 6. 若端口依然未释放，主动执行端口自愈核销
     if (!(await isPortAvailable(mixedPort)) || !(await isPortAvailable(apiPort))) {
-      this.autoHealPortCollisions([mixedPort, apiPort]);
+      await this.autoHealPortCollisionsAsync([mixedPort, apiPort]);
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
 
@@ -1763,7 +1922,7 @@ export class MihomoProcessManager {
           await restoreFn(mixedPort).catch(() => false);
         }
 
-        this.cleanupTunRoutesSync();
+        await this.cleanupTunRoutesAsync();
         if (svcStatus?.reachable) {
           const cleanupSvcFn =
             this.serviceWatchdogHooks?.cleanupRoutesViaService ??
@@ -1957,8 +2116,8 @@ export class MihomoProcessManager {
 
       // 若从 TUN 开启状态切换为关闭状态，必须清空旧 TUN 路由与系统 DNS 缓存
       if (wasTunActive && !effectiveSettings.tunMode) {
-        console.log('[MihomoProcess] TUN 模式已关闭，正在同步清理路由残留与刷新系统 DNS 缓存...');
-        this.cleanupTunRoutesSync();
+        console.log('[MihomoProcess] TUN 模式已关闭，正在清理路由残留与刷新系统 DNS 缓存...');
+        await this.cleanupTunRoutesAsync();
         tunServiceManager.cleanupRoutesViaService().catch(() => {});
       }
 

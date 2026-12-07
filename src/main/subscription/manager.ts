@@ -505,7 +505,7 @@ export class SubscriptionManager {
 
     // 基于指纹算法进行节点去重
     const aggregated = deduplicateNodes([...subNodes, ...manualNodes]);
-    this.storage.saveNodes(aggregated);
+    await this.storage.saveNodesAsync(aggregated);
 
     // 检查当前选中的节点或出站模式是否依然有效
     const currentState = this.storage.getState();

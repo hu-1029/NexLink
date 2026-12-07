@@ -80,7 +80,7 @@ describe('周期流量持久化与统计聚合单元测试 (traffic-stats)', () 
     assert.strictEqual(clean.totalDown, 456);
   });
 
-  it('4. StorageManager 应节流记录并支持 flushTrafficHistory 持久化与重启恢复', () => {
+  it('4. StorageManager 应节流记录并支持 flushTrafficHistory 持久化与重启恢复', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexlink_traffic_store_'));
     try {
       const store1 = new StorageManager(tmpDir);
@@ -118,6 +118,15 @@ describe('周期流量持久化与统计聚合单元测试 (traffic-stats)', () 
       assert.strictEqual(nextDaySummary.sevenDayDown, 3072);
       assert.strictEqual(nextDaySummary.totalUp, 1536);
       assert.strictEqual(nextDaySummary.totalDown, 3072);
+
+      // P0-3b: 验证超过节流阈值时 recordTraffic 自动走异步队列落盘，且 flushAllAsync 可等待其持久化
+      const t3 = new Date(Date.now() + 60_000);
+      store2.recordTraffic(2048, 4096, t3, 1);
+      await store2.flushAllAsync();
+      const store3 = new StorageManager(tmpDir);
+      const afterAsyncFlush = store3.getTrafficSummary(t3);
+      assert.strictEqual(afterAsyncFlush.totalUp, 1536 + 2048);
+      assert.strictEqual(afterAsyncFlush.totalDown, 3072 + 4096);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

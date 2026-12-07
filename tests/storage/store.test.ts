@@ -117,8 +117,61 @@ describe('持久化存储 StorageManager 单元测试', () => {
     }
   });
 
+  it('5. P0-3b: saveNodesAsync 串行合并落盘、并发同步覆盖不回退，且 flushAllSync 兜底刷盘不丢数据', async () => {
+    const asyncDir = path.join(os.tmpdir(), `nexlink_test_async_nodes_${Date.now()}`);
+    const asyncStore = new StorageManager(asyncDir);
+    try {
+      const makeNode = (id: string, delay?: number): ProxyNode => ({
+        id,
+        name: `Node-${id}`,
+        type: 'vless',
+        server: '1.1.1.1',
+        port: 443,
+        delay,
+      });
+
+      // 连续触发多次高频 saveNodesAsync，应串行合并最终落盘为最后一次状态
+      const p1 = asyncStore.saveNodesAsync([makeNode('n1', 100)]);
+      const p2 = asyncStore.saveNodesAsync([makeNode('n1', 80), makeNode('n2', 90)]);
+      const p3 = asyncStore.saveNodesAsync([makeNode('n1', 50), makeNode('n2', 60), makeNode('n3', 70)]);
+      await Promise.all([p1, p2, p3]);
+
+      const reloaded1 = new StorageManager(asyncDir);
+      assert.strictEqual(reloaded1.getNodes().length, 3);
+      assert.strictEqual(reloaded1.getNodes()[0].delay, 50);
+
+      // 测试异步排队期间立即执行 flushAllSync 兜底（模拟 SIGINT/before-quit）：最终磁盘数据必须是最新状态
+      const pLate = asyncStore.saveNodesAsync([makeNode('final-node', 42)]);
+      asyncStore.flushAllSync();
+      await pLate;
+
+      const reloaded2 = new StorageManager(asyncDir);
+      assert.strictEqual(reloaded2.getNodes().length, 1);
+      assert.strictEqual(reloaded2.getNodes()[0].id, 'final-node');
+      assert.strictEqual(reloaded2.getNodes()[0].delay, 42);
+
+      // 回归测试：当 nodes.json 落盘失败时必须快速 reject，绝不进入无限重试自旋循环
+      const failDir = path.join(os.tmpdir(), `nexlink_test_async_fail_${Date.now()}`);
+      fs.mkdirSync(path.join(failDir, 'nodes.json'), { recursive: true });
+      try {
+        const failStore = new StorageManager(failDir);
+        await assert.rejects(
+          () => failStore.saveNodesAsync([makeNode('bad', 99)]),
+          '目标文件被同名目录占用时 saveNodesAsync 必须 reject'
+        );
+        // 等待短时间确认队列已停止而非在后台无限重试
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        assert.strictEqual((failStore as any).activeFlushPromise, null, '写入失败后异步队列必须停止，严禁无限自旋');
+      } finally {
+        fs.rmSync(failDir, { recursive: true, force: true });
+      }
+    } finally {
+      fs.rmSync(asyncDir, { recursive: true, force: true });
+    }
+  });
+
   // 测试后清理临时目录
-  it('5. 安全清理临时存储目录', () => {
+  it('6. 安全清理临时存储目录', () => {
     try {
       fs.rmSync(testDir, { recursive: true, force: true });
     } catch {

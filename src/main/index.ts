@@ -759,7 +759,7 @@ export async function bootstrap(): Promise<void> {
       void _e;
     }
     try {
-      storageManager.flushTrafficHistory();
+      storageManager.flushAllSync();
     } catch (_e) {
       void _e;
     }
@@ -806,6 +806,15 @@ export async function bootstrap(): Promise<void> {
       isFinalCleanupDone = true;
     } else {
       runEmergencyCleanupOnce();
+    }
+    try {
+      await storageManager.flushAllAsync();
+    } catch {
+      try {
+        storageManager.flushAllSync();
+      } catch (_syncErr) {
+        void _syncErr;
+      }
     }
 
     isGracefulQuitDone = true;

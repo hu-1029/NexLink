@@ -436,4 +436,17 @@ describe('Batch 4 Service 看门狗、热重载 mode/TUN 同步与退出/调试�
     const setModeBlock = mihomoSrc.slice(setModeIdx, setModeIdx + 220);
     assert.ok(setModeBlock.includes('this.withLifecycleLock('), 'setMode 必须套用 withLifecycleLock');
   });
+
+  it('8. P0-3b: hotReloadOrRestartInternal 与 stopInternal 使用 cleanupTunRoutesAsync，main 退出流程调用 flushAllSync', () => {
+    const mihomoSrc = fs.readFileSync(path.resolve('src/main/core/mihomo-process.ts'), 'utf8');
+    const hotIdx = mihomoSrc.indexOf('private async hotReloadOrRestartInternal(');
+    const hotEndIdx = mihomoSrc.indexOf('public getStatus(): CoreStatus');
+    const hotBody = mihomoSrc.slice(hotIdx, hotEndIdx);
+    assert.ok(hotBody.includes('cleanupTunRoutesAsync()'), 'hotReloadOrRestartInternal 必须使用异步 cleanupTunRoutesAsync');
+    assert.equal(hotBody.includes('cleanupTunRoutesSync()'), false, 'hotReloadOrRestartInternal 异步路径禁止同步阻塞 cleanupTunRoutesSync');
+
+    const mainSrc = fs.readFileSync(path.resolve('src/main/index.ts'), 'utf8');
+    assert.ok(mainSrc.includes('storageManager.flushAllSync()'), '紧急清理/退出兜底必须调用 storageManager.flushAllSync()');
+    assert.ok(mainSrc.includes('storageManager.flushAllAsync()'), 'before-quit 必须调用 storageManager.flushAllAsync()');
+  });
 });

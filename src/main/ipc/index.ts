@@ -729,8 +729,8 @@ export function registerIpcHandlers(
     return storageManager.getData();
   });
 
-  ipcMain.handle(IPC_CHANNELS.DATA_SAVE_NODES, (_, nodes: ProxyNode[]) => {
-    storageManager.saveNodes(nodes);
+  ipcMain.handle(IPC_CHANNELS.DATA_SAVE_NODES, async (_, nodes: ProxyNode[]) => {
+    await storageManager.saveNodesAsync(nodes);
     return true;
   });
 

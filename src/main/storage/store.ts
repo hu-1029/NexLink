@@ -74,7 +74,20 @@ export class StorageManager {
     totalDown: 0,
   };
   private trafficDirty = false;
+  private trafficFlushRequested = false;
+  private trafficChangeSeq = 0;
+  private trafficSyncSeq = 0;
   private lastTrafficFlushAt = 0;
+  private nodesDirty = false;
+  private nodesPendingDiskFlush = false;
+  private nodesAsyncSeq = 0;
+  private nodesSyncSeq = 0;
+  private activeFlushPromise: Promise<void> | null = null;
+  private pendingNodesWaiters: Array<{
+    seq: number;
+    resolve: () => void;
+    reject: (err: unknown) => void;
+  }> = [];
 
   constructor(storageDir?: string) {
     if (storageDir) {
@@ -207,6 +220,157 @@ export class StorageManager {
     }
   }
 
+  private async atomicWriteRawAsync(
+    filename: string,
+    jsonStr: string,
+    isSuperseded: () => boolean
+  ): Promise<{ written: boolean; superseded: boolean }> {
+    if (!this.baseDir) {
+      throw new Error(`StorageManager 尚未初始化存储目录，无法持久化写入 ${filename}`);
+    }
+    const filePath = this.getFilePath(filename);
+    const uniq = `${Date.now()}_${process.pid}_${Math.random().toString(36).slice(2, 8)}`;
+    const tempPath = `${filePath}.tmp_${uniq}`;
+    const bakPath = `${filePath}.bak`;
+    const bakTmpPath = `${bakPath}.tmp_${uniq}`;
+    try {
+      const handle = await fs.promises.open(tempPath, 'w');
+      try {
+        await handle.writeFile(jsonStr, 'utf8');
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+
+      if (isSuperseded()) {
+        await fs.promises.unlink(tempPath).catch(() => {});
+        return { written: false, superseded: true };
+      }
+
+      // 先将上一版完好主文件原子留存到 .bak
+      try {
+        const prevStat = await fs.promises.stat(filePath);
+        if (prevStat.size > 0) {
+          await fs.promises.copyFile(filePath, bakTmpPath);
+          if (isSuperseded()) {
+            await fs.promises.unlink(bakTmpPath).catch(() => {});
+            await fs.promises.unlink(tempPath).catch(() => {});
+            return { written: false, superseded: true };
+          }
+          await fs.promises.rename(bakTmpPath, bakPath);
+        }
+      } catch (_e) {
+        void _e;
+        await fs.promises.unlink(bakTmpPath).catch(() => {});
+      }
+
+      if (isSuperseded()) {
+        await fs.promises.unlink(tempPath).catch(() => {});
+        return { written: false, superseded: true };
+      }
+
+      try {
+        await fs.promises.rename(tempPath, filePath);
+      } catch (_renameErr) {
+        void _renameErr;
+        if (isSuperseded()) {
+          await fs.promises.unlink(tempPath).catch(() => {});
+          return { written: false, superseded: true };
+        }
+        await fs.promises.copyFile(tempPath, filePath);
+        await fs.promises.unlink(tempPath).catch(() => {});
+      }
+      return { written: true, superseded: false };
+    } catch (err: any) {
+      console.error(`[Storage] 异步原子写入 ${filename} 异常:`, err?.message || err);
+      await fs.promises.unlink(tempPath).catch(() => {});
+      await fs.promises.unlink(bakTmpPath).catch(() => {});
+      throw err;
+    }
+  }
+
+  private ensureFlushLoop(): void {
+    if (this.activeFlushPromise) {
+      return;
+    }
+    this.activeFlushPromise = this.drainWriteQueue().finally(() => {
+      this.activeFlushPromise = null;
+      // 防止尾部极短时间窗口内新入队任务未被调度
+      if (this.nodesDirty || (this.trafficFlushRequested && this.trafficDirty)) {
+        this.ensureFlushLoop();
+      }
+    });
+  }
+
+  private async drainWriteQueue(): Promise<void> {
+    while (this.nodesDirty || (this.trafficFlushRequested && this.trafficDirty)) {
+      if (this.nodesDirty) {
+        const syncSeq = this.nodesSyncSeq;
+        const maxAsyncSeq = this.nodesAsyncSeq;
+        const jsonStr = JSON.stringify(this.memoryCache.nodes, null, 2);
+        this.nodesDirty = false;
+        try {
+          await this.atomicWriteRawAsync('nodes.json', jsonStr, () => syncSeq !== this.nodesSyncSeq);
+          if (syncSeq === this.nodesSyncSeq && maxAsyncSeq === this.nodesAsyncSeq) {
+            this.nodesPendingDiskFlush = false;
+          }
+          this.resolveNodesWaiters(maxAsyncSeq);
+        } catch (err) {
+          if (syncSeq === this.nodesSyncSeq) {
+            // 保留 nodesPendingDiskFlush 供下次写入或退出 flushAllSync 兜底，绝不重置 nodesDirty 避免失败时无限自旋重试
+            this.nodesPendingDiskFlush = true;
+          }
+          this.rejectNodesWaiters(maxAsyncSeq, err);
+          break;
+        }
+      }
+
+      if (this.trafficFlushRequested && this.trafficDirty) {
+        const syncSeq = this.trafficSyncSeq;
+        const changeSeq = this.trafficChangeSeq;
+        const jsonStr = JSON.stringify(this.trafficHistory, null, 2);
+        this.trafficFlushRequested = false;
+        this.lastTrafficFlushAt = Date.now();
+        try {
+          await this.atomicWriteRawAsync(
+            'traffic.json',
+            jsonStr,
+            () => syncSeq !== this.trafficSyncSeq
+          );
+          if (syncSeq === this.trafficSyncSeq && changeSeq === this.trafficChangeSeq) {
+            this.trafficDirty = false;
+          }
+        } catch {
+          break;
+        }
+      }
+    }
+  }
+
+  private resolveNodesWaiters(upToSeq: number): void {
+    const remaining: typeof this.pendingNodesWaiters = [];
+    for (const w of this.pendingNodesWaiters) {
+      if (w.seq <= upToSeq) {
+        w.resolve();
+      } else {
+        remaining.push(w);
+      }
+    }
+    this.pendingNodesWaiters = remaining;
+  }
+
+  private rejectNodesWaiters(upToSeq: number, err: unknown): void {
+    const remaining: typeof this.pendingNodesWaiters = [];
+    for (const w of this.pendingNodesWaiters) {
+      if (w.seq <= upToSeq) {
+        w.reject(err);
+      } else {
+        remaining.push(w);
+      }
+    }
+    this.pendingNodesWaiters = remaining;
+  }
+
   /**
    * 加载所有持久化配置
    */
@@ -222,6 +386,12 @@ export class StorageManager {
     });
     this.trafficHistory = sanitizeTrafficHistory(rawTraffic);
     this.trafficDirty = false;
+    this.trafficFlushRequested = false;
+    this.trafficChangeSeq++;
+    this.trafficSyncSeq++;
+    this.nodesDirty = false;
+    this.nodesPendingDiskFlush = false;
+    this.nodesSyncSeq++;
     this.lastTrafficFlushAt = Date.now();
 
     const mergedSettings: AppSettings = {
@@ -351,6 +521,27 @@ export class StorageManager {
   public saveNodes(nodes: ProxyNode[]): void {
     this.atomicWriteJSON('nodes.json', nodes);
     this.memoryCache.nodes = nodes;
+    this.nodesDirty = false;
+    this.nodesPendingDiskFlush = false;
+    this.nodesSyncSeq++;
+    this.resolveNodesWaiters(this.nodesAsyncSeq);
+  }
+
+  /**
+   * 异步串行合并落盘 nodes.json（用于测速回写、批量节点聚合等高频场景，避免阻塞主进程事件循环）
+   */
+  public saveNodesAsync(nodes: ProxyNode[]): Promise<void> {
+    if (!this.baseDir) {
+      return Promise.reject(new Error('StorageManager 尚未初始化存储目录，无法持久化写入 nodes.json'));
+    }
+    this.memoryCache.nodes = nodes;
+    this.nodesDirty = true;
+    this.nodesPendingDiskFlush = true;
+    const mySeq = ++this.nodesAsyncSeq;
+    return new Promise<void>((resolve, reject) => {
+      this.pendingNodesWaiters.push({ seq: mySeq, resolve, reject });
+      this.ensureFlushLoop();
+    });
   }
 
   public getState(): AppPersistedState {
@@ -379,9 +570,12 @@ export class StorageManager {
     const changed = recordDailyTrafficDelta(this.trafficHistory, upDelta, downDelta, now);
     if (changed) {
       this.trafficDirty = true;
+      this.trafficChangeSeq++;
       const elapsed = now.getTime() - this.lastTrafficFlushAt;
       if (this.baseDir && (this.lastTrafficFlushAt === 0 || elapsed >= flushIntervalMs)) {
-        this.flushTrafficHistory();
+        this.lastTrafficFlushAt = now.getTime();
+        this.trafficFlushRequested = true;
+        this.ensureFlushLoop();
       }
     }
     return computeTrafficSummary(this.trafficHistory, now);
@@ -403,7 +597,48 @@ export class StorageManager {
     }
     this.atomicWriteJSON('traffic.json', this.trafficHistory);
     this.trafficDirty = false;
+    this.trafficFlushRequested = false;
+    this.trafficSyncSeq++;
     this.lastTrafficFlushAt = Date.now();
+  }
+
+  /**
+   * 同步刷盘所有挂起的脏数据（供 before-quit / 信号退出 / 紧急清理兜底使用，确保数据不丢）
+   */
+  public flushAllSync(): void {
+    if (!this.baseDir) {
+      return;
+    }
+    if (this.nodesDirty || this.nodesPendingDiskFlush) {
+      this.atomicWriteJSON('nodes.json', this.memoryCache.nodes);
+      this.nodesDirty = false;
+      this.nodesPendingDiskFlush = false;
+      this.nodesSyncSeq++;
+      this.resolveNodesWaiters(this.nodesAsyncSeq);
+    }
+    this.flushTrafficHistory();
+  }
+
+  /**
+   * 异步等待队列写盘完成，并执行一次同步兜底校验
+   */
+  public async flushAllAsync(): Promise<void> {
+    if (!this.baseDir) {
+      return;
+    }
+    if (this.nodesPendingDiskFlush) {
+      this.nodesDirty = true;
+    }
+    if (this.trafficDirty) {
+      this.trafficFlushRequested = true;
+    }
+    if (this.nodesDirty || this.trafficFlushRequested || this.activeFlushPromise) {
+      this.ensureFlushLoop();
+      if (this.activeFlushPromise) {
+        await this.activeFlushPromise.catch(() => {});
+      }
+    }
+    this.flushAllSync();
   }
 }
 
