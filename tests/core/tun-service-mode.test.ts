@@ -9,7 +9,9 @@ import {
   generateServiceCSharpSource,
   parseTrustedMihomoManifest,
   SERVICE_NAME,
+  SERVICE_VERSION,
   TRUSTED_MIHOMO_MANIFEST_FILENAME,
+  tunServiceManager,
   TunServiceManager,
   verifyMihomoInstallSource,
 } from '../../src/main/network/service-manager';
@@ -20,10 +22,12 @@ import {
   buildWin32HandleVerifyAndTerminateScript,
   evaluateOwnedMihomoProcessInfo,
   mihomoManager,
+  MihomoProcessManager,
   parsePidFileContent,
   terminateVerifiedChildProcess,
   terminateVerifiedOrphanProcess,
 } from '../../src/main/core/mihomo-process';
+import { DEFAULT_SETTINGS } from '../../src/main/storage/store';
 
 function createFakeMihomoPe(filePath: string, tag: string): string {
   const buf = Buffer.alloc(1024 * 1024 + 64, 0);
@@ -636,5 +640,169 @@ describe('TUN 服务模式 (对标 Clash Verge Service Mode) 与 P0 安全边界
     const r2 = await tester.testIcmpDelay('-t 1.1.1.1', 500);
     assert.equal(r1, -1, '必须拒绝包含 & 命令拼接符的主机名');
     assert.equal(r2, -1, '必须拒绝以 - 开头的参数注入主机名');
+  });
+
+  it('11. P0-1: reloadCoreViaService 成功返回 lockedConfigPath、旧服务 404 返回 unsupported、未运行核心返回 409', async () => {
+    assert.notEqual(SERVICE_VERSION, '1.0.0', 'SERVICE_VERSION 必须递增以标识支持 /reload');
+    const tmpDir = path.join(os.tmpdir(), `nexlink-svc-reload-test-${Date.now()}`);
+    fs.mkdirSync(tmpDir, { recursive: true });
+    const token = 'fedcba9876543210'.repeat(4);
+    fs.writeFileSync(path.join(tmpDir, 'service.token'), token, 'utf8');
+
+    let serverMode: 'ok' | 'legacy404' | 'stopped409' = 'ok';
+    let lastReloadedConfig = '';
+    const lockedPath = 'C:\\ProgramData\\NexLink\\service\\runtime\\config.yaml';
+
+    const server = http.createServer((req, res) => {
+      if (req.headers['x-nexlink-token'] !== token) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'Forbidden' }));
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/reload') {
+        if (serverMode === 'legacy404') {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'Not Found' }));
+          return;
+        }
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          if (serverMode === 'stopped409') {
+            res.writeHead(409, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'Mihomo core process is not running' }));
+            return;
+          }
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          lastReloadedConfig = parsed.configContent;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, lockedConfigPath: lockedPath }));
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const port = (server.address() as any).port;
+
+    try {
+      const mgr = new TunServiceManager(tmpDir, port);
+
+      const emptyRes = await mgr.reloadCoreViaService('');
+      assert.equal(emptyRes.ok, false);
+
+      const okRes = await mgr.reloadCoreViaService('mixed-port: 7890\nmode: rule\n');
+      assert.equal(okRes.ok, true);
+      assert.equal(okRes.lockedConfigPath, lockedPath);
+      assert.equal(okRes.unsupported, undefined);
+      assert.equal(lastReloadedConfig, 'mixed-port: 7890\nmode: rule\n');
+
+      serverMode = 'stopped409';
+      const stoppedRes = await mgr.reloadCoreViaService('mixed-port: 7890\nmode: global\n');
+      assert.equal(stoppedRes.ok, false);
+      assert.equal(stoppedRes.statusCode, 409);
+      assert.equal(stoppedRes.unsupported, undefined);
+
+      serverMode = 'legacy404';
+      const legacyRes = await mgr.reloadCoreViaService('mixed-port: 7890\nmode: direct\n');
+      assert.equal(legacyRes.ok, false);
+      assert.equal(legacyRes.unsupported, true, '旧版 1.0.0 服务返回 404 时必须标记 unsupported: true');
+      assert.equal(legacyRes.statusCode, 404);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('12. P0-1: Service 模式热重载严格使用 lockedConfigPath，旧服务 404 降级 restartInternal（绝不传用户可写路径）', async () => {
+    const resourcesDir = path.resolve('resources');
+    const exePath = path.join(resourcesDir, 'mihomo/mihomo.exe');
+    if (process.platform !== 'win32' || !fs.existsSync(exePath)) {
+      return;
+    }
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexlink-p01-hotreload-'));
+    const origReloadViaService = tunServiceManager.reloadCoreViaService.bind(tunServiceManager);
+    try {
+      const mgr = new MihomoProcessManager();
+      mgr.initialize(tmpDir, resourcesDir);
+      (mgr as any).runMode = 'service';
+      (mgr as any).currentStatus = {
+        running: true,
+        version: 'Mihomo v1.19.29',
+        mixedPort: 17890,
+        apiPort: 19097,
+        uptime: 10,
+        mode: 'rule',
+        coreRunMode: 'service',
+        tunActive: false,
+      };
+      (mgr as any).tunPrereqCheckHook = async () => ({
+        serviceReady: true,
+        isAdmin: false,
+        driverOk: true,
+      });
+
+      const reloadedApiPaths: string[] = [];
+      let restartCalls = 0;
+      (mgr as any).apiClient = {
+        reloadConfigs: async (cfgPath: string) => {
+          reloadedApiPaths.push(cfgPath);
+          return true;
+        },
+        selectProxy: async () => true,
+        startTrafficStream: () => () => {},
+        startLogStream: () => () => {},
+      };
+      (mgr as any).restartInternal = async () => {
+        restartCalls++;
+        return { success: true };
+      };
+
+      const lockedCfgPath = 'C:\\ProgramData\\NexLink\\service\\runtime\\config.yaml';
+      (tunServiceManager as any).reloadCoreViaService = async () => ({
+        ok: true,
+        lockedConfigPath: lockedCfgPath,
+      });
+
+      const okRes = await mgr.hotReloadOrRestart({
+        nodes: [],
+        settings: {
+          ...DEFAULT_SETTINGS,
+          mixedPort: 17890,
+          apiPort: 19097,
+          tunMode: false,
+          mode: 'global',
+        },
+      });
+      assert.equal(okRes.success, true);
+      assert.deepEqual(reloadedApiPaths, [lockedCfgPath], 'Service 模式热重载必须仅向 REST API 传入 lockedConfigPath');
+      assert.equal(restartCalls, 0);
+
+      // 模拟旧版 1.0.0 服务返回 404 unsupported -> 必须降级 restartInternal 而非传入用户可写 configPath
+      (tunServiceManager as any).reloadCoreViaService = async () => ({
+        ok: false,
+        unsupported: true,
+        statusCode: 404,
+      });
+      const fallbackRes = await mgr.hotReloadOrRestart({
+        nodes: [],
+        settings: {
+          ...DEFAULT_SETTINGS,
+          mixedPort: 17890,
+          apiPort: 19097,
+          tunMode: false,
+          mode: 'direct',
+        },
+      });
+      assert.equal(fallbackRes.success, true);
+      assert.equal(reloadedApiPaths.length, 1, '旧版服务 404 降级时绝不能调用 apiClient.reloadConfigs 传入用户可写路径');
+      assert.equal(restartCalls, 1, '旧版服务 404 必须降级调用 restartInternal');
+    } finally {
+      (tunServiceManager as any).reloadCoreViaService = origReloadViaService;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

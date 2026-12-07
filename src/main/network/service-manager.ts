@@ -24,7 +24,7 @@ const execFileAsync = util.promisify(execFile);
 export const SERVICE_NAME = 'NexLinkCoreService';
 export const SERVICE_DISPLAY_NAME = 'NexLink TUN Core Service';
 export const SERVICE_PORT = 33211;
-export const SERVICE_VERSION = '1.0.0';
+export const SERVICE_VERSION = '1.1.0';
 
 export interface TunServiceStatus {
   installed: boolean;
@@ -1005,6 +1005,57 @@ namespace NexLinkServiceHost
             }
         }
 
+        private bool TryReadJsonBody(HttpListenerRequest req, HttpListenerResponse res, out Dictionary<string, object> data)
+        {
+            data = null;
+            const int MaxBodyBytes = 5 * 1024 * 1024;
+            if (req.ContentLength64 > MaxBodyBytes)
+            {
+                WriteJson(res, 413, new { ok = false, error = "Request body exceeds 5MB limit" });
+                return false;
+            }
+            byte[] bodyBytes;
+            using (var ms = new MemoryStream())
+            {
+                byte[] chunk = new byte[8192];
+                int totalRead = 0;
+                int n;
+                while ((n = req.InputStream.Read(chunk, 0, chunk.Length)) > 0)
+                {
+                    totalRead += n;
+                    if (totalRead > MaxBodyBytes)
+                    {
+                        WriteJson(res, 413, new { ok = false, error = "Request body exceeds 5MB limit" });
+                        return false;
+                    }
+                    ms.Write(chunk, 0, n);
+                }
+                bodyBytes = ms.ToArray();
+            }
+            string body = Encoding.UTF8.GetString(bodyBytes);
+            var serializer = new JavaScriptSerializer();
+            serializer.MaxJsonLength = MaxBodyBytes + 65536;
+            data = serializer.Deserialize<Dictionary<string, object>>(body);
+            return true;
+        }
+
+        private void VerifyLockedDirectoriesAcl()
+        {
+            string appParentDir = Path.GetDirectoryName(_serviceDir);
+            if (!string.IsNullOrEmpty(appParentDir)) VerifyDirectoryAclLocked(appParentDir);
+            VerifyDirectoryAclLocked(_serviceDir);
+            VerifyDirectoryAclLocked(_lockedBinDir);
+            VerifyDirectoryAclLocked(_lockedRuntimeDir);
+        }
+
+        private void WriteLockedConfigAtomically(string configContent)
+        {
+            string tmpCfg = _lockedConfigPath + ".tmp";
+            File.WriteAllText(tmpCfg, configContent, new UTF8Encoding(false));
+            if (File.Exists(_lockedConfigPath)) File.Delete(_lockedConfigPath);
+            File.Move(tmpCfg, _lockedConfigPath);
+        }
+
         private void HandleRequest(HttpListenerContext ctx)
         {
             HttpListenerRequest req = ctx.Request;
@@ -1040,40 +1091,17 @@ namespace NexLinkServiceHost
 
                 if (req.HttpMethod == "POST" && path == "/start")
                 {
-                    const int MaxBodyBytes = 5 * 1024 * 1024;
-                    if (req.ContentLength64 > MaxBodyBytes)
+                    Dictionary<string, object> data;
+                    if (!TryReadJsonBody(req, res, out data))
                     {
-                        WriteJson(res, 413, new { ok = false, error = "Request body exceeds 5MB limit" });
                         return;
                     }
-                    byte[] bodyBytes;
-                    using (var ms = new MemoryStream())
-                    {
-                        byte[] chunk = new byte[8192];
-                        int totalRead = 0;
-                        int n;
-                        while ((n = req.InputStream.Read(chunk, 0, chunk.Length)) > 0)
-                        {
-                            totalRead += n;
-                            if (totalRead > MaxBodyBytes)
-                            {
-                                WriteJson(res, 413, new { ok = false, error = "Request body exceeds 5MB limit" });
-                                return;
-                            }
-                            ms.Write(chunk, 0, n);
-                        }
-                        bodyBytes = ms.ToArray();
-                    }
-                    string body = Encoding.UTF8.GetString(bodyBytes);
-                    var serializer = new JavaScriptSerializer();
-                    serializer.MaxJsonLength = MaxBodyBytes + 65536;
-                    var data = serializer.Deserialize<Dictionary<string, object>>(body);
-                    string configContent = data != null && data.ContainsKey("configContent") ? Convert.ToString(data["configContent"]) : "";
+                    string configContent = data != null && data.ContainsKey("configContent") ? data["configContent"] as string : "";
                     int apiPort = data != null && data.ContainsKey("apiPort") ? Convert.ToInt32(data["apiPort"]) : 9097;
 
                     // Security boundary: ignore caller binPath/configDir/configPath/logPath completely;
                     // SYSTEM only executes pinned _lockedBinPath with pinned _lockedRuntimeDir.
-                    if (string.IsNullOrEmpty(configContent) || configContent.Length > MaxBodyBytes)
+                    if (string.IsNullOrEmpty(configContent) || configContent.Length > 5 * 1024 * 1024)
                     {
                         WriteJson(res, 400, new { ok = false, error = "Missing or oversized configContent" });
                         return;
@@ -1086,6 +1114,33 @@ namespace NexLinkServiceHost
 
                     int pid = StartCoreProcess(configContent, apiPort);
                     WriteJson(res, 200, new { ok = true, pid = pid });
+                    return;
+                }
+
+                if (req.HttpMethod == "POST" && path == "/reload")
+                {
+                    Dictionary<string, object> data;
+                    if (!TryReadJsonBody(req, res, out data))
+                    {
+                        return;
+                    }
+                    string configContent = data != null && data.ContainsKey("configContent") ? data["configContent"] as string : "";
+                    if (string.IsNullOrEmpty(configContent) || configContent.Length > 5 * 1024 * 1024)
+                    {
+                        WriteJson(res, 400, new { ok = false, error = "Missing or oversized configContent" });
+                        return;
+                    }
+
+                    int statusCode;
+                    string reloadError;
+                    string lockedConfigPath;
+                    if (!TryReloadCoreConfig(configContent, out statusCode, out reloadError, out lockedConfigPath))
+                    {
+                        WriteJson(res, statusCode, new { ok = false, error = reloadError });
+                        return;
+                    }
+
+                    WriteJson(res, 200, new { ok = true, lockedConfigPath = lockedConfigPath });
                     return;
                 }
 
@@ -1112,6 +1167,41 @@ namespace NexLinkServiceHost
             }
         }
 
+        private bool TryReloadCoreConfig(string configContent, out int statusCode, out string error, out string lockedConfigPath)
+        {
+            lock (_procLock)
+            {
+                if (_coreProcess == null || _coreProcess.HasExited)
+                {
+                    statusCode = 409;
+                    error = "Mihomo core process is not running";
+                    lockedConfigPath = null;
+                    return false;
+                }
+
+                // 1. Verify parent app dir + serviceDir + bin + runtime ACL and full parent reparse-point chain
+                VerifyLockedDirectoriesAcl();
+
+                // 2. Validate configContent loopback controller & verify DLLs before overwriting locked config
+                ValidateConfigContentSafety(configContent);
+                bool configUsesTun = IsTunEnabledInYaml(configContent);
+                VerifyDirectoryDlls(_lockedBinDir, false);
+                VerifyDirectoryDlls(_lockedRuntimeDir, configUsesTun);
+
+                // 3. Atomically write config.yaml inside locked runtime dir
+                WriteLockedConfigAtomically(configContent);
+
+                // 4. Preserve TUN cleanup flag if TUN was enabled either previously or in the new config
+                _tunWasEnabled = _tunWasEnabled || configUsesTun;
+                Log("Reloaded locked config.yaml (configUsesTun=" + configUsesTun + ", tunWasEnabled=" + _tunWasEnabled + ")");
+
+                statusCode = 200;
+                error = null;
+                lockedConfigPath = _lockedConfigPath;
+                return true;
+            }
+        }
+
         private int StartCoreProcess(string configContent, int apiPort)
         {
             lock (_procLock)
@@ -1119,11 +1209,7 @@ namespace NexLinkServiceHost
                 StopCoreProcessLocked();
 
                 // 1. Verify parent app dir + serviceDir + bin + runtime ACL and full parent reparse-point chain
-                string appParentDir = Path.GetDirectoryName(_serviceDir);
-                if (!string.IsNullOrEmpty(appParentDir)) VerifyDirectoryAclLocked(appParentDir);
-                VerifyDirectoryAclLocked(_serviceDir);
-                VerifyDirectoryAclLocked(_lockedBinDir);
-                VerifyDirectoryAclLocked(_lockedRuntimeDir);
+                VerifyLockedDirectoriesAcl();
 
                 VerifyFileAclLocked(_lockedBinPath);
                 VerifyFileAclLocked(_lockedBinHashPath);
@@ -1137,10 +1223,7 @@ namespace NexLinkServiceHost
 
                 // 2. Validate configContent loopback controller & write atomically into locked runtime dir (never trust user-writable configDir)
                 ValidateConfigContentSafety(configContent);
-                string tmpCfg = _lockedConfigPath + ".tmp";
-                File.WriteAllText(tmpCfg, configContent, new UTF8Encoding(false));
-                if (File.Exists(_lockedConfigPath)) File.Delete(_lockedConfigPath);
-                File.Move(tmpCfg, _lockedConfigPath);
+                WriteLockedConfigAtomically(configContent);
 
                 bool configUsesTun = IsTunEnabledInYaml(configContent);
 
@@ -1382,7 +1465,9 @@ export class TunServiceManager {
       });
       const json = (await res.json().catch(() => ({}))) as any;
       if (!res.ok) {
-        throw new Error(json?.error || `HTTP ${res.status}`);
+        const err = new Error(json?.error || `HTTP ${res.status}`) as Error & { status?: number };
+        err.status = res.status;
+        throw err;
       }
       return json as T;
     } finally {
@@ -1957,6 +2042,49 @@ export class TunServiceManager {
       return { ok: Boolean(res?.ok), pid: res?.pid, error: res?.error };
     } catch (err: any) {
       return { ok: false, error: err?.message || '调用虚拟网卡服务启动核心失败' };
+    }
+  }
+
+  /**
+   * 通过特权服务安全校验并原子写入锁定目录 config.yaml，供运行中的核心热重载
+   * 兼容旧版 1.0.0 服务：遇到 HTTP 404 时返回 unsupported: true 供调用方降级重启
+   */
+  public async reloadCoreViaService(configContent: string): Promise<{
+    ok: boolean;
+    lockedConfigPath?: string;
+    unsupported?: boolean;
+    statusCode?: number;
+    error?: string;
+  }> {
+    try {
+      if (!configContent || typeof configContent !== 'string') {
+        return { ok: false, error: 'Missing configContent' };
+      }
+      const res = await this.request<{ ok: boolean; lockedConfigPath?: string; error?: string }>(
+        'POST',
+        '/reload',
+        { configContent },
+        8000
+      );
+      return {
+        ok: Boolean(res?.ok),
+        lockedConfigPath: res?.lockedConfigPath,
+        error: res?.error,
+      };
+    } catch (err: any) {
+      if (err?.status === 404) {
+        return {
+          ok: false,
+          unsupported: true,
+          statusCode: 404,
+          error: err?.message || 'Service does not support /reload (HTTP 404)',
+        };
+      }
+      return {
+        ok: false,
+        statusCode: typeof err?.status === 'number' ? err.status : undefined,
+        error: err?.message || '调用虚拟网卡服务热重载配置失败',
+      };
     }
   }
 

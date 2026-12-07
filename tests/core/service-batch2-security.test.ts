@@ -256,6 +256,12 @@ describe('Batch 2 特权服务 NTFS Owner、内核同步信任、Wintun/Rules �
     assert.ok(cs.includes('GetOwner(typeof(SecurityIdentifier))'), 'C# 必须校验目录与文件 NTFS Owner');
     assert.ok(cs.includes('ConstantTimeEquals'), 'C# Token 校验必须使用恒定时间比对');
     assert.ok(cs.includes('ValidateConfigContentSafety'), 'C# /start 必须校验 external-controller 仅绑定回环');
+    assert.ok(
+      cs.includes('"/reload"') &&
+        cs.includes('TryReloadCoreConfig') &&
+        cs.includes('_tunWasEnabled = _tunWasEnabled || configUsesTun'),
+      'C# 必须实现 /reload 安全校验与 _tunWasEnabled 状态累计同步'
+    );
     assert.ok(cs.includes('IsTunEnabledInYaml'), 'C# 必须采用 YAML 段落感知判定 tun.enable');
     assert.ok(
       cs.includes('MaxCoreLogBytes') && cs.includes('RotateCoreLogLockedIfNeeded'),

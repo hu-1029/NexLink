@@ -1917,12 +1917,30 @@ export class MihomoProcessManager {
         return { success: false, error: checkRes.error };
       }
 
-      // 写入新配置
-      fs.writeFileSync(this.configPath, newConfigYaml, 'utf8');
+      if (this.runMode === 'service') {
+        const svcReload = await tunServiceManager.reloadCoreViaService(newConfigYaml);
+        if (svcReload.unsupported) {
+          console.warn(
+            '[MihomoProcess] 当前特权服务版本不支持 /reload，安全降级为重启服务模式核心以应用新配置...'
+          );
+          return this.restartInternal({ ...options, settings: effectiveSettings });
+        }
+        if (!svcReload.ok || !svcReload.lockedConfigPath) {
+          throw new Error(svcReload.error || '特权服务同步重载配置失败');
+        }
+        // 调用 RESTful API 热重载（严格传入服务锁定目录的 lockedConfigPath，绝不传用户可写路径）
+        console.log('[MihomoProcess] 正在执行 Service 模式无缝平滑热重载 (PUT /configs)...');
+        await this.apiClient.reloadConfigs(svcReload.lockedConfigPath, true);
+        // 同步更新本地配置缓存副本用于后续变更比对
+        fs.writeFileSync(this.configPath, newConfigYaml, 'utf8');
+      } else {
+        // 写入新配置
+        fs.writeFileSync(this.configPath, newConfigYaml, 'utf8');
 
-      // 调用 RESTful API 热重载，并同步重连流量流与日志流确保实时推送不断链
-      console.log('[MihomoProcess] 正在执行无缝平滑热重载 (PUT /configs)...');
-      await this.apiClient.reloadConfigs(this.configPath, true);
+        // 调用 RESTful API 热重载，并同步重连流量流与日志流确保实时推送不断链
+        console.log('[MihomoProcess] 正在执行无缝平滑热重载 (PUT /configs)...');
+        await this.apiClient.reloadConfigs(this.configPath, true);
+      }
       this.attachTrafficStream();
       this.attachLogStream(lockedSettings.logLevel || 'info');
       const wasTunActive = Boolean(this.currentStatus.tunActive);
