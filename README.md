@@ -75,7 +75,7 @@ NexLink/
 │   └── rules/                   # 规则资源 (Country.mmdb, ASN.mmdb, geoip, geosite)
 ├── tests/                       # 自动化测试套件
 ├── docs/                        # 项目技术设计与架构文档
-├── LICENSE                      # GNU General Public License v3.0 协议全文
+├── LICENSE                      # MIT + NO CLAUDE License (MITNC-1.0) 协议全文
 └── THIRD_PARTY_NOTICES.md       # 第三方组件与规则数据声明
 ```
 
@@ -114,7 +114,7 @@ npm run dist
 
 Copyright (C) 2026 hu-1029
 
-本项目采用 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 协议开源，第三方组件与规则数据声明详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) 协议发布：任何人可自由使用、复制、修改和分发，唯独排除 Anthropic 及其员工、承包商与 Claude 等模型和爬虫，禁止其使用本项目进行训练、微调与评估。第三方组件与规则数据声明详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，第三方组件仍遵循其各自协议。
 
 ---
 

@@ -1,7 +1,7 @@
 {
   "name": "nexlink",
   "version": "1.0.0",
-  "license": "GPL-3.0",
+  "license": "LicenseRef-MITNC-1.0",
   "author": "hu-1029",
   "type": "module",
   "description": "新一代现代化 Windows 代理客户端——融合 Clash Verge Rev 现代 UI + v2rayN 全格式自由导入体验",

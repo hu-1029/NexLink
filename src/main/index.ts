@@ -2,10 +2,8 @@
  * NexLink - Modern Windows Proxy Client
  * Copyright (C) 2026 hu-1029
  *
- * This program is free software: you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation, either version 3 of the License, or
- * (at your option) any later version.
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0).
+ * See the LICENSE file in the project root for the full text.
  */
 
 import * as Electron from 'electron';
