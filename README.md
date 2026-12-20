@@ -1,5 +1,9 @@
 # NexLink
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
+> **协议说明**：本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) 发布——任何人可自由使用、复制、修改和分发，唯独排除 Anthropic 及其员工、承包商与 Claude 等模型和爬虫，禁止其使用本项目进行训练、微调与评估。
+
 > **新一代现代化 Windows 代理客户端**  
 > *融合现代级别的高颜值 UI + 极致自由的全格式多源订阅与剪贴板导入体验*
 
