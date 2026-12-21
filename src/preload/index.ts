@@ -4,6 +4,7 @@ import type {
   AppInfo,
   AppSettings,
   CoreStatus,
+  IpListSummary,
   LogItem,
   ProfileItem,
   ProxyNode,
@@ -153,6 +154,14 @@ export const nexlinkAPI = {
       ipcRenderer.invoke(IPC_CHANNELS.SUB_UPDATE, id),
     updateAll: (): Promise<boolean> => ipcRenderer.invoke(IPC_CHANNELS.SUB_UPDATE_ALL),
     add: (sub: any): Promise<ProfileItem> => ipcRenderer.invoke(IPC_CHANNELS.SUB_ADD, sub),
+    cancelImport: (): Promise<void> => ipcRenderer.invoke(IPC_CHANNELS.SUB_CANCEL_IMPORT),
+    onImportProgress: (callback: (done: number, total: number) => void) => {
+      const listener = (_: unknown, done: number, total: number) => callback(done, total);
+      ipcRenderer.on(IPC_CHANNELS.SUB_IMPORT_PROGRESS, listener);
+      return () => { ipcRenderer.removeListener(IPC_CHANNELS.SUB_IMPORT_PROGRESS, listener); };
+    },
+    previewSource: (sub: Pick<ProfileItem, 'type' | 'name' | 'url' | 'filePath'>): Promise<IpListSummary | null> =>
+      ipcRenderer.invoke(IPC_CHANNELS.SUB_PREVIEW_SOURCE, sub),
     edit: (payload: {
       id: string;
       name: string;

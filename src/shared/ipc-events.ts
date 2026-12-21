@@ -53,6 +53,9 @@ export const IPC_CHANNELS = {
   SUB_DELETE: 'nexlink:sub:delete',
   SUB_TOGGLE: 'nexlink:sub:toggle',
   SUB_PREVIEW_PARSE: 'nexlink:sub:preview-parse',
+  SUB_PREVIEW_SOURCE: 'nexlink:sub:preview-source',
+  SUB_CANCEL_IMPORT: 'nexlink:sub:cancel-import',
+  SUB_IMPORT_PROGRESS: 'nexlink:sub:import-progress',
 
   // 持久化数据通信
   DATA_LOAD_ALL: 'nexlink:data:load-all',

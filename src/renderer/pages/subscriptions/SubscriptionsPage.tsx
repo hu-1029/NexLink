@@ -1,4 +1,5 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState } from 'react';
+import { AddSubscriptionModal } from './AddSubscriptionModal';
 import { Card } from '../../components/common/Card';
 import { Button } from '../../components/common/Button';
 import { Switch } from '../../components/common/Switch';
@@ -11,7 +12,6 @@ import {
   Check,
   CheckCircle2,
   Clock,
-  Clipboard,
   Copy,
   Edit3,
   ExternalLink,
@@ -19,15 +19,14 @@ import {
   Plus,
   RefreshCw,
   Server,
-  Sparkles,
   Trash2,
 } from 'lucide-react';
 import type { ProfileItem } from '../../../shared/types';
 
-const DEFAULT_AUTO_UPDATE_MINUTES = 1440;
-
 const AUTO_UPDATE_OPTIONS: Array<{ label: string; minutes: number }> = [
   { label: '关闭', minutes: 0 },
+  { label: '30 分钟', minutes: 30 },
+  { label: '1 小时', minutes: 60 },
   { label: '6 小时', minutes: 360 },
   { label: '12 小时', minutes: 720 },
   { label: '24 小时', minutes: 1440 },
@@ -52,28 +51,6 @@ function isValidHttpUrl(raw: string): boolean {
   }
 }
 
-/**
- * 区分单行远程订阅 URL 与代理节点分享链接（避免多行节点列表或 http://user:pass@host:port 代理节点被误判为远程订阅）
- */
-function isRemoteSubscriptionInput(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (/[\r\n]/.test(trimmed)) return false;
-  if (!/^https?:\/\//i.test(trimmed)) return false;
-  try {
-    const parsed = new URL(trimmed);
-    const hasAuth = Boolean(parsed.username || parsed.password);
-    const isRootPath = !parsed.pathname || parsed.pathname === '/';
-    // 明确携带账密凭证且无订阅路径的 http(s)://user:pass@host:port(#备注) 视为代理节点而非远程订阅
-    if (hasAuth && isRootPath && !parsed.search) {
-      return false;
-    }
-  } catch {
-    // 非标准 URL（如 Base64 编码 authority 的 http://base64(user:pass@host:port)#name）不作为远程订阅
-    return false;
-  }
-  return true;
-}
-
 export const SubscriptionsPage: React.FC = () => {
   const {
     subscriptions,
@@ -82,22 +59,12 @@ export const SubscriptionsPage: React.FC = () => {
     toggleSubscriptionEnabled,
     updateSubscription,
     updateAllSubscriptions,
-    addSubscription,
     editSubscription,
     deleteSubscription,
     isUpdatingAll,
   } = useProfileStore();
 
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
-  const [newSubName, setNewSubName] = useState('');
-  const [newSubUrl, setNewSubUrl] = useState('');
-  const [newSubInterval, setNewSubInterval] = useState<number>(DEFAULT_AUTO_UPDATE_MINUTES);
-  const [detectedSummary, setDetectedSummary] = useState<{
-    type: 'remote' | 'nodes' | 'file' | 'unknown';
-    count: number;
-    protocolText?: string;
-    suggestion?: string;
-  } | null>(null);
 
   // 编辑订阅弹窗状态
   const [editingSub, setEditingSub] = useState<ProfileItem | null>(null);
@@ -105,186 +72,6 @@ export const SubscriptionsPage: React.FC = () => {
   const [editUrl, setEditUrl] = useState('');
   const [editInterval, setEditInterval] = useState<number>(0);
   const [isSavingEdit, setIsSavingEdit] = useState(false);
-
-  const previewTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const previewReqIdRef = useRef<number>(0);
-  const isMountedRef = useRef<boolean>(true);
-  const newSubNameRef = useRef<string>('');
-  newSubNameRef.current = newSubName;
-
-  useEffect(() => {
-    isMountedRef.current = true;
-    return () => {
-      isMountedRef.current = false;
-      if (previewTimerRef.current) {
-        clearTimeout(previewTimerRef.current);
-        previewTimerRef.current = null;
-      }
-    };
-  }, []);
-
-  const isLocalFilePathInput = (trimmed: string): boolean => {
-    if (/[\r\n]/.test(trimmed)) return false;
-    return /^[a-zA-Z]:\\|^\\\\/.test(trimmed) || /\.(?:ya?ml|json)$/i.test(trimmed);
-  };
-
-  const handleUrlChange = (val: string) => {
-    setNewSubUrl(val);
-    if (previewTimerRef.current) {
-      clearTimeout(previewTimerRef.current);
-      previewTimerRef.current = null;
-    }
-    const reqId = ++previewReqIdRef.current;
-
-    const trimmed = val.trim();
-    if (!trimmed) {
-      setDetectedSummary(null);
-      return;
-    }
-
-    // 1. 远程 HTTP/HTTPS 订阅（同步即时识别，排除多行节点列表与 http(s)://user:pass@host:port 单节点代理）
-    if (isRemoteSubscriptionInput(trimmed)) {
-      let domain = '远程订阅';
-      try {
-        const u = new URL(trimmed);
-        domain = u.hostname;
-      } catch (_e) {
-        void _e;
-      }
-      const suggestion = `专线订阅 (${domain})`;
-      setDetectedSummary({
-        type: 'remote',
-        count: 0,
-        suggestion,
-      });
-      if (!newSubNameRef.current.trim()) {
-        setNewSubName(suggestion);
-      }
-      return;
-    }
-
-    // 2. 本地文件路径（同步即时识别，不走 IPC）
-    if (isLocalFilePathInput(trimmed)) {
-      const fileName = trimmed.split(/[\\/]/).pop() || '本地配置';
-      setDetectedSummary({
-        type: 'file',
-        count: 0,
-        suggestion: fileName,
-      });
-      if (!newSubNameRef.current.trim()) {
-        setNewSubName(fileName);
-      }
-      return;
-    }
-
-    // 3. 单节点或多协议节点链接 / Base64 订阅包 / Clash YAML / Sing-box JSON：防抖 250ms 后交由主进程预览解析
-    previewTimerRef.current = setTimeout(async () => {
-      previewTimerRef.current = null;
-      try {
-        const res = await window.nexlinkAPI?.subscriptions?.previewParse?.(trimmed);
-        if (!isMountedRef.current || previewReqIdRef.current !== reqId) return;
-
-        if (res && res.count > 0) {
-          const protocols = res.protocols.join('/');
-          const autoName =
-            res.count === 1
-              ? res.firstNodeName || `${protocols || '自定义'} 节点`
-              : `自定义节点集 (${res.count}个节点)`;
-          setDetectedSummary({
-            type: 'nodes',
-            count: res.count,
-            protocolText: protocols || res.format,
-            suggestion: autoName,
-          });
-          if (!newSubNameRef.current.trim()) {
-            setNewSubName(autoName);
-          }
-          return;
-        }
-      } catch (_err) {
-        void _err;
-      }
-
-      if (!isMountedRef.current || previewReqIdRef.current !== reqId) return;
-      setDetectedSummary({
-        type: 'unknown',
-        count: 0,
-      });
-    }, 250);
-  };
-
-  const handlePasteFromClipboard = async () => {
-    try {
-      const text = await navigator.clipboard.readText();
-      if (text) {
-        handleUrlChange(text);
-      }
-    } catch {
-      showToast({
-        type: 'info',
-        title: '无法读取剪贴板',
-        message: '无法直接读取系统剪贴板，请在输入框内使用 Ctrl+V 手动粘贴。',
-      });
-    }
-  };
-
-  const handleAddSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmedUrl = newSubUrl.trim();
-    if (!trimmedUrl) return;
-
-    const isHttp = isRemoteSubscriptionInput(trimmedUrl);
-    if (isHttp && !isValidHttpUrl(trimmedUrl)) {
-      showToast({
-        type: 'error',
-        title: '订阅地址无效',
-        message: '请输入合法的 http:// 或 https:// 订阅地址',
-      });
-      return;
-    }
-
-    const isPath = /^[a-zA-Z]:\\|^\\\\/.test(trimmedUrl);
-    const rawName = newSubName.trim() || detectedSummary?.suggestion || '自定义订阅源';
-    if (newSubName.trim().length > 100) {
-      showToast({
-        type: 'error',
-        title: '名称过长',
-        message: '订阅名称长度不能超过 100 个字符',
-      });
-      return;
-    }
-    const finalName = rawName.slice(0, 100);
-    const intervalToSave = isHttp ? newSubInterval : undefined;
-
-    // 立即关闭弹窗并清空表单，避免阻塞等待远程订阅下载与核心热重载导致界面卡顿
-    if (previewTimerRef.current) {
-      clearTimeout(previewTimerRef.current);
-      previewTimerRef.current = null;
-    }
-    previewReqIdRef.current++;
-    setNewSubName('');
-    setNewSubUrl('');
-    setNewSubInterval(DEFAULT_AUTO_UPDATE_MINUTES);
-    setDetectedSummary(null);
-    setIsAddModalOpen(false);
-
-    // 后台异步入库并拉取节点（主进程会立刻推送“更新中”状态并在拉取完成后自动刷新列表）
-    addSubscription({
-      name: finalName,
-      type: isHttp ? 'remote' : 'local',
-      url: isHttp ? trimmedUrl : undefined,
-      filePath: isPath ? trimmedUrl : undefined,
-      rawContent: !isHttp && !isPath ? trimmedUrl : undefined,
-      ...(intervalToSave !== undefined ? { autoUpdateInterval: intervalToSave } : {}),
-    }).catch((err: any) => {
-      console.error('添加订阅失败:', err);
-      showToast({
-        type: 'error',
-        title: '添加订阅失败',
-        message: err?.message || '请检查链接或网络连接',
-      });
-    });
-  };
 
   const handleOpenEditModal = (sub: ProfileItem) => {
     setEditingSub(sub);
@@ -487,7 +274,7 @@ export const SubscriptionsPage: React.FC = () => {
                             {sub.name}
                           </span>
                           <span className="shrink-0 whitespace-nowrap text-[11px] px-2 py-0.5 rounded-md font-semibold bg-slate-100 dark:bg-white/10 text-slate-600 dark:text-slate-300">
-                            {sub.type === 'remote' ? '远程订阅' : '本地文件'}
+                            {sub.ipImport?.mode === 'template' ? '优选 IP' : sub.ipImport ? 'IP + 端口' : sub.type === 'remote' ? '远程订阅' : '本地文件'}
                           </span>
                         </h3>
                         <div
@@ -548,6 +335,7 @@ export const SubscriptionsPage: React.FC = () => {
                       </span>
                       <span className="font-bold text-slate-800 dark:text-slate-200 tabular-nums">
                         {sub.nodeCount} 个
+                        {!!sub.skippedEndpoints && <span className="ml-2 text-amber-600 font-normal">未识别 {sub.skippedEndpoints} 个</span>}
                       </span>
                     </div>
 
@@ -727,143 +515,9 @@ export const SubscriptionsPage: React.FC = () => {
         )}
       </div>
 
-      {/* 添加新订阅 / 万能节点导入模态弹窗 */}
-      <Modal
-        isOpen={isAddModalOpen}
-        onClose={() => {
-          if (previewTimerRef.current) {
-            clearTimeout(previewTimerRef.current);
-            previewTimerRef.current = null;
-          }
-          previewReqIdRef.current++;
-          setIsAddModalOpen(false);
-          setNewSubInterval(DEFAULT_AUTO_UPDATE_MINUTES);
-          setDetectedSummary(null);
-        }}
-        title="添加订阅源或直接导入节点"
-        footer={
-          <>
-            <Button
-              variant="outline"
-              size="md"
-              onClick={() => {
-                if (previewTimerRef.current) {
-                  clearTimeout(previewTimerRef.current);
-                  previewTimerRef.current = null;
-                }
-                previewReqIdRef.current++;
-                setIsAddModalOpen(false);
-                setNewSubInterval(DEFAULT_AUTO_UPDATE_MINUTES);
-                setDetectedSummary(null);
-              }}
-            >
-              取消
-            </Button>
-            <Button
-              variant="primary"
-              size="md"
-              onClick={handleAddSubmit}
-              disabled={!newSubUrl.trim()}
-            >
-              确认添加与导入
-            </Button>
-          </>
-        }
-      >
-        <form onSubmit={handleAddSubmit} className="flex flex-col gap-4 text-xs">
-          <div>
-            <div className="flex items-center justify-between mb-2">
-              <label className="block text-slate-700 dark:text-slate-300 font-bold text-xs">
-                订阅链接 / 节点分享链接 / Base64 / 配置文件
-              </label>
-              <button
-                type="button"
-                onClick={handlePasteFromClipboard}
-                className="flex items-center gap-1 text-xs text-blue-600 hover:text-blue-700 font-semibold"
-              >
-                <Clipboard className="w-3.5 h-3.5" />
-                读取剪贴板
-              </button>
-            </div>
-            <textarea
-              rows={4}
-              placeholder="直接粘贴任意内容：远程订阅 URL (http/https)、单个或多行节点链接 (vless://、vmess://、ss://、ssr://、trojan://、hy2://、hysteria://、tuic://、anytls://、wg://、socks5:// 等)、Base64 订阅密文、Clash YAML 或本地文件路径..."
-              value={newSubUrl}
-              onChange={(e) => handleUrlChange(e.target.value)}
-              className="w-full px-4 py-3 rounded-2xl bg-slate-50 dark:bg-white/5 border border-slate-200/60 dark:border-white/10 text-slate-900 dark:text-slate-100 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/30 font-mono text-xs leading-relaxed resize-none"
-              required
-            />
-
-            {/* 实时智能识别状态指示 */}
-            {detectedSummary && (
-              <div className="mt-2.5 flex items-center gap-2 animate-in fade-in duration-150">
-                {detectedSummary.type === 'nodes' && (
-                  <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 text-xs font-semibold">
-                    <Sparkles className="w-4 h-4 text-emerald-500" />
-                    <span>
-                      已智能识别出 <strong>{detectedSummary.count}</strong> 个有效代理节点 (协议: {detectedSummary.protocolText})
-                    </span>
-                  </div>
-                )}
-                {detectedSummary.type === 'remote' && (
-                  <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-50 dark:bg-blue-500/10 text-blue-600 text-xs font-semibold">
-                    <ExternalLink className="w-4 h-4 text-blue-500" />
-                    <span>已智能识别为远程 HTTP/HTTPS 订阅链接</span>
-                  </div>
-                )}
-                {detectedSummary.type === 'file' && (
-                  <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-50 dark:bg-blue-500/10 text-blue-600 text-xs font-semibold">
-                    <Server className="w-4 h-4 text-blue-500" />
-                    <span>已智能识别为本地配置文件路径</span>
-                  </div>
-                )}
-                {detectedSummary.type === 'unknown' && newSubUrl.trim() && (
-                  <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-50 dark:bg-amber-500/10 text-amber-600 text-xs font-semibold">
-                    <AlertTriangle className="w-4 h-4 text-amber-500" />
-                    <span>万能解析引擎待命：输入即可自动解包识别</span>
-                  </div>
-                )}
-              </div>
-            )}
-            <p className="text-[11px] text-slate-400 mt-2">
-              万能输入栏：无论任何链接格式直接输入，系统均能全自动识别、去重并同步入库。
-            </p>
-          </div>
-
-          <div>
-            <label className="block text-slate-700 dark:text-slate-300 font-bold text-xs mb-1.5">
-              订阅显示名称 (可选，留空将自动智能命名)
-            </label>
-            <input
-              type="text"
-              maxLength={100}
-              placeholder={detectedSummary?.suggestion || '例如：专线 VIP 订阅'}
-              value={newSubName}
-              onChange={(e) => setNewSubName(e.target.value)}
-              className="w-full px-4 py-2.5 rounded-2xl bg-slate-50 dark:bg-white/5 border border-slate-200/60 dark:border-white/10 text-slate-900 dark:text-slate-100 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/30"
-            />
-          </div>
-
-          {detectedSummary?.type !== 'nodes' && detectedSummary?.type !== 'file' && (
-            <div>
-              <label className="block text-slate-700 dark:text-slate-300 font-bold text-xs mb-1.5">
-                自动更新周期
-              </label>
-              <select
-                value={newSubInterval}
-                onChange={(e) => setNewSubInterval(Number(e.target.value))}
-                className="w-full px-4 py-2.5 rounded-2xl bg-slate-50 dark:bg-white/5 border border-slate-200/60 dark:border-white/10 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500/30 cursor-pointer"
-              >
-                {AUTO_UPDATE_OPTIONS.map((opt) => (
-                  <option key={opt.minutes} value={opt.minutes} className="bg-white dark:bg-[#181c26]">
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-        </form>
-      </Modal>
+      {isAddModalOpen && (
+        <AddSubscriptionModal intervals={AUTO_UPDATE_OPTIONS} onClose={() => setIsAddModalOpen(false)} />
+      )}
 
       {/* 编辑订阅弹窗 */}
       <Modal

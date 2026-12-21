@@ -9,7 +9,9 @@ import type { ProfileItem, ProxyNode } from '../../shared/types';
 import { deduplicateNodes } from '../../services/node/dedup';
 import { evaluateAutoSelectCandidate, getScopedAutoCandidates } from '../../services/node/auto-select';
 import { StorageManager, storageManager } from '../storage/store';
-import { fetchSubscription } from './fetcher';
+import { fetchSubscription, readSubscriptionSource, type FetchSubscriptionResult } from './fetcher';
+import { readIpList } from '../../services/importer/ip-port';
+import type { ImportProgress } from './ip-nodes';
 import { MihomoProcessManager, mihomoManager } from '../core/mihomo-process';
 
 export class SubscriptionManager {
@@ -24,6 +26,7 @@ export class SubscriptionManager {
   private storage: StorageManager;
   private mihomo: MihomoProcessManager;
   private fetcher: typeof fetchSubscription;
+  private preview?: { key: string; source: FetchSubscriptionResult; expires: NodeJS.Timeout };
 
   constructor(
     storage: StorageManager = storageManager,
@@ -200,12 +203,39 @@ export class SubscriptionManager {
     return true;
   }
 
-  /**
-   * 更新单个订阅源
-   */
+  private fetchOptions(sub: Pick<ProfileItem, 'ipImport'>) {
+    const status = this.mihomo.getStatus();
+    const config = sub.ipImport;
+    return {
+      allowedBaseDir: this.storage.getBaseDir(),
+      allowFakeIpRange: Boolean(status?.running && status?.tunActive &&
+        (this.storage.getSettings().dns?.enhancedMode || 'fake-ip') === 'fake-ip'),
+      template: config?.mode === 'template'
+        ? this.storage.getNodes().find(node => node.id === config.templateId) : undefined,
+    };
+  }
+
+  // 仅在用户确认后读取链接或文件。主进程短暂保留本次响应，避免添加动态代理池时二次拉取。
+  public async previewSource(sub: Omit<ProfileItem, 'id' | 'updatedAt' | 'status' | 'nodeCount'>, signal?: AbortSignal) {
+    if (!sub.url && !sub.filePath) throw new Error('请指定远程订阅或本地文件');
+    const source = await readSubscriptionSource({
+      ...sub, id: 'preview', updatedAt: '', status: 'ok', nodeCount: 0,
+    }, { ...this.fetchOptions(sub), signal });
+    if (signal?.aborted) throw new Error('已停止读取订阅。');
+    if (!source.success || !source.rawText?.trim()) throw new Error(source.error || '订阅内容为空');
+    const list = readIpList(source.rawText);
+    clearTimeout(this.preview?.expires);
+    this.preview = {
+      key: JSON.stringify([sub.type, sub.url, sub.filePath]),
+      source,
+      expires: setTimeout(() => { this.preview = undefined; }, 120000).unref(),
+    };
+    return list.detected ? list.summary : null;
+  }
+
   public async updateSubscription(
     id: string,
-    options?: { skipSync?: boolean }
+    options?: { skipSync?: boolean; initialResult?: FetchSubscriptionResult }
   ): Promise<{ success: boolean; error?: string }> {
     const existingTask = this.inFlightUpdates.get(id);
     if (existingTask) {
@@ -232,30 +262,20 @@ export class SubscriptionManager {
       }));
       this.onDataChangedCallback?.();
 
-      const coreStatus = this.mihomo.getStatus();
-      const currentSettings = this.storage.getSettings();
-      const allowFakeIpRange = Boolean(
-        coreStatus?.running &&
-          coreStatus?.tunActive &&
-          (currentSettings.dns?.enhancedMode || 'fake-ip') === 'fake-ip'
-      );
-
-      const fetchResult = await this.fetcher(fetchSnapshot, {
-        allowedBaseDir: this.storage.getBaseDir(),
-        allowFakeIpRange,
-      });
+      const fetchResult = options?.initialResult ?? await this.fetcher(fetchSnapshot, this.fetchOptions(fetchSnapshot));
       const now = Date.now();
       const dateObj = new Date(now);
       const pad = (n: number) => String(n).padStart(2, '0');
       const localTimeStr = `${dateObj.getFullYear()}-${pad(dateObj.getMonth() + 1)}-${pad(dateObj.getDate())} ${pad(dateObj.getHours())}:${pad(dateObj.getMinutes())}`;
 
       // 重新读取最新订阅列表并只替换目标订阅，防止并发更新时互相覆写 (Lost Update)
-      if (fetchResult.success) {
+      if (fetchResult.success && fetchResult.nodes.length > 0) {
         const saved = this.mutateSubscriptionInStorage(id, (sub) => ({
           ...sub,
           lastCheckAt: now,
           status: 'ok',
           nodeCount: fetchResult.nodes.length,
+          skippedEndpoints: fetchResult.skippedEndpoints,
           lastUpdateAt: now,
           updatedAt: localTimeStr,
           errorMessage: undefined,
@@ -276,13 +296,13 @@ export class SubscriptionManager {
           ...sub,
           lastCheckAt: now,
           status: 'error',
-          errorMessage: fetchResult.error || '拉取订阅失败',
+          errorMessage: fetchResult.error || '没有可用的节点，保留上次的订阅结果',
         }));
         if (!saved) {
           return { success: false, error: '订阅在更新期间已被删除' };
         }
         this.onDataChangedCallback?.();
-        return { success: false, error: fetchResult.error };
+        return { success: false, error: fetchResult.error || '没有可用的节点，保留上次的订阅结果' };
       }
     })();
 
@@ -334,10 +354,25 @@ export class SubscriptionManager {
    * 新增订阅并立即拉取
    */
   public async addSubscription(
-    subData: Omit<ProfileItem, 'id' | 'updatedAt' | 'status' | 'nodeCount'>
+    subData: Omit<ProfileItem, 'id' | 'updatedAt' | 'status' | 'nodeCount'>,
+    progress?: ImportProgress
   ): Promise<ProfileItem> {
     const id = `sub-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     let localFilePath = subData.filePath;
+    const key = JSON.stringify([subData.type, subData.url, subData.filePath]);
+    const preparedSource = this.preview?.key === key ? this.preview.source : undefined;
+    if (preparedSource) {
+      clearTimeout(this.preview?.expires);
+      this.preview = undefined;
+    }
+    let initialResult: FetchSubscriptionResult | undefined;
+    if (subData.ipImport || preparedSource) {
+      initialResult = await this.fetcher({
+        ...subData, id, nodeCount: 0, updatedAt: '', status: 'updating',
+      }, { ...this.fetchOptions(subData), ...progress, preparedSource });
+      if (progress?.signal?.aborted) throw new Error('已停止识别，未添加订阅。');
+      if (!initialResult.success) throw new Error(initialResult.error || '未解析到有效节点');
+    }
 
     // 若为内联原始节点文本/Base64/YAML，持久化存储为本地配置文件，保证重启与刷新时一致重载
     if (subData.rawContent && !localFilePath && this.storage.getBaseDir()) {
@@ -367,7 +402,7 @@ export class SubscriptionManager {
     this.onDataChangedCallback?.();
 
     // 立即拉取真实节点
-    await this.updateSubscription(id);
+    await this.updateSubscription(id, { initialResult });
 
     const updated = this.storage.getSubscriptions().find((s) => s.id === id);
     this.rescheduleScheduler(false);
@@ -504,7 +539,14 @@ export class SubscriptionManager {
     const manualNodes = existingNodes.filter((n) => !n.subscriptionId);
 
     // 基于指纹算法进行节点去重
-    const aggregated = deduplicateNodes([...subNodes, ...manualNodes]);
+    const previous = new Map(existingNodes.map(node => [node.id, node]));
+    const aggregated = deduplicateNodes([...subNodes, ...manualNodes]).map(node => {
+      const old = previous.get(node.id);
+      if (!old || old.server !== node.server || old.port !== node.port ||
+          JSON.stringify(old.protocolConfig) !== JSON.stringify(node.protocolConfig)) return node;
+      return { ...node, delay: old.delay, delayMethod: old.delayMethod,
+        downloadSpeed: old.downloadSpeed, isAlive: old.isAlive };
+    });
     await this.storage.saveNodesAsync(aggregated);
 
     // 检查当前选中的节点或出站模式是否依然有效

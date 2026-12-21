@@ -263,6 +263,18 @@ export interface SubscriptionUserInfo {
   expireDate?: string; // 格式化到期日期 (如 2026-12-31)
 }
 
+export type IpProtocol = 'auto' | 'http' | 'https' | 'socks5';
+export type IpImport =
+  | { mode: 'proxy'; protocol: IpProtocol; auth: 'none' | 'inline' | 'shared'; username?: string; password?: string }
+  | { mode: 'template'; templateId: string; useListPort: boolean };
+
+export interface IpListSummary {
+  count: number;
+  duplicates: number;
+  invalid: number;
+  hasCredentials: boolean;
+}
+
 export interface ProfileItem {
   id: string;
   name: string;
@@ -270,6 +282,8 @@ export interface ProfileItem {
   url?: string;
   filePath?: string;
   rawContent?: string;
+  ipImport?: IpImport;
+  skippedEndpoints?: number;
   nodeCount: number;
   updatedAt: string;
   lastUpdateAt?: number; // 绝对毫秒时间戳 (Date.now())，彻底消除时区解析差导致的虚假超时

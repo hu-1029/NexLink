@@ -24,6 +24,7 @@ import { subscriptionManager } from '../subscription/manager';
 import { resolveSafeLocalProfilePath } from '../subscription/fetcher';
 import { buildMihomoConfig } from '../core/config-builder';
 import { smartParse } from '../../services/importer/smart-importer';
+import { validateIpImport } from '../../services/importer/ip-port';
 import { isValidPort } from '../../services/node/node-utils';
 import { NetworkTester } from '../services/network-tester';
 import { nodeSpeedTester } from '../services/speed-tester';
@@ -272,6 +273,12 @@ export function sanitizeAndValidateSubAddPayload(subData: unknown, baseDir: stri
   }
 
   safeSubData.name = validateSubName(safeSubData.name);
+  if (safeSubData.ipImport !== undefined) {
+    safeSubData.ipImport = validateIpImport(safeSubData.ipImport);
+  }
+  if (typeof safeSubData.rawContent === 'string' && Buffer.byteLength(safeSubData.rawContent) > MAX_SUB_PREVIEW_BYTES) {
+    throw new Error('订阅内容超过 10MB 安全上限');
+  }
 
   return safeSubData;
 }
@@ -710,9 +717,40 @@ export function registerIpcHandlers(
     return true;
   });
 
-  ipcMain.handle(IPC_CHANNELS.SUB_ADD, async (_, subData: any) => {
+  const imports = new Map<number, AbortController>();
+  async function runImport<T>(sender: Electron.WebContents, run: (signal: AbortSignal) => Promise<T>) {
+    const id = sender.id;
+    if (imports.has(id)) throw new Error('已有正在处理的订阅。');
+    const controller = new AbortController();
+    imports.set(id, controller);
+    const abort = () => controller.abort();
+    sender.once('destroyed', abort);
+    try {
+      return await run(controller.signal);
+    } finally {
+      sender.removeListener('destroyed', abort);
+      imports.delete(id);
+    }
+  }
+  ipcMain.handle(IPC_CHANNELS.SUB_CANCEL_IMPORT, ({ sender }) => {
+    imports.get(sender.id)?.abort();
+  });
+  ipcMain.handle(IPC_CHANNELS.SUB_PREVIEW_SOURCE, async ({ sender }, data: unknown) => {
+    const sub = sanitizeAndValidateSubAddPayload(data, storageManager.getBaseDir());
+    return runImport(sender, signal => subscriptionManager.previewSource(sub, signal));
+  });
+  ipcMain.handle(IPC_CHANNELS.SUB_ADD, async ({ sender }, subData: unknown) => {
     const safeSubData = sanitizeAndValidateSubAddPayload(subData, storageManager.getBaseDir());
-    return await subscriptionManager.addSubscription(safeSubData);
+    if (!safeSubData.ipImport) return subscriptionManager.addSubscription(safeSubData);
+    let last = 0;
+    return runImport(sender, signal => subscriptionManager.addSubscription(safeSubData, {
+      signal,
+      onProgress: safeSubData.ipImport.protocol !== 'auto' ? undefined : (done, total) => {
+        if (sender.isDestroyed() || (done !== total && Date.now() - last < 100)) return;
+        last = Date.now();
+        sender.send(IPC_CHANNELS.SUB_IMPORT_PROGRESS, done, total);
+      },
+    }));
   });
 
   ipcMain.handle(IPC_CHANNELS.SUB_EDIT, async (_, payload: unknown) => {

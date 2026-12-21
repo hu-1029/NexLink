@@ -18,6 +18,7 @@ import {
   sanitizeTrafficHistory,
 } from './traffic-stats';
 import { parseVmess } from '../../services/parser/protocol-uri';
+import { createIpCountryLookup, fillMissingIpCountries } from '../subscription/ip-geo';
 
 export interface AppPersistedState {
   activeNodeId?: string;
@@ -415,18 +416,29 @@ export class StorageManager {
     }
 
     // 修复历史版本误解析的 Shadowrocket Query 形式 VMess 节点（例如 uuid 含 cipher 前缀或丢失 obfs=websocket）
-    const nodesChanged = this.repairBrokenShadowrocketVmessNodes(nodes);
+    let nodesChanged = this.repairBrokenShadowrocketVmessNodes(nodes);
     let subsChanged = false;
+    const lookup = createIpCountryLookup(this.baseDir);
+    const ipSubscriptions = new Set<string>();
     for (const sub of subscriptions) {
+      if (sub.ipImport) {
+        ipSubscriptions.add(sub.id);
+        if (Array.isArray(sub.nodes) && fillMissingIpCountries(sub.nodes, lookup)) subsChanged = true;
+      }
       if (Array.isArray(sub.nodes) && this.repairBrokenShadowrocketVmessNodes(sub.nodes)) {
         subsChanged = true;
       }
+    }
+    // 同步修复订阅快照和节点列表，避免下次聚合时丢失国旗。无需重新下载或探测代理。
+    if (ipSubscriptions.size) {
+      const ipNodes = nodes.filter(node => node?.subscriptionId && ipSubscriptions.has(node.subscriptionId));
+      if (fillMissingIpCountries(ipNodes, lookup)) nodesChanged = true;
     }
     if (this.baseDir && nodesChanged) {
       try {
         this.atomicWriteJSON('nodes.json', nodes);
       } catch (err: any) {
-        console.warn('[Storage] VMess 节点自动修复写盘失败:', err?.message || err);
+        console.warn('[Storage] 节点自动修复写盘失败:', err?.message || err);
       }
     }
     if (this.baseDir && subsChanged) {

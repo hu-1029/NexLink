@@ -11,12 +11,14 @@ import path from 'path';
 import type { ParseError, ProfileItem, ProxyNode, SubscriptionUserInfo } from '../../shared/types';
 import { smartParse } from '../../services/importer/smart-importer';
 import { storageManager } from '../storage/store';
+import { detectProxyProtocol, importIpNodes, type ImportProgress } from './ip-nodes';
 
 export interface FetchSubscriptionResult {
   success: boolean;
   nodes: ProxyNode[];
   userInfo?: SubscriptionUserInfo;
   rawText?: string;
+  skippedEndpoints?: number;
   error?: string;
 }
 
@@ -77,7 +79,9 @@ export type DnsLookupFn = (
   hostname: string
 ) => Promise<Array<{ address: string; family: number }>>;
 
-export interface FetchOptions {
+export interface FetchOptions extends ImportProgress {
+  template?: ProxyNode;
+  preparedSource?: FetchSubscriptionResult;
   timeoutMs?: number;
   retries?: number;
   maxBytes?: number;
@@ -378,7 +382,7 @@ export async function fetchTextWithLimit(
         response = await fetch(currentUrl, {
           ...options,
           redirect: 'manual',
-          signal: controller.signal,
+          signal: options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal,
         });
 
         if (response.status >= 300 && response.status < 400) {
@@ -462,7 +466,7 @@ export async function fetchTextWithLimit(
       lastError = err;
 
       // 若为 HTTP 4xx 或不可重试错误（如超限），直接向上抛出
-      if (err.noRetry || (err.status >= 400 && err.status < 500)) {
+      if (options.signal?.aborted || err.noRetry || (err.status >= 400 && err.status < 500)) {
         throw err;
       }
 
@@ -479,7 +483,7 @@ export async function fetchTextWithLimit(
 /**
  * 真实拉取并解析单个订阅源
  */
-export async function fetchSubscription(
+export async function readSubscriptionSource(
   subInput: ProfileItem | string,
   options?: FetchOptions
 ): Promise<FetchSubscriptionResult> {
@@ -526,25 +530,7 @@ export async function fetchSubscription(
           return { success: false, nodes: [], error: '本地配置文件体积超过 15MB 安全上限' };
         }
         const content = fs.readFileSync(pathCheck.realPath, 'utf8');
-        const parseRes = smartParse(content, { subscriptionId: sub.id });
-        if (!parseRes.success || parseRes.nodes.length === 0) {
-          const detailErr = formatParseErrors(parseRes.errors);
-          return {
-            success: false,
-            nodes: [],
-            error: detailErr || '本地配置文件中未解析出有效节点',
-          };
-        }
-        const taggedNodes = parseRes.nodes.map((n) => ({
-          ...n,
-          subscriptionId: sub.id,
-        }));
-        return {
-          success: true,
-          nodes: taggedNodes,
-          rawText: content,
-          userInfo: undefined, // 本地文件无服务商流量标头，如实标记为 undefined (展示未知)
-        };
+        return { success: true, nodes: [], rawText: content };
       } catch (err: any) {
         return {
           success: false,
@@ -557,33 +543,7 @@ export async function fetchSubscription(
     // 情况 B: 用户在地址栏直接粘贴了节点 URI (vless/vmess/ss/trojan/hy2/tuic/wg), Base64 密文或 YAML/JSON 配置内容
     const rawContent = sub.rawContent;
     if (rawContent && rawContent.trim()) {
-      try {
-        const parseRes = smartParse(rawContent.trim(), { subscriptionId: sub.id });
-        if (parseRes.nodes.length === 0) {
-          const detailErr = formatParseErrors(parseRes.errors) || '未能识别出有效的代理节点';
-          return {
-            success: false,
-            nodes: [],
-            error: detailErr,
-          };
-        }
-        const taggedNodes = parseRes.nodes.map((n) => ({
-          ...n,
-          subscriptionId: sub.id,
-        }));
-        return {
-          success: true,
-          nodes: taggedNodes,
-          rawText: rawContent,
-          userInfo: undefined,
-        };
-      } catch (err: any) {
-        return {
-          success: false,
-          nodes: [],
-          error: `解析节点内容异常: ${err.message}`,
-        };
-      }
+      return { success: true, nodes: [], rawText: rawContent };
     }
 
     return {
@@ -623,6 +583,7 @@ export async function fetchSubscription(
     const { text: rawContent, headers } = await fetchTextWithLimit(
       sub.url.trim(),
       {
+        signal: options?.signal,
         headers: {
           'User-Agent': USER_AGENT,
           Accept: '*/*',
@@ -652,31 +613,7 @@ export async function fetchSubscription(
       };
     }
 
-    const parseRes = smartParse(rawContent, { subscriptionId: sub.id });
-
-    if (!parseRes.success || parseRes.nodes.length === 0) {
-      const detailErr = formatParseErrors(parseRes.errors);
-      return {
-        success: false,
-        nodes: [],
-        userInfo,
-        error: detailErr
-          ? `无法从订阅内容中解析出有效代理节点 (格式: ${parseRes.format}): ${detailErr}`
-          : `无法从订阅内容中解析出有效代理节点 (格式: ${parseRes.format})`,
-      };
-    }
-
-    const taggedNodes = parseRes.nodes.map((n) => ({
-      ...n,
-      subscriptionId: sub.id,
-    }));
-
-    return {
-      success: true,
-      nodes: taggedNodes,
-      userInfo,
-      rawText: rawContent,
-    };
+    return { success: true, nodes: [], rawText: rawContent, userInfo };
   } catch (err: any) {
     const isTimeout = err.name === 'AbortError' || (err.message && err.message.includes('aborted'));
     const realSec = Math.max(1, Math.round(timeoutMs / 1000));
@@ -685,5 +622,41 @@ export async function fetchSubscription(
       nodes: [],
       error: isTimeout ? `请求远程订阅超时 (${realSec}s)` : err.message || '网络连接失败',
     };
+  }
+}
+
+export async function fetchSubscription(
+  input: ProfileItem | string,
+  options: FetchOptions = {}
+): Promise<FetchSubscriptionResult> {
+  const source = options.preparedSource ?? await readSubscriptionSource(input, options);
+  if (!source.success) return source;
+  if (!source.rawText?.trim()) return { success: false, nodes: [], error: '订阅内容为空' };
+  const sub = typeof input === 'string' ? undefined : input;
+  const subscriptionId = sub?.id ?? 'temp';
+  try {
+    if (sub?.ipImport) {
+      const result = await importIpNodes(source.rawText, subscriptionId, sub.ipImport, {
+        signal: options.signal,
+        onProgress: options.onProgress,
+        template: options.template,
+        baseDir: options.allowedBaseDir,
+        detect: async endpoint => {
+          // 远程订阅不得借助自动协商向用户的内网或本地服务发起请求。
+          if (sub.type === 'remote' && isPrivateOrReservedIp(endpoint.server)) return;
+          return detectProxyProtocol(endpoint, options.signal);
+        },
+      });
+      return { ...source, ...result };
+    }
+    const parsed = smartParse(source.rawText, { subscriptionId });
+    if (!parsed.success || !parsed.nodes.length) {
+      const detail = formatParseErrors(parsed.errors);
+      return { success: false, nodes: [], userInfo: source.userInfo,
+        error: detail || '未能识别出有效的代理节点，请检查订阅格式。' };
+    }
+    return { ...source, nodes: parsed.nodes };
+  } catch (error) {
+    return { success: false, nodes: [], error: error instanceof Error ? error.message : '解析订阅失败' };
   }
 }
