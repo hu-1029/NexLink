@@ -12,6 +12,9 @@ import {
   resolveCoreLifecycleState,
 } from '../../src/shared/core-status';
 import type { CoreLifecycleState, CoreStatus } from '../../src/shared/types';
+import { isolateCoreNetwork } from '../fixtures/isolate-core-network';
+
+const { restore, restoreSync } = isolateCoreNetwork();
 
 async function allocateFreePort(avoidPorts: number[] = []): Promise<number> {
   for (let i = 0; i < 10; i++) {
@@ -127,6 +130,8 @@ describe('核心四态 (stopped / starting / running / stopping) 状态机与展
       await mgr.stop();
       assert.equal(mgr.getStatus().state, 'stopped');
       assert.equal(emittedStates.includes('stopping'), false);
+      assert.equal(restore.mock.callCount(), 0, '预检失败后停止不得按默认端口恢复系统代理');
+      assert.equal(restoreSync.mock.callCount(), 0);
     } finally {
       await mgr.stop().catch(() => {});
       fs.rmSync(tmpDir, { recursive: true, force: true });

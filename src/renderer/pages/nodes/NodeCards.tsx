@@ -31,6 +31,7 @@ function getSpeedPillStyle(bps?: number): string {
 }
 
 export interface SpeedPillProps {
+  queued?: boolean;
   downloadSpeed?: number;
   isTesting: boolean;
   onClick: (e: React.MouseEvent) => void;
@@ -38,16 +39,19 @@ export interface SpeedPillProps {
 }
 
 export const SpeedPill: React.FC<SpeedPillProps> = React.memo(
-  ({ downloadSpeed, isTesting, onClick, title }) => {
+  ({ downloadSpeed, isTesting, queued, onClick, title }) => {
     if (isTesting) {
       return (
-        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400 border border-blue-200/60 dark:border-blue-500/30 whitespace-nowrap shrink-0 select-none">
+        <span onClick={e => e.stopPropagation()} className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400 border border-blue-200/60 dark:border-blue-500/30 whitespace-nowrap shrink-0 select-none">
           <ArrowDown className="w-3 h-3 animate-bounce" />
           <span className="text-[10px]">测速中...</span>
         </span>
       );
     }
 
+    if (queued) {
+      return <span className="text-[11px] text-slate-400 shrink-0" onClick={e => e.stopPropagation()}>等待下载</span>;
+    }
     return (
       <span
         onClick={onClick}
@@ -71,7 +75,8 @@ export interface NodeItemProps {
   isAutoActiveNode?: boolean;
   isNodeTesting: boolean;
   isNodeSpeedTesting: boolean;
-  isTestingDownloadSpeed: boolean;
+  queued: boolean;
+  testsBusy: boolean;
   delayTestMethod: 'TCP' | 'ICMP' | 'CONNECT';
   onSelect: (nodeId: string) => void;
   onInspect: (node: ProxyNode) => void;
@@ -82,14 +87,16 @@ export interface NodeItemProps {
 
 const NodeLatencyPill: React.FC<{
   delay?: number;
+  source?: ProxyNode['delayMethod'];
   isTesting: boolean;
   delayTestMethod: 'TCP' | 'ICMP' | 'CONNECT';
   compact?: boolean;
   onClick: (e: React.MouseEvent) => void;
-}> = ({ delay, isTesting, delayTestMethod, compact = false, onClick }) => {
+}> = ({ delay, source, isTesting, delayTestMethod, compact = false, onClick }) => {
   if (isTesting) {
     return (
       <span
+        onClick={e => e.stopPropagation()}
         className={`inline-flex items-center gap-1.5 ${
           compact ? 'px-2 text-[11px]' : 'px-2.5 text-xs font-mono'
         } py-0.5 rounded-full font-bold bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400 border border-blue-200/60 dark:border-blue-500/30 shadow-2xs select-none whitespace-nowrap shrink-0`}
@@ -108,13 +115,14 @@ const NodeLatencyPill: React.FC<{
   return (
     <span
       onClick={onClick}
-      title={`点击单独测试此节点 (${delayTestMethod})`}
+      title={`${source ? `上次测试使用 ${source}，` : ''}点击单独测试延迟 (${delayTestMethod})`}
       className={`inline-flex items-center gap-1.5 ${
         compact ? 'px-2 text-[11px]' : 'px-2.5 text-xs font-mono'
       } py-0.5 rounded-full font-bold tabular-nums border cursor-pointer hover:opacity-80 transition-opacity whitespace-nowrap shrink-0 ${latency.bg} ${latency.text} ${latency.border}`}
     >
       <span className={`w-1.5 h-1.5 rounded-full ${latency.dot}`} />
-      {delay === undefined ? '未测速' : delay < 0 ? '超时' : `${delay} ms`}
+      {source && source !== delayTestMethod && <span className="text-[10px]">{source}</span>}
+      {delay === undefined ? '测延迟' : delay < 0 ? '失败' : `${delay} ms`}
     </span>
   );
 };
@@ -122,7 +130,7 @@ const NodeLatencyPill: React.FC<{
 const NodeActions: React.FC<{
   node: ProxyNode;
   isBusy: boolean;
-  isTestingDownloadSpeed: boolean;
+  testsBusy: boolean;
   delayTestMethod: 'TCP' | 'ICMP' | 'CONNECT';
   onTestSpeed: (nodeId: string) => void;
   onInspect: (node: ProxyNode) => void;
@@ -130,7 +138,7 @@ const NodeActions: React.FC<{
 }> = ({
   node,
   isBusy,
-  isTestingDownloadSpeed,
+  testsBusy,
   delayTestMethod,
   onTestSpeed,
   onInspect,
@@ -146,7 +154,7 @@ const NodeActions: React.FC<{
         e.stopPropagation();
         onTestSpeed(node.id);
       }}
-      disabled={isBusy || isTestingDownloadSpeed}
+      disabled={isBusy || testsBusy}
       className="p-1 rounded-lg text-slate-400 hover:text-blue-600 hover:bg-slate-100 dark:hover:bg-white/10 disabled:opacity-40 transition-colors"
       title={`测试此节点延迟 (${delayTestMethod}) 与下载速度`}
     >
@@ -182,7 +190,8 @@ export const NodeGridCard: React.FC<NodeItemProps> = React.memo(
     isAutoActiveNode = false,
     isNodeTesting,
     isNodeSpeedTesting,
-    isTestingDownloadSpeed,
+    queued,
+    testsBusy,
     delayTestMethod,
     onSelect,
     onInspect,
@@ -241,6 +250,7 @@ export const NodeGridCard: React.FC<NodeItemProps> = React.memo(
           <div className="flex items-center gap-1.5 flex-nowrap min-w-0">
             <NodeLatencyPill
               delay={node.delay}
+              source={node.delayMethod}
               isTesting={isNodeTesting}
               delayTestMethod={delayTestMethod}
               compact
@@ -252,6 +262,7 @@ export const NodeGridCard: React.FC<NodeItemProps> = React.memo(
             <SpeedPill
               downloadSpeed={node.downloadSpeed}
               isTesting={isNodeSpeedTesting}
+              queued={queued}
               onClick={(e) => {
                 e.stopPropagation();
                 onTestSpeed(node.id);
@@ -262,7 +273,7 @@ export const NodeGridCard: React.FC<NodeItemProps> = React.memo(
           <NodeActions
             node={node}
             isBusy={isBusy}
-            isTestingDownloadSpeed={isTestingDownloadSpeed}
+            testsBusy={testsBusy}
             delayTestMethod={delayTestMethod}
             onTestSpeed={onTestSpeed}
             onInspect={onInspect}
@@ -282,7 +293,8 @@ export const NodeListRow: React.FC<NodeItemProps> = React.memo(
     isSelected,
     isNodeTesting,
     isNodeSpeedTesting,
-    isTestingDownloadSpeed,
+    queued,
+    testsBusy,
     delayTestMethod,
     onSelect,
     onInspect,
@@ -336,6 +348,7 @@ export const NodeListRow: React.FC<NodeItemProps> = React.memo(
         <div className="flex justify-end items-center gap-1.5">
           <NodeLatencyPill
             delay={node.delay}
+            source={node.delayMethod}
             isTesting={isNodeTesting}
             delayTestMethod={delayTestMethod}
             onClick={(e) => {
@@ -346,6 +359,7 @@ export const NodeListRow: React.FC<NodeItemProps> = React.memo(
           <SpeedPill
             downloadSpeed={node.downloadSpeed}
             isTesting={isNodeSpeedTesting}
+            queued={queued}
             onClick={(e) => {
               e.stopPropagation();
               onTestSpeed(node.id);
@@ -356,7 +370,7 @@ export const NodeListRow: React.FC<NodeItemProps> = React.memo(
         <NodeActions
           node={node}
           isBusy={isBusy}
-          isTestingDownloadSpeed={isTestingDownloadSpeed}
+          testsBusy={testsBusy}
           delayTestMethod={delayTestMethod}
           onTestSpeed={onTestSpeed}
           onInspect={onInspect}

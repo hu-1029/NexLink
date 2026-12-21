@@ -4,6 +4,9 @@ import path from 'path';
 import fs from 'fs';
 import { mihomoManager } from '../../src/main/core/mihomo-process';
 import { MOCK_NODES } from '../fixtures/mockData';
+import { isolateCoreNetwork } from '../fixtures/isolate-core-network';
+
+isolateCoreNetwork();
 
 test('Mihomo 真实进程生命周期与 RESTful API 实机集成测试', async (t) => {
   const baseDir = process.cwd();

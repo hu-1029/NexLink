@@ -1,3 +1,10 @@
+const UDP_ONLY = new Set(['tuic', 'tuic5', 'tuic-v5', 'hysteria', 'hy', 'hysteria2', 'hy2', 'wireguard', 'wg']);
+
+// UDP 节点没有对应的 TCP 端口，直连模式只探测主机可达性。
+export function nodeDelayMethod(method: 'TCP' | 'ICMP' | 'CONNECT', type = '') {
+  return method === 'TCP' && UDP_ONLY.has(type.toLowerCase()) ? 'ICMP' : method;
+}
+
 /**
 确定性稳定节点 ID 生成与严格节点参数校验
 彻底解决：

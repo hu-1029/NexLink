@@ -242,6 +242,7 @@ export interface ProxyNode {
   type: ProtocolType;
   server: string;
   port: number;
+  delayMethod?: 'TCP' | 'ICMP' | 'CONNECT';
   delay?: number; // 未测速时必须为 undefined
   downloadSpeed?: number; // 下载速度 (字节/秒，-1 表示测速失败，undefined 表示未测速)
   isAlive?: boolean;

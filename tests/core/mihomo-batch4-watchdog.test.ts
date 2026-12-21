@@ -31,6 +31,9 @@ import {
 } from '../../src/main/index';
 import { DEFAULT_SETTINGS, storageManager } from '../../src/main/storage/store';
 import type { CoreStatus } from '../../src/shared/types';
+import { isolateCoreNetwork } from '../fixtures/isolate-core-network';
+
+isolateCoreNetwork();
 
 describe('Batch 4 Service 看门狗、热重载 mode/TUN 同步与退出/调试边界测试', () => {
   it('1. Service 模式核心失联/崩溃时，看门狗自动重置运行态、通知前端、恢复代理并清理路由', async () => {

@@ -614,15 +614,17 @@ export function registerIpcHandlers(
     }
   );
 
+  let manualDelayController = new AbortController();
   ipcMain.handle(
     IPC_CHANNELS.CORE_TEST_NODE_DELAY,
     async (
       _,
       node: { name: string; server: string; port: number; type?: string },
       method: 'TCP' | 'ICMP' | 'CONNECT' = 'TCP',
-      timeout: number = 2500
+      timeout: number = 2500,
+      manual = false
     ): Promise<number> => {
-      return await networkTester.testDelay(node, method, timeout);
+      return networkTester.testDelay(node, method, timeout, manual ? manualDelayController.signal : undefined);
     }
   );
 
@@ -640,7 +642,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle(
     IPC_CHANNELS.CORE_TEST_BATCH_SPEED,
-    async (event, nodes: ProxyNode[]): Promise<Record<string, number>> => {
+    async (event, nodes: ProxyNode[], runId?: number): Promise<Record<string, number>> => {
       if (!Array.isArray(nodes) || nodes.length === 0) {
         return {};
       }
@@ -651,7 +653,7 @@ export function registerIpcHandlers(
       return await nodeSpeedTester.testNodes(validNodes, exePath, (progress) => {
         try {
           if (!event.sender.isDestroyed()) {
-            event.sender.send(IPC_CHANNELS.CORE_SPEED_TEST_PROGRESS, progress);
+            event.sender.send(IPC_CHANNELS.CORE_SPEED_TEST_PROGRESS, { ...progress, runId });
           }
         } catch {
           // ignore
@@ -661,6 +663,8 @@ export function registerIpcHandlers(
   );
 
   ipcMain.handle(IPC_CHANNELS.CORE_CANCEL_SPEED_TEST, (): boolean => {
+    manualDelayController.abort();
+    manualDelayController = new AbortController();
     nodeSpeedTester.cancel();
     return true;
   });

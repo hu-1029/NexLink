@@ -1033,6 +1033,10 @@ export class MihomoProcessManager {
       Boolean(this.process) ||
       Boolean(this.serviceCorePid);
     const wasTunActive = Boolean(this.currentStatus.tunActive || this.tunActivatedInSession);
+    // 配置预检失败或重复停止时，默认端口可能属于另一个正在运行的实例。
+    if (!wasActive && !wasTunActive && this.currentStatus.state === 'stopped') {
+      return true;
+    }
     this.isStopping = true;
     this.stopServiceWatchdog();
     if (wasActive && !options?.skipStoppingEmit) {

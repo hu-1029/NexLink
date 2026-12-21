@@ -97,19 +97,20 @@ export const nexlinkAPI = {
     testNodeDelay: (
       node: { name: string; server: string; port: number; type?: string },
       method?: 'TCP' | 'ICMP' | 'CONNECT',
-      timeout?: number
+      timeout?: number,
+      manual?: boolean
     ): Promise<number> =>
-      ipcRenderer.invoke(IPC_CHANNELS.CORE_TEST_NODE_DELAY, node, method, timeout),
+      ipcRenderer.invoke(IPC_CHANNELS.CORE_TEST_NODE_DELAY, node, method, timeout, manual),
     testNodeSpeed: (node: ProxyNode): Promise<number> =>
       ipcRenderer.invoke(IPC_CHANNELS.CORE_TEST_NODE_SPEED, node),
-    testBatchSpeed: (nodes: ProxyNode[]): Promise<Record<string, number>> =>
-      ipcRenderer.invoke(IPC_CHANNELS.CORE_TEST_BATCH_SPEED, nodes),
+    testBatchSpeed: (nodes: ProxyNode[], runId?: number): Promise<Record<string, number>> =>
+      ipcRenderer.invoke(IPC_CHANNELS.CORE_TEST_BATCH_SPEED, nodes, runId),
     cancelSpeedTest: (): Promise<boolean> =>
       ipcRenderer.invoke(IPC_CHANNELS.CORE_CANCEL_SPEED_TEST),
     onSpeedTestProgress: (
-      callback: (progress: { nodeId: string; downloadSpeed: number }) => void
+      callback: (progress: { nodeId: string; downloadSpeed: number; runId?: number }) => void
     ) => {
-      const listener = (_: any, data: { nodeId: string; downloadSpeed: number }) => callback(data);
+      const listener = (_: any, data: { nodeId: string; downloadSpeed: number; runId?: number }) => callback(data);
       ipcRenderer.on(IPC_CHANNELS.CORE_SPEED_TEST_PROGRESS, listener);
       return () => {
         ipcRenderer.removeListener(IPC_CHANNELS.CORE_SPEED_TEST_PROGRESS, listener);

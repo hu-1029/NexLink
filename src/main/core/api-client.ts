@@ -92,7 +92,7 @@ export class MihomoApiClient {
           ...this.getHeaders(),
           ...(options.headers as Record<string, string>),
         },
-        signal: controller.signal,
+        signal: options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal,
       });
       clearTimeout(timer);
       return response;
@@ -163,12 +163,13 @@ export class MihomoApiClient {
   async getProxyDelay(
     proxyName: string,
     testUrl: string = 'http://www.gstatic.com/generate_204',
-    timeoutMs: number = 3000
+    timeoutMs: number = 3000,
+    signal?: AbortSignal
   ): Promise<number> {
     const url = `${this.baseUrl}/proxies/${encodeURIComponent(
       proxyName
     )}/delay?url=${encodeURIComponent(testUrl)}&timeout=${timeoutMs}`;
-    const res = await this.fetchWithTimeout(url, {}, timeoutMs + 1000);
+    const res = await this.fetchWithTimeout(url, { signal }, timeoutMs + 1000);
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
       throw new Error(body.message || `测速失败: HTTP ${res.status}`);

@@ -84,6 +84,10 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   const groups = useProxyStore((s) => s.groups);
   const testAllDelays = useProxyStore((s) => s.testAllDelays);
   const isTestingSpeed = useProxyStore((s) => s.isTestingSpeed);
+  const stopTest = useProxyStore((s) => s.cancelDownloadSpeedTest);
+  const testingDownload = useProxyStore((s) => s.isTestingDownloadSpeed);
+  const testTotal = useProxyStore((s) => s.testTotal);
+  const remaining = useProxyStore((s) => s.testingNodeIds.length);
   const subscriptions = useProfileStore((s) => s.subscriptions);
   const activeSubscriptionId = useProfileStore((s) => s.activeSubscriptionId);
 
@@ -986,8 +990,8 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
               <div className="grid grid-cols-2 gap-3 mt-3 flex-1">
                 {/* 1. 测试所有节点 */}
                 <button
-                  onClick={() => testAllDelays(coreStatus.running)}
-                  disabled={isTestingSpeed}
+                  onClick={() => isTestingSpeed ? stopTest() : testAllDelays(coreStatus.running)}
+                  disabled={testingDownload}
                   className="group flex items-center gap-3 p-3 rounded-2xl bg-slate-50/80 hover:bg-blue-50/70 dark:bg-white/[0.03] dark:hover:bg-blue-500/10 text-left transition-all border border-slate-100/80 dark:border-white/5 shadow-2xs hover:border-blue-300 dark:hover:border-blue-500/40 active:scale-[0.98] cursor-pointer"
                 >
                   <div className="w-8 h-8 rounded-xl bg-blue-500/10 dark:bg-blue-500/20 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform">
@@ -995,10 +999,10 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                   </div>
                   <div className="min-w-0 flex-1">
                     <div className="text-xs font-bold text-slate-800 dark:text-slate-100 group-hover:text-blue-600 dark:group-hover:text-blue-400 truncate">
-                      测试所有节点
+                      {isTestingSpeed ? '停止延迟测试' : '测试所有节点'}
                     </div>
                     <div className="text-[10px] text-slate-400 truncate mt-0.5">
-                      批量测速握手延迟
+                      {isTestingSpeed ? `已完成 ${testTotal - remaining} / ${testTotal}` : testingDownload ? '下载测速中' : '批量测试延迟'}
                     </div>
                   </div>
                 </button>

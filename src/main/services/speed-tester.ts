@@ -26,7 +26,10 @@ const SPEED_TEST_TARGETS: SpeedTestTarget[] = [
   { host: 'proof.ovh.net', port: 443, path: '/files/10Mb.dat' },
 ];
 const SPEED_MEASURE_WINDOW_MS = 4000;
-const SPEED_CONNECT_TIMEOUT_MS = 6500;
+const SPEED_CONNECT_TIMEOUT_MS = 4500;
+const SPEED_START_BUDGET_MS = 8500;
+const MAX_SAMPLE_BYTES = 15 * 1024 * 1024;
+const MIN_SAMPLE_BYTES = 64 * 1024;
 const SPEED_TEST_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
@@ -140,171 +143,105 @@ function buildSpeedTestMihomoConfig(
 export async function measureTargetThroughProxy(
   proxyPort: number,
   target: SpeedTestTarget,
-  abortSignal: AbortSignal
+  abortSignal: AbortSignal,
+  startTimeoutMs = SPEED_CONNECT_TIMEOUT_MS
 ): Promise<number> {
   return new Promise<number>((resolve) => {
     if (abortSignal.aborted) return resolve(-1);
 
-    let settled = false;
-    let connectSocket: net.Socket | null = null;
-    let tlsSocket: tls.TLSSocket | null = null;
-    let connectReq: http.ClientRequest | null = null;
-    let handshakeTimer: NodeJS.Timeout | null = null;
-    let measureTimer: NodeJS.Timeout | null = null;
-
-    let headerParsed = false;
-    let headerBuf = Buffer.alloc(0);
-    let firstPayloadAt = 0;
-    let totalPayloadBytes = 0;
-
-    let lastFailReason = '';
-    const finish = (bps: number, reason?: string) => {
-      if (settled) return;
-      settled = true;
-      if (bps < 0 && reason) {
-        lastFailReason = reason;
-      }
-      if (handshakeTimer) clearTimeout(handshakeTimer);
-      if (measureTimer) clearTimeout(measureTimer);
-      abortSignal.removeEventListener('abort', onAbort);
-      try { connectReq?.destroy(); } catch { /* ignore */ }
-      try { tlsSocket?.destroy(); } catch { /* ignore */ }
-      try { connectSocket?.destroy(); } catch { /* ignore */ }
-      if (bps < 0 && lastFailReason) {
-        console.warn(`[SpeedTester] 目标 ${target.host} 测速失败: ${lastFailReason}`);
-      }
-      resolve(bps);
-    };
-
-    const finalizeMeasured = () => {
-      if (firstPayloadAt <= 0 || totalPayloadBytes <= 0) {
-        return finish(-1, '未收到有效响应体数据');
-      }
-      const elapsed = Date.now() - firstPayloadAt;
-      finish(computeDownloadSpeedBps(totalPayloadBytes, elapsed));
-    };
-
-    const startPayloadClockIfNeeded = (bytesLen: number) => {
-      if (bytesLen <= 0) return;
-      if (firstPayloadAt <= 0) {
-        firstPayloadAt = Date.now();
-        if (handshakeTimer) {
-          clearTimeout(handshakeTimer);
-          handshakeTimer = null;
-        }
-        measureTimer = setTimeout(finalizeMeasured, SPEED_MEASURE_WINDOW_MS);
-      }
-      totalPayloadBytes += bytesLen;
-    };
-
-    const onAbort = () => finish(-1, 'aborted');
-    abortSignal.addEventListener('abort', onAbort, { once: true });
-
-    handshakeTimer = setTimeout(() => {
-      if (firstPayloadAt > 0) {
-        finalizeMeasured();
-      } else {
-        finish(-1, '握手超时');
-      }
-    }, SPEED_CONNECT_TIMEOUT_MS);
-
-    connectReq = http.request({
+    const tunnel = http.request({
       host: '127.0.0.1',
       port: proxyPort,
       method: 'CONNECT',
       path: `${target.host}:${target.port}`,
-      timeout: SPEED_CONNECT_TIMEOUT_MS,
+      agent: false,
     });
-
-    connectReq.on('timeout', () => finish(-1, 'CONNECT 超时'));
-    connectReq.on('error', (err) => finish(-1, `CONNECT 错误: ${err.message}`));
-
-    connectReq.on('connect', (res, socket) => {
-      if (settled || abortSignal.aborted) {
-        try { socket.destroy(); } catch { /* ignore */ }
-        return;
+    let settled = false;
+    let socket: net.Socket | undefined;
+    let download: http.ClientRequest | undefined;
+    let bytes = 0;
+    let start = 0;
+    const finish = (speed: number) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      abortSignal.removeEventListener('abort', fail);
+      download?.destroy();
+      socket?.destroy();
+      tunnel.destroy();
+      resolve(speed);
+    };
+    const fail = () => finish(-1);
+    const measure = () => {
+      if (bytes < MIN_SAMPLE_BYTES) return fail();
+      finish(computeDownloadSpeedBps(bytes, performance.now() - start));
+    };
+    let timer = setTimeout(fail, startTimeoutMs);
+    abortSignal.addEventListener('abort', fail, { once: true });
+    tunnel.once('error', fail);
+    tunnel.once('connect', (response, connection) => {
+      if (settled || response.statusCode !== 200) {
+        connection.destroy();
+        return fail();
       }
-      if (res.statusCode !== 200) {
-        try { socket.destroy(); } catch { /* ignore */ }
-        return finish(-1, `CONNECT 状态码 ${res.statusCode}`);
-      }
-      connectSocket = socket;
-      socket.once('error', (err) => {
-        if (firstPayloadAt > 0) finalizeMeasured();
-        else finish(-1, `Socket 错误: ${err.message}`);
+      socket = connection;
+      connection.once('error', fail);
+      // 交给 Node 解析 HTTP 分块和完成状态，只计入经 TLS 验证后的响应体。
+      download = http.request({
+        host: target.host,
+        path: target.path,
+        headers: {
+          'User-Agent': SPEED_TEST_UA,
+          'Accept-Encoding': 'identity',
+          Connection: 'close',
+        },
+        createConnection: () => tls.connect({
+          socket: connection,
+          servername: target.host,
+          ALPNProtocols: ['http/1.1'],
+        }),
       });
-
-      tlsSocket = tls.connect({
-        socket,
-        servername: target.host,
-        ALPNProtocols: ['http/1.1'],
-      });
-
-      tlsSocket.once('error', (err) => {
-        try { tlsSocket?.destroy(); } catch { /* ignore */ }
-        try { socket.destroy(); } catch { /* ignore */ }
-        if (firstPayloadAt > 0) finalizeMeasured();
-        else finish(-1, `TLS 错误: ${err.message}`);
-      });
-
-      tlsSocket.once('secureConnect', () => {
-        if (settled || abortSignal.aborted) {
-          try { tlsSocket?.destroy(); } catch { /* ignore */ }
-          try { socket.destroy(); } catch { /* ignore */ }
-          return finish(-1, 'aborted');
-        }
-        const httpReq = [
-          `GET ${target.path} HTTP/1.1`,
-          `Host: ${target.host}`,
-          `User-Agent: ${SPEED_TEST_UA}`,
-          'Accept: */*',
-          'Accept-Encoding: identity',
-          'Connection: close',
-          '',
-          '',
-        ].join('\r\n');
-        tlsSocket?.write(httpReq);
-      });
-
-      tlsSocket.on('data', (chunk: Buffer) => {
-        if (settled) return;
-        if (!headerParsed) {
-          headerBuf = Buffer.concat([headerBuf, chunk]);
-          const sepIdx = headerBuf.indexOf('\r\n\r\n');
-          if (sepIdx === -1) {
-            if (headerBuf.length > 16384) finish(-1, '响应头过大');
-            return;
+      download.once('error', fail);
+      download.once('response', (res) => {
+        res.once('error', fail);
+        if (settled || !isDownloadResponse(res.statusCode, res.headers)) return fail();
+        res.on('data', (chunk: Buffer) => {
+          if (settled || !chunk.length) return;
+          if (!bytes) {
+            start = performance.now();
+            clearTimeout(timer);
+            timer = setTimeout(measure, SPEED_MEASURE_WINDOW_MS);
           }
-          const headText = headerBuf.subarray(0, sepIdx).toString('latin1');
-          const statusMatch = headText.match(/^HTTP\/\d\.\d\s+(\d{3})/i);
-          const statusCode = statusMatch ? Number(statusMatch[1]) : 0;
-          if (statusCode < 200 || statusCode >= 400) {
-            return finish(-1, `HTTP 状态码 ${statusCode}`);
-          }
-          headerParsed = true;
-          const bodySlice = headerBuf.subarray(sepIdx + 4);
-          headerBuf = Buffer.alloc(0);
-          startPayloadClockIfNeeded(bodySlice.length);
-        } else {
-          startPayloadClockIfNeeded(chunk.length);
-        }
+          bytes += chunk.length;
+          if (bytes >= MAX_SAMPLE_BYTES) measure();
+        });
+        res.once('end', () => res.complete ? measure() : fail());
+        res.once('aborted', fail);
       });
-
-      tlsSocket.on('end', finalizeMeasured);
-      tlsSocket.on('close', finalizeMeasured);
+      download.end();
     });
-
-    connectReq.end();
+    tunnel.end();
   });
+}
+
+export function isDownloadResponse(status: number | undefined, headers: http.IncomingHttpHeaders) {
+  if (status !== 200 && status !== 206) return false;
+  if (/^(text\/|application\/(json|xml|xhtml))/i.test(headers['content-type'] || '')) return false;
+  if (headers['content-encoding'] && headers['content-encoding'] !== 'identity') return false;
+  return headers['content-length'] === undefined || Number(headers['content-length']) >= MIN_SAMPLE_BYTES;
 }
 
 async function measureHttpDownloadThroughProxy(
   proxyPort: number,
   abortSignal: AbortSignal
 ): Promise<number> {
+  const deadline = performance.now() + SPEED_START_BUDGET_MS;
   for (const target of SPEED_TEST_TARGETS) {
-    if (abortSignal.aborted) return -1;
-    const speed = await measureTargetThroughProxy(proxyPort, target, abortSignal);
+    const remaining = deadline - performance.now();
+    if (abortSignal.aborted || remaining <= 0) break;
+    const speed = await measureTargetThroughProxy(
+      proxyPort, target, abortSignal, Math.min(remaining, SPEED_CONNECT_TIMEOUT_MS)
+    );
     if (speed > 0) return speed;
   }
   return -1;
@@ -350,6 +287,7 @@ export class NodeSpeedTester {
 
     const mixedPort = await allocateFreePort(19200);
     const apiPort = await allocateFreePort(mixedPort + 1);
+    if (abortController.signal.aborted) return results;
     const apiSecret = crypto.randomBytes(12).toString('hex');
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexlink-speedtest-'));
     const configPath = path.join(tempDir, 'config.yaml');
@@ -369,12 +307,15 @@ export class NodeSpeedTester {
       windowsHide: true,
     });
     this.activeProc = proc;
+    let exited = false;
+    proc.once('error', () => { exited = true; });
+    proc.once('exit', () => { exited = true; });
 
     try {
       const apiClient = new MihomoApiClient(apiPort, apiSecret);
       let ready = false;
       for (let i = 0; i < 40; i++) {
-        if (abortController.signal.aborted) break;
+        if (abortController.signal.aborted || exited) break;
         try {
           await apiClient.getVersion();
           ready = true;
@@ -384,6 +325,7 @@ export class NodeSpeedTester {
         }
       }
 
+      if (abortController.signal.aborted) return results;
       if (!ready) {
         for (const n of nodes) {
           results[n.id] = -1;
@@ -395,7 +337,7 @@ export class NodeSpeedTester {
       for (const node of nodes) {
         if (abortController.signal.aborted) break;
         const mihomoName = idToName.get(node.id);
-        if (!mihomoName) {
+        if (!mihomoName || exited) {
           results[node.id] = -1;
           onProgress?.({ nodeId: node.id, downloadSpeed: -1 });
           continue;
@@ -409,6 +351,7 @@ export class NodeSpeedTester {
           speed = -1;
         }
 
+        if (abortController.signal.aborted) break;
         results[node.id] = speed;
         onProgress?.({ nodeId: node.id, downloadSpeed: speed });
       }

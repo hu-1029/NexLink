@@ -1,4 +1,5 @@
 import net from 'net';
+import { nodeDelayMethod } from '../../services/node/node-utils';
 import { execFile } from 'child_process';
 import type { MihomoProcessManager } from '../core/mihomo-process';
 import { getPreferredPhysicalIPv4 } from '../network/interface-utils';
@@ -23,67 +24,44 @@ export class NetworkTester {
    * 1. TCP 握手测速 (TCP Ping)
    * 测量与节点 server:port 建立三次握手的单次 RTT 时间
    */
-  public async testTcpDelay(server: string, port: number, timeoutMs: number = 2500): Promise<number> {
+  public async testTcpDelay(server: string, port: number, timeoutMs = 2500, signal?: AbortSignal): Promise<number> {
+    const host = server?.trim();
+    if (!host || !Number.isInteger(port) || port < 1 || port > 65535 || signal?.aborted) return -1;
+    const local = net.isIPv6(host) || host.startsWith('127.') ? undefined : this.getPhysicalLocalAddress();
+
     return new Promise((resolve) => {
-      if (!server || !Number.isInteger(port) || port < 1 || port > 65535) return resolve(-1);
-
-      const localAddress = this.getPhysicalLocalAddress();
-      const start = performance.now();
-      const socket = new net.Socket();
+      let socket: net.Socket;
       let settled = false;
-
-      const cleanup = () => {
-        if (!settled) {
-          settled = true;
-          socket.destroy();
-        }
-      };
-
-      socket.setTimeout(timeoutMs);
-
-      const options: net.SocketConnectOpts = {
-        host: server.trim(),
-        port: port,
-      };
-      if (localAddress && !net.isIPv6(server.trim())) {
-        options.localAddress = localAddress;
-      }
-
-      socket.connect(options, () => {
-        const delay = Math.round(performance.now() - start);
-        cleanup();
-        resolve(delay > 0 ? delay : 1);
-      });
-
-      socket.on('error', () => {
+      const finish = (delay: number) => {
         if (settled) return;
-        cleanup();
-        if (options.localAddress) {
-          const fallbackSocket = new net.Socket();
-          fallbackSocket.setTimeout(timeoutMs);
-          const fbStart = performance.now();
-          fallbackSocket.connect(port, server.trim(), () => {
-            const delay = Math.round(performance.now() - fbStart);
-            fallbackSocket.destroy();
-            resolve(delay > 0 ? delay : 1);
-          });
-          fallbackSocket.on('error', () => {
-            fallbackSocket.destroy();
-            resolve(-1);
-          });
-          fallbackSocket.on('timeout', () => {
-            fallbackSocket.destroy();
-            resolve(-1);
-          });
-        } else {
-          resolve(-1);
-        }
-      });
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', cancel);
+        socket?.destroy();
+        resolve(delay);
+      };
+      const cancel = () => finish(-1);
+      const timer = setTimeout(cancel, timeoutMs);
+      signal?.addEventListener('abort', cancel, { once: true });
 
-      socket.on('timeout', () => {
-        cleanup();
-        resolve(-1);
-      });
+      const connect = (localAddress?: string) => {
+        const start = performance.now();
+        socket = new net.Socket();
+        socket.once('error', (error: NodeJS.ErrnoException) => {
+          if (settled) return;
+          // 仅本地网卡绑定失败时改用系统路由，两次尝试共用一个截止时间。
+          if (localAddress && ['EADDRNOTAVAIL', 'EAFNOSUPPORT', 'ENETUNREACH', 'EINVAL'].includes(error.code || '')) {
+            socket.destroy();
+            connect();
+          } else {
+            cancel();
+          }
+        });
+        socket.connect({ host, port, localAddress }, () => {
+          finish(Math.max(1, Math.round(performance.now() - start)));
+        });
+      };
+      connect(local);
     });
   }
 
@@ -91,9 +69,9 @@ export class NetworkTester {
    * 2. ICMP Ping 测速
    * 使用原生 execFile 替代 shell 拼接，彻底杜绝恶意订阅域名导致的命令注入风险
    */
-  public async testIcmpDelay(server: string, timeoutMs: number = 2000): Promise<number> {
+  public async testIcmpDelay(server: string, timeoutMs = 2000, signal?: AbortSignal): Promise<number> {
     return new Promise((resolve) => {
-      if (!server) return resolve(-1);
+      if (!server || signal?.aborted) return resolve(-1);
 
       const cleanHost = server.trim();
       if (!cleanHost || cleanHost.length > 253 || !SAFE_HOST_REGEX.test(cleanHost) || cleanHost.startsWith('-')) {
@@ -107,16 +85,13 @@ export class NetworkTester {
           ? ['-n', '1', '-w', String(safeTimeout), cleanHost]
           : ['-c', '1', '-W', String(Math.max(1, Math.ceil(safeTimeout / 1000))), cleanHost];
 
-      execFile(bin, args, { timeout: safeTimeout + 1000, windowsHide: true, encoding: 'buffer' }, (error, stdoutBuf) => {
+      execFile(bin, args, { signal, timeout: safeTimeout + 500, windowsHide: true, encoding: 'buffer' }, (error, stdoutBuf) => {
         if (error || !stdoutBuf) return resolve(-1);
         const stdout = stdoutBuf.toString('latin1');
 
-        const match = stdout.match(/[<=](\d+(?:\.\d+)?)\s*ms/i);
+        const match = stdout.match(/[<=]\s*(\d+(?:\.\d+)?)\s*ms/i);
         if (match && match[1]) {
           return resolve(Math.max(1, Math.round(parseFloat(match[1]))));
-        }
-        if (stdout.includes('<1ms') || stdout.includes('< 1ms')) {
-          return resolve(1);
         }
         resolve(-1);
       });
@@ -129,12 +104,13 @@ export class NetworkTester {
   public async testConnectDelay(
     nodeName: string,
     url: string = 'http://cp.cloudflare.com/generate_204',
-    timeoutMs: number = 3000
+    timeoutMs = 3000,
+    signal?: AbortSignal
   ): Promise<number> {
     if (!this.mihomoManager.getStatus().running) {
       throw new Error('代理核心尚未启动，无法进行 CONNECT 代理隧道测速');
     }
-    return await this.mihomoManager.getApiClient().getProxyDelay(nodeName, url, timeoutMs);
+    return await this.mihomoManager.getApiClient().getProxyDelay(nodeName, url, timeoutMs, signal);
   }
 
   /**
@@ -143,43 +119,24 @@ export class NetworkTester {
   public async testDelay(
     node: { name: string; server: string; port: number; type?: string },
     method: 'TCP' | 'ICMP' | 'CONNECT' = 'TCP',
-    timeoutMs: number = 2500
+    timeoutMs = 2500,
+    signal?: AbortSignal
   ): Promise<number> {
-    if (method === 'ICMP') {
-      const res = await this.testIcmpDelay(node.server, timeoutMs);
-      if (res > 0) return res;
-      return await this.testTcpDelay(node.server, node.port, timeoutMs);
-    }
-
-    if (method === 'CONNECT') {
-      try {
-        if (this.mihomoManager.getStatus().running) {
-          const res = await this.testConnectDelay(node.name, 'http://cp.cloudflare.com/generate_204', timeoutMs);
-          if (res > 0) return res;
-        }
-      } catch {
-        // 核心测速失败时，回退至 TCP 握手测速保障界面有真实数据
-      }
-      return await this.testTcpDelay(node.server, node.port, timeoutMs);
-    }
-
-    const isUdpOnly = ['tuic', 'hysteria', 'hysteria2', 'wireguard'].includes((node.type || '').toLowerCase());
-    if (isUdpOnly) {
-      const icmpRes = await this.testIcmpDelay(node.server, timeoutMs);
-      if (icmpRes > 0) return icmpRes;
-      if (this.mihomoManager.getStatus().running) {
+    if (signal?.aborted) return -1;
+    switch (nodeDelayMethod(method, node.type)) {
+      case 'ICMP':
+        return this.testIcmpDelay(node.server, timeoutMs, signal);
+      case 'CONNECT':
         try {
-          return await this.testConnectDelay(node.name, 'http://cp.cloudflare.com/generate_204', timeoutMs);
+          const delay = await this.testConnectDelay(node.name, undefined, timeoutMs, signal);
+          return delay > 0 ? delay : -1;
         } catch {
           return -1;
         }
-      }
-      return -1;
+      case 'TCP':
+        return this.testTcpDelay(node.server, node.port, timeoutMs, signal);
+      default:
+        return -1;
     }
-
-    const tcpRes = await this.testTcpDelay(node.server, node.port, timeoutMs);
-    if (tcpRes > 0) return tcpRes;
-    const icmpFallback = await this.testIcmpDelay(node.server, 1500);
-    return icmpFallback > 0 ? icmpFallback : -1;
   }
 }

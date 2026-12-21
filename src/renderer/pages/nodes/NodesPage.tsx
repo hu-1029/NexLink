@@ -10,16 +10,13 @@ import { useProfileStore } from '../../store/useProfileStore';
 import { useVirtualList } from '../../hooks/useVirtualList';
 import { getLatencyColor } from '../../styles/theme';
 import { getNodeCountry } from '../../../services/parser/country';
-import {
-  evaluateAutoSelectCandidate,
-  getScopedAutoCandidates,
-} from '../../../services/node/auto-select';
+import { getScopedAutoCandidates } from '../../../services/node/auto-select';
 import {
   nodesToMihomoYaml,
   nodesToShareUris,
 } from '../../../services/converter/uri-serializer';
 import {
-  AlertCircle,
+  Info,
   ArrowRight,
   Check,
   Copy,
@@ -62,6 +59,8 @@ export const NodesPage: React.FC = () => {
     activeNodeId,
     setActiveNodeId,
     testAllDelays,
+    cancelDownloadSpeedTest,
+    testTotal,
     testSingleNodeDelay,
     testSingleNodeSpeed,
     testAllSpeeds,
@@ -102,6 +101,8 @@ export const NodesPage: React.FC = () => {
       activeNodeId: s.activeNodeId,
       setActiveNodeId: s.setActiveNodeId,
       testAllDelays: s.testAllDelays,
+      cancelDownloadSpeedTest: s.cancelDownloadSpeedTest,
+      testTotal: s.testTotal,
       testSingleNodeDelay: s.testSingleNodeDelay,
       testSingleNodeSpeed: s.testSingleNodeSpeed,
       testAllSpeeds: s.testAllSpeeds,
@@ -146,7 +147,7 @@ export const NodesPage: React.FC = () => {
   const selectedSubId = subscriptionFilter;
   const setSelectedSubId = setSubscriptionFilter;
   const [searchQuery, setSearchQuery] = useState('');
-  type SortOption = 'default' | 'delay-asc' | 'delay-desc' | 'name-asc';
+  type SortOption = 'default' | 'delay-asc' | 'delay-desc' | 'speed-desc' | 'name-asc';
   const [sortBy, setSortBy] = useState<SortOption>('default');
   const [protocolFilter, setProtocolFilter] = useState('all');
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
@@ -163,6 +164,11 @@ export const NodesPage: React.FC = () => {
   const testingNodeIdSet = useMemo(() => new Set(testingNodeIds), [testingNodeIds]);
   const testingSpeedIdSet = useMemo(() => new Set(testingSpeedNodeIds), [testingSpeedNodeIds]);
 
+  const probing = testingNodeIds.length > 0;
+  const activeDownloadId = probing ? undefined : testingSpeedNodeIds[0];
+  const activeDownload = activeDownloadId && nodes.find(node => node.id === activeDownloadId)?.name;
+  const completed = testTotal - (probing ? testingNodeIds.length : testingSpeedNodeIds.length);
+
   // 策略卡片激活态判断
   const isAutoSelected = activeOutboundMode === 'auto' || selectedOutboundName === '⚡ 自动选择';
 
@@ -171,14 +177,14 @@ export const NodesPage: React.FC = () => {
     () => getScopedAutoCandidates(nodes, subscriptions, selectedSubId),
     [nodes, subscriptions, selectedSubId]
   );
-  const scopedBestNode =
-    evaluateAutoSelectCandidate({ candidates: autoScopedCandidates }).targetNode ||
-    autoScopedCandidates[0];
-  const activeAutoNode =
-    (isAutoSelected && activeNodeId
-      ? autoScopedCandidates.find((n) => n.id === activeNodeId)
-      : undefined) || scopedBestNode;
-  const fastestNode = activeAutoNode;
+  const fastestNode = isAutoSelected
+    ? autoScopedCandidates.find((n) => n.id === activeNodeId)
+    : undefined;
+  const autoStatus = isAutoTesting
+    ? '等待全部节点测完后优选'
+    : fastestNode
+      ? `当前优选：${fastestNode.name}`
+      : autoScopedCandidates.length ? '点击测试并优选节点' : '当前范围暂无可用节点';
   const autoScopeLabel =
     selectedSubId === 'all'
       ? '全部已启用'
@@ -349,6 +355,9 @@ export const NodesPage: React.FC = () => {
         if (aValid && !bValid) return -1;
         if (!aValid && bValid) return 1;
         return 0;
+      }
+      if (sortBy === 'speed-desc') {
+        return Math.max(0, b.downloadSpeed ?? 0) - Math.max(0, a.downloadSpeed ?? 0);
       }
       if (sortBy === 'name-asc') {
         return a.name.localeCompare(b.name, 'zh-CN', { numeric: true, sensitivity: 'base' });
@@ -552,6 +561,7 @@ export const NodesPage: React.FC = () => {
                     <button
                       key={method}
                       type="button"
+                      disabled={testTotal > 0}
                       onClick={() => setDelayTestMethod(method)}
                       className={`px-4 py-1.5 text-xs font-bold rounded-xl transition-all cursor-pointer whitespace-nowrap ${
                         isActive
@@ -560,7 +570,7 @@ export const NodesPage: React.FC = () => {
                       }`}
                       title={
                         method === 'TCP'
-                          ? 'TCP 握手延迟 (直连节点端口建立三次握手，延迟低、响应快，与 Clash TCP 模式一致)'
+                          ? '直连节点端口测 TCP 握手延迟，纯 UDP 节点使用 ICMP'
                           : method === 'ICMP'
                           ? 'ICMP Ping (系统原生 ICMP 底层网络往返延迟)'
                           : 'CONNECT 代理全链路 (经代理隧道向外访问目标网站完整响应延迟)'
@@ -576,22 +586,23 @@ export const NodesPage: React.FC = () => {
               <Button
                 variant="secondary"
                 size="md"
-                onClick={() => testAllDelays()}
-                loading={isTestingSpeed}
+                onClick={() => isTestingSpeed ? cancelDownloadSpeedTest() : testAllDelays(undefined, sortedNodes)}
+                disabled={isTestingDownloadSpeed}
                 icon={<RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isTestingSpeed ? 'animate-spin' : ''}`} />}
-                title="仅测试全部节点网络延迟"
+                title={isTestingSpeed ? '停止测试并保留已完成结果' : `仅测试筛选出的 ${sortedNodes.length} 个节点的延迟`}
                 className="bg-emerald-50 hover:bg-emerald-100/80 active:bg-emerald-200/70 dark:bg-emerald-500/10 dark:hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-400 border border-emerald-500/30 dark:border-emerald-500/40 shadow-xs whitespace-nowrap shrink-0 font-bold rounded-2xl h-10 px-4"
               >
-                测试延迟
+                {isTestingSpeed ? '停止测试' : '测试延迟'}
               </Button>
 
               {/* 4. 节点测速（连同延迟与真实下载速度一起测试） */}
               <Button
                 variant="primary"
                 size="md"
-                onClick={() => void testAllSpeeds()}
+                disabled={isTestingSpeed}
+                onClick={() => void testAllSpeeds(sortedNodes)}
                 icon={<Gauge className={`w-3.5 h-3.5 shrink-0 ${isTestingDownloadSpeed ? 'animate-spin' : ''}`} />}
-                title={isTestingDownloadSpeed ? '点击停止下载测速' : '测试当前范围节点延迟与真实下载速度'}
+                title={isTestingDownloadSpeed ? '点击停止下载测速' : `测试筛选出的 ${sortedNodes.length} 个节点的延迟与下载速度，会消耗流量`}
                 className="shadow-sm shadow-blue-500/20 whitespace-nowrap shrink-0 font-bold rounded-2xl h-10 px-4"
               >
                 {isTestingDownloadSpeed ? '停止测速' : '节点测速'}
@@ -601,11 +612,25 @@ export const NodesPage: React.FC = () => {
         </div>
       </div>
 
-      {/* 测速异常提示 */}
+      {testTotal > 0 && (
+        <div className="flex items-center gap-3 px-4 py-3 rounded-2xl bg-blue-50 dark:bg-blue-500/10 text-xs text-blue-700 dark:text-blue-300">
+          <span className="font-semibold shrink-0">
+            {probing ? `${delayTestMethod} 延迟测试` : '下载测速'}
+          </span>
+          <span className="tabular-nums shrink-0">{completed} / {testTotal}</span>
+          <div className="h-1.5 flex-1 rounded-full overflow-hidden bg-blue-200/70 dark:bg-white/10"
+            role="progressbar" aria-label={probing ? '延迟测试' : '下载测速'}
+            aria-valuenow={completed} aria-valuemin={0} aria-valuemax={testTotal}>
+            <div className="h-full bg-blue-500 transition-all" style={{ width: `${100 * completed / testTotal}%` }} />
+          </div>
+          {activeDownload && <span className="truncate max-w-[35%]" title={activeDownload}>{activeDownload}</span>}
+          {selectedGroupId === 'chain' && <button onClick={cancelDownloadSpeedTest}>停止</button>}
+        </div>
+      )}
       {testSpeedMessage && (
-        <div className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/20 text-amber-600 dark:text-amber-400 text-xs flex items-center justify-between animate-in fade-in">
+        <div className="p-3.5 rounded-2xl bg-slate-100 dark:bg-white/5 text-slate-600 dark:text-slate-300 text-xs flex items-center justify-between animate-in fade-in">
           <div className="flex items-center gap-2">
-            <AlertCircle className="w-4 h-4 shrink-0" />
+            <Info className="w-4 h-4 shrink-0" />
             <span>{testSpeedMessage}</span>
           </div>
           <button
@@ -710,8 +735,9 @@ export const NodesPage: React.FC = () => {
             className="px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-white/5 border border-slate-200/60 dark:border-white/10 text-xs font-medium text-slate-700 dark:text-slate-300 focus:outline-none cursor-pointer"
           >
             <option value="default">默认排序</option>
-            <option value="delay-asc">延迟：从低到高 (最快优先)</option>
+            <option value="delay-asc">延迟：从低到高</option>
             <option value="delay-desc">延迟：从高到低</option>
+            <option value="speed-desc">下载速度：从高到低</option>
             <option value="name-asc">节点名称：A - Z</option>
           </select>
         </div>
@@ -1134,7 +1160,11 @@ export const NodesPage: React.FC = () => {
                             <span className="font-semibold text-slate-700 dark:text-slate-200">每 2 分钟真实测速</span>
                           </div>
                           <div className="flex items-center justify-between">
-                            <span className="text-slate-500 dark:text-slate-400">切换规则:</span>
+                            <span className="text-slate-500 dark:text-slate-400">一键优选</span>
+                            <span className="font-semibold text-slate-700 dark:text-slate-200">测完后选最低延迟</span>
+                          </div>
+                          <div className="flex items-center justify-between">
+                            <span className="text-slate-500 dark:text-slate-400">自动切换</span>
                             <span className="font-semibold text-slate-700 dark:text-slate-200">快 ≥100ms 或断线切换</span>
                           </div>
                         </div>
@@ -1161,7 +1191,7 @@ export const NodesPage: React.FC = () => {
                 </h3>
 
                 <div className="text-xs text-slate-400 truncate mt-1 tabular-nums">
-                  {fastestNode ? `当前优选: ${fastestNode.name}` : '当前范围暂无可用节点'}
+                  {autoStatus}
                 </div>
               </div>
 
@@ -1201,7 +1231,8 @@ export const NodesPage: React.FC = () => {
                   {fastestNode && (
                     <SpeedPill
                       downloadSpeed={fastestNode.downloadSpeed}
-                      isTesting={testingSpeedIdSet.has(fastestNode.id)}
+                      isTesting={activeDownloadId === fastestNode.id}
+                      queued={testingSpeedIdSet.has(fastestNode.id)}
                       onClick={(e) => {
                         e.stopPropagation();
                         void testSingleNodeSpeed(fastestNode.id);
@@ -1223,8 +1254,9 @@ export const NodesPage: React.FC = () => {
               isSelected={!isAutoSelected && !activeChainId && activeNodeId === node.id}
               isAutoActiveNode={isAutoSelected && !activeChainId && activeNodeId === node.id}
               isNodeTesting={testingNodeIdSet.has(node.id)}
-              isNodeSpeedTesting={testingSpeedIdSet.has(node.id)}
-              isTestingDownloadSpeed={isTestingDownloadSpeed}
+              isNodeSpeedTesting={activeDownloadId === node.id}
+              queued={testingSpeedIdSet.has(node.id)}
+              testsBusy={testTotal > 0}
               delayTestMethod={delayTestMethod}
               onSelect={handleSelectNode}
               onInspect={handleInspectNode}
@@ -1275,7 +1307,7 @@ export const NodesPage: React.FC = () => {
               </div>
 
               <div className="text-slate-500 dark:text-slate-400 text-xs font-mono truncate">
-                {fastestNode ? `当前优选: ${fastestNode.name}` : '当前范围暂无可用节点'}
+                {autoStatus}
               </div>
 
               <div className="flex justify-end items-center gap-1.5">
@@ -1307,7 +1339,8 @@ export const NodesPage: React.FC = () => {
                 {fastestNode && (
                   <SpeedPill
                     downloadSpeed={fastestNode.downloadSpeed}
-                    isTesting={testingSpeedIdSet.has(fastestNode.id)}
+                    isTesting={activeDownloadId === fastestNode.id}
+                    queued={testingSpeedIdSet.has(fastestNode.id)}
                     onClick={(e) => {
                       e.stopPropagation();
                       void testSingleNodeSpeed(fastestNode.id);
@@ -1350,8 +1383,9 @@ export const NodesPage: React.FC = () => {
                 node={node}
                 isSelected={!isAutoSelected && !activeChainId && activeNodeId === node.id}
                 isNodeTesting={testingNodeIdSet.has(node.id)}
-                isNodeSpeedTesting={testingSpeedIdSet.has(node.id)}
-                isTestingDownloadSpeed={isTestingDownloadSpeed}
+                isNodeSpeedTesting={activeDownloadId === node.id}
+                queued={testingSpeedIdSet.has(node.id)}
+                testsBusy={testTotal > 0}
                 delayTestMethod={delayTestMethod}
                 onSelect={handleSelectNode}
                 onInspect={handleInspectNode}
