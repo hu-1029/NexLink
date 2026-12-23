@@ -65,6 +65,21 @@ export const SubscriptionsPage: React.FC = () => {
   } = useProfileStore();
 
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const retryCount = subscriptions.filter(s => s.canRetryApply && s.enabled !== false).length;
+  const retryApply = async () => {
+    if (retrying) return;
+    setRetrying(true);
+    try {
+      const result = await window.nexlinkAPI.subscriptions.retryApply();
+      if (!result.success) throw new Error(result.error || '内核未确认新配置');
+      showToast({ type: 'success', title: '订阅已应用', message: '代理核心已加载新配置。' });
+    } catch (error) {
+      showToast({ type: 'error', title: '应用失败', message: error instanceof Error ? error.message : '请检查代理核心。' });
+    } finally {
+      setRetrying(false);
+    }
+  };
 
   // 编辑订阅弹窗状态
   const [editingSub, setEditingSub] = useState<ProfileItem | null>(null);
@@ -73,11 +88,22 @@ export const SubscriptionsPage: React.FC = () => {
   const [editInterval, setEditInterval] = useState<number>(0);
   const [isSavingEdit, setIsSavingEdit] = useState(false);
 
-  const handleOpenEditModal = (sub: ProfileItem) => {
-    setEditingSub(sub);
-    setEditName(sub.name);
-    setEditUrl(sub.url || '');
-    setEditInterval(sub.autoUpdateInterval && sub.autoUpdateInterval > 0 ? sub.autoUpdateInterval : 0);
+  const closeEdit = () => {
+    setEditingSub(null);
+    setEditUrl('');
+  };
+
+  const handleOpenEditModal = async (sub: ProfileItem) => {
+    try {
+      const url = sub.type === 'remote' && window.nexlinkAPI?.subscriptions
+        ? await window.nexlinkAPI.subscriptions.getSource(sub.id) : sub.url;
+      setEditingSub({ ...sub, url });
+      setEditName(sub.name);
+      setEditUrl(url || '');
+      setEditInterval(sub.autoUpdateInterval && sub.autoUpdateInterval > 0 ? sub.autoUpdateInterval : 0);
+    } catch {
+      showToast({ type: 'error', title: '无法读取订阅地址' });
+    }
   };
 
   const handleEditSubmit = async (e: React.FormEvent) => {
@@ -129,7 +155,7 @@ export const SubscriptionsPage: React.FC = () => {
           : {}),
       });
 
-      setEditingSub(null);
+      closeEdit();
       showToast({
         type: 'success',
         title: '订阅已更新',
@@ -139,7 +165,7 @@ export const SubscriptionsPage: React.FC = () => {
       if (urlChanged) {
         const shouldRefresh = await confirmDialog({
           title: '订阅地址已更新',
-          message: `订阅「${trimmedName}」的地址已修改，是否立即从新地址拉取节点？`,
+          message: `是否立即从新地址刷新「${trimmedName}」？刷新成功前将保留上次的节点列表。`,
           confirmText: '立即刷新',
           cancelText: '稍后刷新',
         });
@@ -158,14 +184,22 @@ export const SubscriptionsPage: React.FC = () => {
     }
   };
 
-  const handleCopyUrl = (url?: string) => {
-    if (!url) return;
-    navigator.clipboard.writeText(url);
-    showToast({
-      type: 'success',
-      title: '已复制',
-      message: '订阅链接已复制到剪贴板！',
-    });
+  const handleCopyUrl = async (sub: ProfileItem) => {
+    const label = sub.type === 'remote' ? '订阅链接' : sub.filePath ? '文件路径' : '原始订阅内容';
+    if (!sub.filePath && !await confirmDialog({
+      title: '复制' + label,
+      message: '内容可能包含账号、密码或访问令牌，其他应用和剪贴板历史可能读取这些信息。',
+      confirmText: '继续复制',
+    })) return;
+    try {
+      const source = window.nexlinkAPI?.subscriptions
+        ? await window.nexlinkAPI.subscriptions.getSource(sub.id) : sub.url || sub.filePath || sub.rawContent;
+      if (!source) throw new Error();
+      await navigator.clipboard.writeText(source);
+      showToast({ type: 'success', title: label + '已复制到剪贴板' });
+    } catch {
+      showToast({ type: 'error', title: '复制失败' });
+    }
   };
 
   return (
@@ -208,6 +242,15 @@ export const SubscriptionsPage: React.FC = () => {
         </div>
       </div>
 
+      {retryCount > 0 && (
+        <div className="flex items-center justify-between gap-3 rounded-2xl bg-amber-50 dark:bg-amber-500/10 px-4 py-3 text-sm text-amber-800 dark:text-amber-200">
+          <span>{retryCount} 个订阅已下载，尚未应用。重试会一起加载这些更新，无需重新下载。</span>
+          <Button variant="secondary" size="sm" loading={retrying} disabled={isUpdatingAll} onClick={retryApply}>
+            重试应用
+          </Button>
+        </div>
+      )}
+
       {/* 订阅卡片网格列表 */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         {subscriptions.length === 0 ? (
@@ -230,7 +273,7 @@ export const SubscriptionsPage: React.FC = () => {
         ) : (
           subscriptions.map((sub) => {
             const isError = sub.status === 'error';
-            const isUpdating = sub.status === 'updating';
+            const isUpdating = sub.status === 'updating' || sub.status === 'applying';
             const isActive = sub.id === activeSubscriptionId || sub.active;
             const isEnabled = sub.enabled !== false;
 
@@ -281,7 +324,7 @@ export const SubscriptionsPage: React.FC = () => {
                           className="text-xs text-slate-400 font-mono mt-0.5 truncate max-w-full"
                           title={sub.url || sub.filePath}
                         >
-                          {sub.url || sub.filePath}
+                          {sub.url || sub.filePath || '本地粘贴内容'}
                         </div>
                       </div>
                     </div>
@@ -302,12 +345,16 @@ export const SubscriptionsPage: React.FC = () => {
                       ) : isError ? (
                         <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-rose-600 bg-rose-50 dark:bg-rose-500/10 px-2.5 py-0.5 rounded-full border border-rose-200/60 shrink-0 whitespace-nowrap">
                           <AlertTriangle className="w-3 h-3" />
-                          更新失败
+                          {sub.failureStage === 'apply' ? '未应用' : sub.failureStage === 'parse' ? '解析失败' : '更新失败'}
                         </span>
                       ) : isUpdating ? (
                         <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-600 bg-blue-50 dark:bg-blue-500/10 px-2.5 py-0.5 rounded-full shrink-0 whitespace-nowrap">
                           <RefreshCw className="w-3 h-3 animate-spin" />
-                          拉取中...
+                          {sub.status === 'applying' ? '正在应用…' : '拉取中…'}
+                        </span>
+                      ) : sub.status === 'pending' ? (
+                        <span className="inline-flex items-center text-[11px] font-semibold text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-500/10 px-2.5 py-0.5 rounded-full shrink-0 whitespace-nowrap">
+                          新地址待刷新
                         </span>
                       ) : (
                         <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-600 bg-emerald-50 dark:bg-emerald-500/10 px-2.5 py-0.5 rounded-full border border-emerald-200/60 shrink-0 whitespace-nowrap">
@@ -320,8 +367,14 @@ export const SubscriptionsPage: React.FC = () => {
 
                   {/* 错误详情展示 */}
                   {isError && sub.errorMessage && (
-                    <div className="mt-3 p-3 rounded-2xl bg-rose-50 text-xs text-rose-600 font-mono">
-                      失败原因: {sub.errorMessage}
+                    <div className="mt-3 p-3 rounded-2xl bg-rose-50 text-xs text-rose-600 break-words">
+                      {sub.errorMessage}
+                      {sub.failureStage === 'apply' && (
+                        <p className="mt-1">
+                          {sub.nodeCount ? '已保留上次的节点列表。' : '新节点尚未加入节点列表。'}
+                          {!sub.canRetryApply && '请重新刷新订阅。'}
+                        </p>
+                      )}
                     </div>
                   )}
 
@@ -391,10 +444,10 @@ export const SubscriptionsPage: React.FC = () => {
                     <div className="flex items-center justify-between py-2">
                       <span className="text-slate-400 font-sans flex items-center gap-1.5">
                         <Clock className="w-3.5 h-3.5 text-slate-400" />
-                        最后更新时间
+                        {sub.lastAppliedAt ? '上次应用时间' : '最后更新时间'}
                       </span>
                       <span className="text-slate-700 dark:text-slate-300 tabular-nums font-mono">
-                        {sub.updatedAt}
+                        {sub.lastAppliedAt ? new Date(sub.lastAppliedAt).toLocaleString('zh-CN', { hour12: false }) : sub.updatedAt}
                       </span>
                     </div>
 
@@ -460,9 +513,9 @@ export const SubscriptionsPage: React.FC = () => {
                     <Button
                       variant="secondary"
                       size="sm"
-                      onClick={() => handleCopyUrl(sub.url || sub.filePath)}
+                      onClick={() => handleCopyUrl(sub)}
                       icon={<Copy className="w-3.5 h-3.5" />}
-                      title="复制订阅 URL"
+                      title={sub.type === 'remote' ? '复制订阅链接' : sub.filePath ? '复制文件路径' : '复制原始订阅内容'}
                       className="h-[30px] px-2 text-xs rounded-xl"
                     >
                       复制
@@ -494,12 +547,16 @@ export const SubscriptionsPage: React.FC = () => {
                       onClick={async () => {
                         const ok = await confirmDialog({
                           title: '移除订阅',
-                          message: `确定要移除订阅 "${sub.name}" 吗？`,
+                          message: `移除「${sub.name}」将同步清除数据库及备份中的该订阅和所属节点。用户源文件、共享文件和剪贴板历史会保留。`,
                           confirmText: '移除',
                           danger: true,
                         });
                         if (ok) {
-                          await deleteSubscription(sub.id);
+                          try {
+                            await deleteSubscription(sub.id);
+                          } catch {
+                            showToast({ type: 'error', title: '未能确认订阅及备份已清除，请检查磁盘权限并重试' });
+                          }
                         }
                       }}
                       icon={<Trash2 className="w-3.5 h-3.5" />}
@@ -523,7 +580,7 @@ export const SubscriptionsPage: React.FC = () => {
       <Modal
         isOpen={Boolean(editingSub)}
         onClose={() => {
-          if (!isSavingEdit) setEditingSub(null);
+          if (!isSavingEdit) closeEdit();
         }}
         title="编辑订阅源"
         footer={
@@ -532,7 +589,7 @@ export const SubscriptionsPage: React.FC = () => {
               variant="outline"
               size="md"
               disabled={isSavingEdit}
-              onClick={() => setEditingSub(null)}
+              onClick={closeEdit}
             >
               取消
             </Button>

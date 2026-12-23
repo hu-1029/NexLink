@@ -55,6 +55,14 @@ export const useProfileStore = create<ProfileStore>((set, get) => ({
   },
 
   updateSubscription: async (id) => {
+    const revision = get().subscriptions.find(s => s.id === id)?.sourceRevision ?? 0;
+    // 旧 IPC 回包可能晚于新地址的数据推送，不能覆盖主进程已同步的状态。
+    const markFailure = (message: string) => set(state => ({
+      subscriptions: state.subscriptions.map(s =>
+        s.id === id && (s.sourceRevision ?? 0) === revision && s.status === 'updating'
+          ? { ...s, status: 'error' as const, errorMessage: message } : s
+      ),
+    }));
     set((state) => ({
       subscriptions: state.subscriptions.map((s) =>
         s.id === id ? { ...s, status: 'updating' as const } : s
@@ -65,11 +73,7 @@ export const useProfileStore = create<ProfileStore>((set, get) => ({
       if (window.nexlinkAPI?.subscriptions) {
         const res = await window.nexlinkAPI.subscriptions.update(id);
         if (res && res.success === false) {
-          set((state) => ({
-            subscriptions: state.subscriptions.map((s) =>
-              s.id === id ? { ...s, status: 'error' as const, errorMessage: res.error || '更新失败' } : s
-            ),
-          }));
+          markFailure(res.error || '更新失败');
         }
       } else {
         await new Promise((resolve) => setTimeout(resolve, 600));
@@ -80,11 +84,7 @@ export const useProfileStore = create<ProfileStore>((set, get) => ({
         }));
       }
     } catch (err: any) {
-      set((state) => ({
-        subscriptions: state.subscriptions.map((s) =>
-          s.id === id ? { ...s, status: 'error' as const, errorMessage: err?.message || '更新异常' } : s
-        ),
-      }));
+      markFailure(err?.message || '更新异常');
     }
   },
 

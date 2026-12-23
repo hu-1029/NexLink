@@ -11,7 +11,7 @@ const ProfilesPage = React.lazy(() => import('./pages/profiles/ProfilesPage').th
 const TestPage = React.lazy(() => import('./pages/test/TestPage').then((m) => ({ default: m.TestPage })));
 const SettingsPage = React.lazy(() => import('./pages/settings/SettingsPage').then((m) => ({ default: m.SettingsPage })));
 const LogsPage = React.lazy(() => import('./pages/logs/LogsPage').then((m) => ({ default: m.LogsPage })));
-import { useProxyStore } from './store/useProxyStore';
+import { selectChainExit, useProxyStore } from './store/useProxyStore';
 import { useProfileStore } from './store/useProfileStore';
 import { DEFAULT_AUTO_SELECT_INTERVAL_MS } from '../services/node/auto-select';
 import { Modal } from './components/common/Modal';
@@ -74,6 +74,9 @@ export const App: React.FC = () => {
   const setNodes = useProxyStore((s) => s.setNodes);
   const setChains = useProxyStore((s) => s.setChains);
   const activeOutboundMode = useProxyStore((s) => s.activeOutboundMode);
+  const autoPaused = useProxyStore(s => s.activeOutboundMode === 'auto' && !s.activeNodeId);
+  const autoScope = useProxyStore(s => s.autoScopeSubId);
+  const chainUnavailable = useProxyStore(s => s.activeOutboundMode === 'chain' && !selectChainExit(s));
   const subCount = useProfileStore((s) => s.subscriptions.length);
   const setSubscriptions = useProfileStore((s) => s.setSubscriptions);
   const setActiveSubscription = useProfileStore((s) => s.setActiveSubscription);
@@ -134,7 +137,8 @@ export const App: React.FC = () => {
                 persisted.state.activeNodeId || '',
                 persisted.state.selectedNodeName,
                 persisted.state.outboundMode,
-                persisted.state.autoScopeSubId
+                persisted.state.autoScopeSubId,
+                persisted.state.activeChainId
               );
           }
           if (persisted.state?.activeSubscriptionId) {
@@ -162,6 +166,7 @@ export const App: React.FC = () => {
       const unsubSync = window.nexlinkAPI.storage.onSync((data) => {
         setSubscriptions(data.subscriptions);
         setNodes(data.nodes);
+        if (data.settings?.proxyChains) setChains(data.settings.proxyChains);
         if (
           data.state?.activeNodeId ||
           data.state?.selectedNodeName ||
@@ -174,7 +179,8 @@ export const App: React.FC = () => {
               data.state.activeNodeId || '',
               data.state.selectedNodeName,
               data.state.outboundMode,
-              data.state.autoScopeSubId
+              data.state.autoScopeSubId,
+              data.state.activeChainId
             );
         }
         if (data.settings) {
@@ -277,7 +283,7 @@ export const App: React.FC = () => {
 
   // 智能优选与故障转移全局定时巡检（每 2 分钟执行一次真实测速，最小化到托盘或切换页面不中断）
   useEffect(() => {
-    if (activeOutboundMode !== 'auto' || !coreStatus.running) {
+    if (activeOutboundMode !== 'auto' || autoPaused || !coreStatus.running) {
       return;
     }
 
@@ -298,7 +304,7 @@ export const App: React.FC = () => {
       clearTimeout(warmupTimer);
       clearInterval(intervalTimer);
     };
-  }, [activeOutboundMode, coreStatus.running]);
+  }, [activeOutboundMode, autoPaused, coreStatus.running]);
 
   // 监听系统深色/浅色动态变更 (当处于跟随系统模式时即时响应)
   useEffect(() => {
@@ -469,7 +475,7 @@ export const App: React.FC = () => {
 
   const resolveSelectedOutboundName = (): string | undefined => {
     const store = useProxyStore.getState();
-    if (store.activeOutboundMode === 'chain' && store.selectedOutboundName) return store.selectedOutboundName;
+    if (store.activeOutboundMode !== 'node') return store.selectedOutboundName || undefined;
     const activeNode = store.nodes.find((n) => n.id === store.activeNodeId) || store.nodes[0];
     return activeNode?.name || store.selectedOutboundName || undefined;
   };
@@ -642,6 +648,24 @@ export const App: React.FC = () => {
 
         {/* 右侧主视窗内容区 */}
         <main className="flex-1 h-[calc(100vh-2.5rem)] overflow-y-auto p-6">
+          {autoPaused && (
+            <div role="alert" className="mb-4 rounded-xl bg-amber-100 px-4 py-3 text-sm text-amber-900 dark:bg-amber-900/40 dark:text-amber-100">
+              智能优选已暂停。当前范围没有可用节点，请恢复订阅或在节点管理中重新选择出站。
+              {autoScope !== 'all' && (
+                <button className="ml-2 font-semibold underline" onClick={() => {
+                  setCurrentTab('nodes');
+                  useProxyStore.getState().setSubscriptionFilter('all');
+                }}>
+                  切换到全部已启用并优选
+                </button>
+              )}
+            </div>
+          )}
+          {chainUnavailable && (
+            <div role="alert" className="mb-4 rounded-xl bg-amber-100 px-4 py-3 text-sm text-amber-900 dark:bg-amber-900/40 dark:text-amber-100">
+              当前代理链已停用、被删除或缺少节点，无法继续使用。请在节点管理中修复代理链或选择其他出站。
+            </div>
+          )}
           <ErrorBoundary resetKey={currentTab} onReset={() => setCurrentTab('dashboard')}>
             <Suspense
               fallback={
@@ -672,7 +696,7 @@ export const App: React.FC = () => {
               <SubscriptionsPage />
             )}
 
-            {currentTab === 'nodes' && <NodesPage />}
+            {currentTab === 'nodes' && <NodesPage coreRunning={coreStatus.running} />}
 
             {currentTab === 'profiles' && <ProfilesPage />}
 

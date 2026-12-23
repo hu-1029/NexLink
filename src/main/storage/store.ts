@@ -17,11 +17,16 @@ import {
   recordDailyTrafficDelta,
   sanitizeTrafficHistory,
 } from './traffic-stats';
+import { getScopedAutoCandidates, resolveScopedAutoNode } from '../../services/node/auto-select';
+import { findSelectedChain, formatChainOutboundName } from '../../shared/constants';
 import { parseVmess } from '../../services/parser/protocol-uri';
 import { createIpCountryLookup, fillMissingIpCountries } from '../subscription/ip-geo';
+import { PrivateFiles, writeMirror, writeMirrorAsync, type KeyProtection } from './private-files';
+import { redactLog } from '../core/log-buffer';
 
 export interface AppPersistedState {
   activeNodeId?: string;
+  activeChainId?: string;
   selectedNodeName?: string;
   activeSubscriptionId?: string;
   selectedGroupId?: string;
@@ -61,7 +66,25 @@ export const DEFAULT_SETTINGS: AppSettings = {
   customRules: [],
 };
 
+export function subscriptionSummary(sub: ProfileItem): ProfileItem {
+  const summary = { ...sub };
+  delete summary.nodes;
+  delete summary.managedCache;
+  delete summary.rawContent;
+  delete summary.url;
+  if (summary.errorMessage) summary.errorMessage = redactLog(summary.errorMessage);
+  if (sub.url && sub.type === 'remote') {
+    try { summary.url = new URL(sub.url).origin + '/…'; } catch { /* 旧地址可能不合法 */ }
+  }
+  if (sub.ipImport?.mode === 'proxy') {
+    const { mode, protocol, auth } = sub.ipImport;
+    summary.ipImport = { mode, protocol, auth };
+  }
+  return summary;
+}
+
 export class StorageManager {
+  private privateFiles?: PrivateFiles;
   private baseDir: string = '';
   private memoryCache: AppPersistedData = {
     settings: { ...DEFAULT_SETTINGS },
@@ -96,7 +119,16 @@ export class StorageManager {
     }
   }
 
-  public initialize(storageDir: string): void {
+  public async initializeProtected(storageDir: string, protection: KeyProtection): Promise<void> {
+    this.initialize(storageDir, await PrivateFiles.open(storageDir, protection));
+  }
+
+  public initialize(storageDir: string, files?: PrivateFiles): void {
+    if (!files && (process.versions.electron || ['credentials.key', 'credentials.key.bak']
+      .some(name => fs.existsSync(path.join(storageDir, name))))) {
+      throw new Error('受保护的数据库必须先解锁');
+    }
+    this.privateFiles = files;
     this.baseDir = storageDir;
     fs.mkdirSync(this.baseDir, { recursive: true });
     this.loadAll();
@@ -107,6 +139,7 @@ export class StorageManager {
   }
 
   private safeReadJSON<T>(filename: string, fallback: T): T {
+    if (this.privateFiles && PrivateFiles.handles(filename)) return (this.privateFiles.read(filename)?.data ?? fallback) as T;
     const filePath = this.getFilePath(filename);
     const bakPath = `${filePath}.bak`;
 
@@ -166,6 +199,10 @@ export class StorageManager {
       throw new Error(`StorageManager 尚未初始化存储目录，无法持久化写入 ${filename}`);
     }
     const filePath = this.getFilePath(filename);
+    if (PrivateFiles.handles(filename)) {
+      if (this.privateFiles) return this.privateFiles.write(filename, JSON.stringify(data));
+      return writeMirror(filePath, JSON.stringify(data));
+    }
     const uniq = `${Date.now()}_${process.pid}_${Math.random().toString(36).slice(2, 8)}`;
     const tempPath = `${filePath}.tmp_${uniq}`;
     const bakPath = `${filePath}.bak`;
@@ -230,6 +267,10 @@ export class StorageManager {
       throw new Error(`StorageManager 尚未初始化存储目录，无法持久化写入 ${filename}`);
     }
     const filePath = this.getFilePath(filename);
+    if (PrivateFiles.handles(filename)) {
+      if (this.privateFiles) return this.privateFiles.writeAsync(filename, jsonStr, isSuperseded);
+      return writeMirrorAsync(filePath, jsonStr, isSuperseded);
+    }
     const uniq = `${Date.now()}_${process.pid}_${Math.random().toString(36).slice(2, 8)}`;
     const tempPath = `${filePath}.tmp_${uniq}`;
     const bakPath = `${filePath}.bak`;
@@ -372,13 +413,19 @@ export class StorageManager {
     this.pendingNodesWaiters = remaining;
   }
 
-  /**
-   * 加载所有持久化配置
-   */
+  // 删除订阅后可能仍收到旧测速结果。若旧版安装缺少整个订阅库，保留节点供恢复。
+  private filterOrphans(nodes: ProxyNode[], subscriptions = this.memoryCache.subscriptions): ProxyNode[] {
+    if (!this.privateFiles || !fs.existsSync(this.getFilePath('subscriptions.json'))) return nodes;
+    const validIds = new Set(subscriptions.map(s => s.id));
+    return nodes.filter(n => !n.subscriptionId || validIds.has(n.subscriptionId));
+  }
+
   public loadAll(): AppPersistedData {
     const settings = this.safeReadJSON<AppSettings>('settings.json', DEFAULT_SETTINGS);
     const subscriptions = this.safeReadJSON<ProfileItem[]>('subscriptions.json', []);
-    const nodes = this.safeReadJSON<ProxyNode[]>('nodes.json', []);
+    const storedNodes = this.safeReadJSON<ProxyNode[]>('nodes.json', []);
+    // 删除订阅已提交但节点异步落盘前崩溃，不将孤立的订阅节点带回内核。
+    const nodes = this.filterOrphans(storedNodes, subscriptions);
     const state = this.safeReadJSON<AppPersistedState>('state.json', {});
     const rawTraffic = this.safeReadJSON<TrafficHistoryData>('traffic.json', {
       daily: {},
@@ -416,11 +463,18 @@ export class StorageManager {
     }
 
     // 修复历史版本误解析的 Shadowrocket Query 形式 VMess 节点（例如 uuid 含 cipher 前缀或丢失 obfs=websocket）
-    let nodesChanged = this.repairBrokenShadowrocketVmessNodes(nodes);
+    let nodesChanged = this.repairBrokenShadowrocketVmessNodes(nodes) || nodes.length !== storedNodes.length;
     let subsChanged = false;
     const lookup = createIpCountryLookup(this.baseDir);
     const ipSubscriptions = new Set<string>();
     for (const sub of subscriptions) {
+      // 待应用节点仅在主进程内存中保留，重启后仍使用上次确认的节点。
+      delete sub.canRetryApply;
+      if (sub.status === 'applying' || sub.status === 'updating') {
+        sub.failureStage = sub.status === 'applying' ? 'apply' : 'fetch';
+        sub.status = 'error';
+        sub.errorMessage = '上次更新中断，请重新刷新订阅。';
+      }
       if (sub.ipImport) {
         ipSubscriptions.add(sub.id);
         if (Array.isArray(sub.nodes) && fillMissingIpCountries(sub.nodes, lookup)) subsChanged = true;
@@ -456,6 +510,8 @@ export class StorageManager {
       state,
     };
 
+    this.syncChainSelection();
+    this.syncAutoSelection();
     return this.memoryCache;
   }
 
@@ -500,6 +556,10 @@ export class StorageManager {
     return this.memoryCache;
   }
 
+  public getRendererData(): AppPersistedData {
+    return { ...this.memoryCache, subscriptions: this.memoryCache.subscriptions.map(subscriptionSummary) };
+  }
+
   public getSettings(): AppSettings {
     return this.memoryCache.settings;
   }
@@ -514,6 +574,7 @@ export class StorageManager {
     };
     this.atomicWriteJSON('settings.json', nextSettings);
     this.memoryCache.settings = nextSettings;
+    if (newSettings.proxyChains) this.syncChainSelection();
     return this.memoryCache.settings;
   }
 
@@ -531,6 +592,7 @@ export class StorageManager {
   }
 
   public saveNodes(nodes: ProxyNode[]): void {
+    nodes = this.filterOrphans(nodes);
     this.atomicWriteJSON('nodes.json', nodes);
     this.memoryCache.nodes = nodes;
     this.nodesDirty = false;
@@ -546,7 +608,7 @@ export class StorageManager {
     if (!this.baseDir) {
       return Promise.reject(new Error('StorageManager 尚未初始化存储目录，无法持久化写入 nodes.json'));
     }
-    this.memoryCache.nodes = nodes;
+    this.memoryCache.nodes = this.filterOrphans(nodes);
     this.nodesDirty = true;
     this.nodesPendingDiskFlush = true;
     const mySeq = ++this.nodesAsyncSeq;
@@ -560,8 +622,56 @@ export class StorageManager {
     return this.memoryCache.state;
   }
 
+  // 状态文件保存链 ID 和可读名称。运行时的暂停目标不写回，便于缺失节点恢复后继续使用原链。
+  private normalizeChainSelection(state: AppPersistedState): AppPersistedState {
+    const chain = findSelectedChain(this.memoryCache.settings.proxyChains, state);
+    if (!chain && state.outboundMode !== 'chain') return state;
+    const id = chain?.id || state.activeChainId;
+    const name = chain ? formatChainOutboundName(chain.name) : state.selectedNodeName;
+    if (state.outboundMode === 'chain' && state.activeChainId === id &&
+        state.selectedNodeName === name && !state.activeNodeId) return state;
+    return { ...state, outboundMode: 'chain', activeChainId: id, activeNodeId: '', selectedNodeName: name };
+  }
+
+  private syncChainSelection(): void {
+    const { state } = this.memoryCache;
+    const normalized = this.normalizeChainSelection(state);
+    if (normalized !== state) {
+      this.atomicWriteJSON('state.json', normalized);
+      this.memoryCache.state = normalized;
+    }
+  }
+
+  // 已停用或删除的订阅可能仍有旧节点快照，启动和聚合后都要按当前订阅重新校验。
+  public normalizeAutoSelection(state: AppPersistedState, previous?: ProxyNode, nodes = this.memoryCache.nodes): AppPersistedState {
+    const { subscriptions } = this.memoryCache;
+    const auto = state.outboundMode === 'auto' || (!state.outboundMode && state.selectedNodeName === '⚡ 自动选择');
+    if (!auto) return state;
+    const scope = state.autoScopeSubId || 'all';
+    const candidates = getScopedAutoCandidates(nodes, subscriptions, scope);
+    const picked = resolveScopedAutoNode(candidates, state.activeNodeId, state.selectedNodeName, previous);
+    const activeNodeId = picked?.id || '';
+    const selectedNodeName = picked?.name || '';
+    if (state.outboundMode === 'auto' && state.autoScopeSubId === scope &&
+        state.activeNodeId === activeNodeId && state.selectedNodeName === selectedNodeName) return state;
+    return { ...state, outboundMode: 'auto', autoScopeSubId: scope, activeNodeId, selectedNodeName };
+  }
+
+  public syncAutoSelection(previous?: ProxyNode): boolean {
+    const { state } = this.memoryCache;
+    const normalized = this.normalizeAutoSelection(state, previous);
+    if (normalized === state) return false;
+    this.atomicWriteJSON('state.json', normalized);
+    this.memoryCache.state = normalized;
+    return true;
+  }
+
   public saveState(partialState: Partial<AppPersistedState>): void {
-    const nextState: AppPersistedState = { ...this.memoryCache.state, ...partialState };
+    const merged = { ...this.memoryCache.state, ...partialState };
+    const nextState = merged.outboundMode === 'auto'
+      ? this.normalizeAutoSelection(merged)
+      : this.normalizeChainSelection(merged);
+    if (nextState.outboundMode !== 'chain') delete nextState.activeChainId;
     this.atomicWriteJSON('state.json', nextState);
     this.memoryCache.state = nextState;
   }

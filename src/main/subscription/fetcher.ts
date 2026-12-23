@@ -15,6 +15,7 @@ import { detectProxyProtocol, importIpNodes, type ImportProgress } from './ip-no
 
 export interface FetchSubscriptionResult {
   success: boolean;
+  failureStage?: 'fetch' | 'parse';
   nodes: ProxyNode[];
   userInfo?: SubscriptionUserInfo;
   rawText?: string;
@@ -652,11 +653,11 @@ export async function fetchSubscription(
     const parsed = smartParse(source.rawText, { subscriptionId });
     if (!parsed.success || !parsed.nodes.length) {
       const detail = formatParseErrors(parsed.errors);
-      return { success: false, nodes: [], userInfo: source.userInfo,
+      return { success: false, failureStage: 'parse', nodes: [], userInfo: source.userInfo,
         error: detail || '未能识别出有效的代理节点，请检查订阅格式。' };
     }
     return { ...source, nodes: parsed.nodes };
   } catch (error) {
-    return { success: false, nodes: [], error: error instanceof Error ? error.message : '解析订阅失败' };
+    return { success: false, failureStage: 'parse', nodes: [], error: error instanceof Error ? error.message : '解析订阅失败' };
   }
 }

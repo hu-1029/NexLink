@@ -182,11 +182,11 @@ describe('5项核心问题修复专项真实代码验证 (Five Bugfixes Real Exe
       // 2) 真实调用 deleteSubscription 删除正常内部缓存订阅
       await manager.deleteSubscription('sub-normal');
 
-      // 核心断言：正常 profiles/ 内部缓存文件被安全清理
+      // 旧记录没有应用创建凭据，不能只凭目录和文件名删除
       assert.strictEqual(
         fs.existsSync(normalCacheFile),
-        false,
-        'profiles/ 下的正常内部缓存文件应该被物理清理'
+        true,
+        'profiles/ 下来源不明的文件必须保留'
       );
     } finally {
       fs.rmSync(baseDir, { recursive: true, force: true });

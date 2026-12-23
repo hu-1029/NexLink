@@ -20,7 +20,7 @@
 1. **统一全格式多源订阅与智能导入（订阅管理中心）**：
    * 在「订阅管理」页面内置全格式导入能力，支持直接按 `Ctrl + V` 或粘贴导入，无需预先知晓格式。
    * **智能流水线引擎**：自动嗅探内容类型、自动补齐与解码 Base64、自动识别 VMess / VLESS (含 Reality、gRPC、Vision) / Shadowsocks (含 2022 与插件) / Trojan / Hysteria 2 / TUIC / WireGuard / Clash YAML / sing-box JSON / V2Ray JSON。
-   * **纯本地无损解析与转换**：100% 本地运算，0 外部 API 依赖，零隐私泄露风险。
+   * **本地解析与转换**。订阅和节点数据在本机解析，详见[凭据保存、迁移与删除范围](docs/credential-storage.md)。
    * **可视化导入预览**：导入前提供节点与协议徽标预览、确定性指纹去重以及兼容性提示。
 
 2. **现代化 Windows 视觉体系**：

@@ -1,4 +1,5 @@
 import type { ProfileItem, ProxyNode } from '../../shared/types';
+import { isValidPort, isValidServer } from './node-utils';
 
 export const DEFAULT_AUTO_SELECT_INTERVAL_MS = 2 * 60 * 1000; // 2 分钟自动巡检一次
 export const DEFAULT_AUTO_SELECT_TOLERANCE_MS = 100; // 至少快 100ms 才优选切换
@@ -19,7 +20,7 @@ export function getScopedAutoCandidates(
   subscriptions: ProfileItem[],
   scopeSubId: string = 'all'
 ): ProxyNode[] {
-  const validNodes = nodes.filter((n) => Boolean(n.server && n.port));
+  const validNodes = nodes.filter(n => isValidServer(n.server) && isValidPort(n.port));
   const enabledSubIds = new Set(
     subscriptions.filter((s) => s.enabled !== false).map((s) => s.id)
   );
@@ -28,7 +29,23 @@ export function getScopedAutoCandidates(
     return validNodes.filter((n) => !n.subscriptionId || enabledSubIds.has(n.subscriptionId));
   }
 
+  if (!enabledSubIds.has(scopeSubId)) return [];
   return validNodes.filter((n) => n.subscriptionId === scopeSubId);
+}
+
+// 刷新、重启和界面恢复共用同一范围。空范围保持空选，不能从聚合池补位。
+export function resolveScopedAutoNode(
+  candidates: ProxyNode[],
+  activeNodeId?: string,
+  selectedNodeName?: string,
+  previous?: ProxyNode
+): ProxyNode | undefined {
+  const name = previous?.name || selectedNodeName;
+  if (!candidates.length) return undefined;
+  return candidates.find(n => n.id === activeNodeId) ??
+    candidates.find(n => n.name === name && (!previous || n.type === previous.type)) ??
+    evaluateAutoSelectCandidate({ candidates }).targetNode ??
+    candidates[0];
 }
 
 /**

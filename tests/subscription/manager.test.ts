@@ -373,3 +373,59 @@ describe('订阅生命周期管理 SubscriptionManager 单元测试', () => {
     }
   });
 });
+
+describe('F03 订阅源文件保护', () => {
+  // F07 后粘贴不再产生明文文件，显式构造旧版已登记的缓存来验证兼容清理。
+  async function addLegacyCache(storage: StorageManager, manager: SubscriptionManager) {
+    const fileName = 'sub-1234-abcd.txt';
+    const file = path.join(storage.getBaseDir(), 'profiles', fileName);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, SAMPLE_BASE64_SUBSCRIPTION);
+    const stat = fs.lstatSync(file, { bigint: true });
+    const stamp = [stat.dev, stat.ino, stat.birthtimeNs, stat.mtimeNs, stat.size].join(':');
+    const added = await manager.addSubscription({ type: 'local', name: 'A', filePath: file });
+    const legacy = { ...added, managedCache: { fileName, stamp }, rawContent: SAMPLE_BASE64_SUBSCRIPTION };
+    storage.saveSubscriptions(storage.getSubscriptions().map(sub => sub.id === added.id ? legacy : sub));
+    return legacy;
+  }
+  for (const generated of [false, true]) {
+    for (const ownerFirst of [false, true]) {
+      it((generated ? '应用缓存' : '用户源文件') + '共享引用，先移除' + (ownerFirst ? '第一项' : '第二项'), async t => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexlink-f03-'));
+        t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+        const storage = new StorageManager(dir);
+        const core = { getStatus: () => ({ running: false }) } as unknown as MihomoProcessManager;
+        const manager = new SubscriptionManager(storage, core);
+        const file = path.join(dir, 'profiles', 'sub-1234-abcd.txt');
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        if (!generated) fs.writeFileSync(file, SAMPLE_BASE64_SUBSCRIPTION);
+        const a = generated ? await addLegacyCache(storage, manager)
+          : await manager.addSubscription({ type: 'local', name: 'A', filePath: file });
+        assert.equal(!!a.managedCache, generated);
+        const source = a.filePath!;
+        const b = await manager.addSubscription({ type: 'local', name: 'B', filePath: source });
+        const [first, last] = ownerFirst ? [a, b] : [b, a];
+        await manager.deleteSubscription(first.id);
+        assert.equal(fs.readFileSync(source, 'utf8'), SAMPLE_BASE64_SUBSCRIPTION);
+        const restarted = new SubscriptionManager(new StorageManager(dir), core);
+        assert.equal((await restarted.updateSubscription(last.id)).success, true);
+        await restarted.deleteSubscription(last.id);
+        assert.equal(fs.existsSync(source), !generated);
+      });
+    }
+  }
+
+  it('已被用户替换的缓存保留，独占且未变动的缓存可清除', async t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexlink-f03-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const storage = new StorageManager(dir);
+    const core = { getStatus: () => ({ running: false }) } as unknown as MihomoProcessManager;
+    const manager = new SubscriptionManager(storage, core);
+    for (const changed of [true, false]) {
+      const item = await addLegacyCache(storage, manager);
+      if (changed) fs.writeFileSync(item.filePath!, 'user content');
+      await manager.deleteSubscription(item.id);
+      assert.equal(fs.existsSync(item.filePath!), changed);
+    }
+  });
+});

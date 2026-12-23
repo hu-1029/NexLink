@@ -226,7 +226,7 @@ export function updateTrayContextMenu(): void {
           await systemProxyManager.restoreProxy(activePort);
         }
         if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send(IPC_CHANNELS.DATA_SYNC, storageManager.getData());
+          mainWindow.webContents.send(IPC_CHANNELS.DATA_SYNC, storageManager.getRendererData());
         }
         updateTrayState();
       },
@@ -281,7 +281,7 @@ export function updateTrayContextMenu(): void {
         if (mihomoManager.getStatus().running) {
           const nodes = storageManager.getNodes();
           const state = storageManager.getState();
-          const selectedNodeName = resolveSelectedNodeName(nodes, state);
+          const selectedNodeName = resolveSelectedNodeName(nodes, state, storageManager.getSettings().proxyChains);
           await mihomoManager.hotReloadOrRestart({
             nodes,
             settings: storageManager.getSettings(),
@@ -292,7 +292,7 @@ export function updateTrayContextMenu(): void {
           }
         }
         if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send(IPC_CHANNELS.DATA_SYNC, storageManager.getData());
+          mainWindow.webContents.send(IPC_CHANNELS.DATA_SYNC, storageManager.getRendererData());
         }
         updateTrayState();
       },
@@ -308,7 +308,7 @@ export function updateTrayContextMenu(): void {
             storageManager.saveSettings({ mode: 'rule' });
             await mihomoManager.setMode('rule');
             if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.send(IPC_CHANNELS.DATA_SYNC, storageManager.getData());
+              mainWindow.webContents.send(IPC_CHANNELS.DATA_SYNC, storageManager.getRendererData());
             }
             updateTrayState();
           },
@@ -321,7 +321,7 @@ export function updateTrayContextMenu(): void {
             storageManager.saveSettings({ mode: 'global' });
             await mihomoManager.setMode('global');
             if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.send(IPC_CHANNELS.DATA_SYNC, storageManager.getData());
+              mainWindow.webContents.send(IPC_CHANNELS.DATA_SYNC, storageManager.getRendererData());
             }
             updateTrayState();
           },
@@ -334,7 +334,7 @@ export function updateTrayContextMenu(): void {
             storageManager.saveSettings({ mode: 'direct' });
             await mihomoManager.setMode('direct');
             if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.send(IPC_CHANNELS.DATA_SYNC, storageManager.getData());
+              mainWindow.webContents.send(IPC_CHANNELS.DATA_SYNC, storageManager.getRendererData());
             }
             updateTrayState();
           },
@@ -685,7 +685,15 @@ export async function bootstrap(): Promise<void> {
     const storageDir = path.join(userDataDir, 'database');
     const runtimeDir = path.join(userDataDir, 'runtime');
 
-    storageManager.initialize(storageDir);
+    try {
+      await storageManager.initializeProtected(storageDir, Electron.safeStorage);
+      subscriptionManager.migrateManagedCaches();
+    } catch {
+      Electron.dialog.showErrorBox('无法打开受保护的本地数据',
+        '请使用原 Windows 用户登录，检查磁盘权限及数据库和密钥备份后重试。为避免覆盖数据，本次不启动代理。');
+      app.exit(1);
+      return;
+    }
     systemProxyManager.initialize(userDataDir);
     mihomoManager.initialize(runtimeDir, resourcesDir);
     subscriptionManager.startScheduler();
@@ -706,7 +714,7 @@ export async function bootstrap(): Promise<void> {
       const settings = storageManager.getSettings();
       const nodes = storageManager.getNodes();
       const state = storageManager.getState();
-      const selectedNodeName = resolveSelectedNodeName(nodes, state);
+      const selectedNodeName = resolveSelectedNodeName(nodes, state, settings.proxyChains);
 
       console.log('[NexLink] 正在自动启动代理内核...', {
         nodeCount: nodes.length,

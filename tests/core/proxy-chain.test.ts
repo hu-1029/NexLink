@@ -44,7 +44,7 @@ const baseSettings: AppSettings = {
   logLevel: 'warning',
 };
 
-// 测试 1: 未配置链式代理时，不生成 relay 策略组
+// 测试 1: 未配置链式代理时，不生成额外出站
 {
   const yamlStr = buildMihomoConfig({
     nodes: mockNodes,
@@ -54,8 +54,8 @@ const baseSettings: AppSettings = {
   const parsed = YAML.parse(yamlStr);
   const groups: any[] = parsed['proxy-groups'];
 
-  const relayGroups = groups.filter((g) => g.type === 'relay');
-  assert.strictEqual(relayGroups.length, 0, '未配置链式代理时不应生成 relay 组');
+  assert.strictEqual(parsed.proxies.length, mockNodes.length);
+  assert.ok(groups.every(g => g.type !== 'relay'));
   assert.strictEqual(groups.some((g) => g.name === '🔗 链式代理'), false, '不应生成空链式代理组');
   console.log('✓ 测试 1: 未配置链式代理正常生成基准配置');
 }
@@ -80,11 +80,11 @@ const baseSettings: AppSettings = {
   const parsed = YAML.parse(yamlStr);
   const groups: any[] = parsed['proxy-groups'];
 
-  const relayGroups = groups.filter((g) => g.type === 'relay');
-  assert.strictEqual(relayGroups.length, 1, '应生成 1 个 relay 组');
-  const rGroup = relayGroups[0];
-  assert.strictEqual(rGroup.name, '🔗 香港 ➔ 美国解锁');
-  assert.deepStrictEqual(rGroup.proxies, ['🇭🇰 香港 01 [IPLC 专线]', '🇺🇸 美国 01 [原生解锁]'], '跳板顺序必须与配置一致');
+  const exit = parsed.proxies.find((p: {name: string}) => p.name === '🔗 香港 ➔ 美国解锁');
+  assert.strictEqual(exit.server, mockNodes[2].server);
+  assert.strictEqual(exit['dialer-proxy'], mockNodes[0].name);
+  assert.ok(groups.every(g => g.type !== 'relay'));
+  assert.ok(parsed.proxies.slice(0, 3).every((p: object) => !('dialer-proxy' in p)));
 
   // 检查 🚀 节点选择 是否包含链式代理
   const selectGroup = groups.find((g) => g.name === '🚀 节点选择');
@@ -130,14 +130,14 @@ const baseSettings: AppSettings = {
   const parsed = YAML.parse(yamlStr);
   const groups: any[] = parsed['proxy-groups'];
 
-  const relayGroups = groups.filter((g) => g.type === 'relay');
-  assert.strictEqual(relayGroups.length, 1, '只有启用的完整有效链才能生成 relay');
-  assert.strictEqual(relayGroups[0].name, '🔗 三跳多段加速 (港-日-美)');
-  assert.deepStrictEqual(relayGroups[0].proxies, [
-    '🇭🇰 香港 01 [IPLC 专线]',
-    '🇯🇵 日本 01 [BGP 中继]',
-    '🇺🇸 美国 01 [原生解锁]',
-  ]);
+  assert.strictEqual(parsed.proxies.length, 5);
+  const [, , , middle, exit] = parsed.proxies;
+  assert.strictEqual(middle.server, mockNodes[1].server);
+  assert.strictEqual(middle['dialer-proxy'], mockNodes[0].name);
+  assert.strictEqual(exit.server, mockNodes[2].server);
+  assert.strictEqual(exit.name, '🔗 三跳多段加速 (港-日-美)');
+  assert.strictEqual(exit['dialer-proxy'], middle.name);
+  assert.deepStrictEqual(groups.find(g => g.name === '🔗 链式代理').proxies, [exit.name]);
 
   console.log('✓ 测试 3: 多跳链式代理与安全过滤测试通过');
 }

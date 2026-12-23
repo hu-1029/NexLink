@@ -150,9 +150,12 @@ export const nexlinkAPI = {
 
   // 订阅管理接口
   subscriptions: {
+    getSource: (id: string): Promise<string | undefined> => ipcRenderer.invoke(IPC_CHANNELS.SUB_GET_SOURCE, id),
     update: (id: string): Promise<{ success: boolean; error?: string }> =>
       ipcRenderer.invoke(IPC_CHANNELS.SUB_UPDATE, id),
     updateAll: (): Promise<boolean> => ipcRenderer.invoke(IPC_CHANNELS.SUB_UPDATE_ALL),
+    retryApply: (): Promise<{ success: boolean; error?: string }> =>
+      ipcRenderer.invoke(IPC_CHANNELS.SUB_RETRY_APPLY),
     add: (sub: any): Promise<ProfileItem> => ipcRenderer.invoke(IPC_CHANNELS.SUB_ADD, sub),
     cancelImport: (): Promise<void> => ipcRenderer.invoke(IPC_CHANNELS.SUB_CANCEL_IMPORT),
     onImportProgress: (callback: (done: number, total: number) => void) => {

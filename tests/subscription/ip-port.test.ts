@@ -206,8 +206,11 @@ describe('IP + 端口导入', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexlink-ip-test-'));
     try {
       const manager = new SubscriptionManager(new StorageManager(dir), core);
+      fs.mkdirSync(path.join(dir, 'profiles'), { recursive: true });
+      const filePath = path.join(dir, 'profiles', 'pool.txt');
+      fs.writeFileSync(filePath, '192.0.2.1:8080');
       const sub = await manager.addSubscription({
-        name: '本地池', type: 'local', rawContent: '192.0.2.1:8080', ipImport: fixed,
+        name: '本地池', type: 'local', filePath, ipImport: fixed,
       });
       const storage = new StorageManager(dir);
       const reloaded = new SubscriptionManager(storage, core);

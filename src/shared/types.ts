@@ -280,7 +280,9 @@ export interface ProfileItem {
   name: string;
   type: 'remote' | 'local';
   url?: string;
+  sourceRevision?: number; // 仅在来源变化时递增，旧记录按 0 处理
   filePath?: string;
+  managedCache?: { fileName: string; stamp: string }; // 仅由主进程创建。旧记录无标记时保留文件
   rawContent?: string;
   ipImport?: IpImport;
   skippedEndpoints?: number;
@@ -288,7 +290,10 @@ export interface ProfileItem {
   updatedAt: string;
   lastUpdateAt?: number; // 绝对毫秒时间戳 (Date.now())，彻底消除时区解析差导致的虚假超时
   lastCheckAt?: number;  // 最后一次拉取尝试时间戳 (含失败退避)
-  status: 'ok' | 'updating' | 'error';
+  status: 'ok' | 'updating' | 'applying' | 'error' | 'pending';
+  failureStage?: 'fetch' | 'parse' | 'apply';
+  lastAppliedAt?: number; // 运行中的内核确认该订阅版本的时间
+  canRetryApply?: boolean; // 仅本次会话保留待应用节点
   errorMessage?: string;
   autoUpdateInterval?: number; // 分钟
   enabled?: boolean; // 是否启用聚合

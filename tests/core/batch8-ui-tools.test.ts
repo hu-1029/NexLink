@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
-import { useProxyStore, formatChainOutboundName, normalizeChainName } from '../../src/renderer/store/useProxyStore';
+import { useProxyStore, selectChainExit, formatChainOutboundName, normalizeChainName } from '../../src/renderer/store/useProxyStore';
 import { resolveIsDark } from '../../src/renderer/utils/themeManager';
 import { ErrorBoundary } from '../../src/renderer/components/common/ErrorBoundary';
 import { parseUwpAppsJsonOutput } from '../../src/main/services/uwp-tool';
@@ -57,17 +57,21 @@ describe('Batch 8 UI 容错、代理链水合、系统工具编码/路径转义�
 
     const prevWindow = (globalThis as any).window;
     let persistedSelectedName = '';
+    let persistedChainId = '';
     let selectedCoreNode = '';
     (globalThis as any).window = {
       nexlinkAPI: {
         storage: {
-          saveState: async (state: { selectedNodeName?: string }) => {
+          saveState: async (state: { selectedNodeName?: string; activeChainId?: string }) => {
+            persistedChainId = state.activeChainId || '';
             persistedSelectedName = state.selectedNodeName || '';
           },
         },
         core: {
+          getStatus: async () => ({ running: true }),
           selectNode: async (_group: string, name: string) => {
             selectedCoreNode = name;
+            return true;
           },
         },
       },
@@ -75,11 +79,12 @@ describe('Batch 8 UI 容错、代理链水合、系统工具编码/路径转义�
 
     try {
       // 设置链路并激活
-      useProxyStore.setState({ nodes: [node1], chains: [chain], activeChainId: '', activeNodeId: 'node-1', activeOutboundMode: 'node', selectedOutboundName: '节点一' });
+      useProxyStore.setState({ nodes: [node1, { ...node1, id: 'node-2', name: '节点二' }], chains: [chain], activeChainId: '', activeNodeId: 'node-1', activeOutboundMode: 'node', selectedOutboundName: '节点一' });
       await useProxyStore.getState().setActiveChain(chain);
       assert.strictEqual(useProxyStore.getState().activeChainId, 'chain-jp-01');
       assert.strictEqual(useProxyStore.getState().activeOutboundMode, 'chain');
       assert.strictEqual(useProxyStore.getState().selectedOutboundName, '🔗 日本BGP中转链路');
+      assert.strictEqual(persistedChainId, chain.id);
       assert.strictEqual(persistedSelectedName, '🔗 日本BGP中转链路');
       assert.strictEqual(selectedCoreNode, '🔗 日本BGP中转链路');
 
@@ -94,7 +99,20 @@ describe('Batch 8 UI 容错、代理链水合、系统工具编码/路径转义�
       useProxyStore.setState({ activeChainId: '', activeOutboundMode: 'node', selectedOutboundName: '' });
       useProxyStore.getState().hydrateActiveNode('', '日本BGP中转链路');
       assert.strictEqual(useProxyStore.getState().activeChainId, 'chain-jp-01');
+
       assert.strictEqual(useProxyStore.getState().activeOutboundMode, 'chain');
+      useProxyStore.getState().setChains([{ ...chain, name: '新名称' }]);
+      useProxyStore.getState().hydrateActiveNode('', persistedSelectedName, 'chain', undefined, persistedChainId);
+      assert.strictEqual(useProxyStore.getState().selectedOutboundName, '🔗 新名称');
+      assert.strictEqual(selectChainExit(useProxyStore.getState())?.id, 'node-2');
+      useProxyStore.getState().setNodes([node1]);
+      assert.strictEqual(selectChainExit(useProxyStore.getState()), undefined);
+      useProxyStore.getState().hydrateActiveNode('', '节点一', 'chain', undefined, persistedChainId);
+      assert.strictEqual(useProxyStore.getState().activeNodeId, '');
+      assert.strictEqual(useProxyStore.getState().activeChainId, chain.id);
+      useProxyStore.getState().hydrateActiveNode('node-1', '新名称', 'node');
+      assert.strictEqual(useProxyStore.getState().activeChainId, '');
+      assert.strictEqual(useProxyStore.getState().activeOutboundMode, 'node');
     } finally {
       if (prevWindow === undefined) {
         delete (globalThis as any).window;

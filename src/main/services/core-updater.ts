@@ -985,7 +985,7 @@ export class CoreUpdaterService {
           const settings = storageManager.getSettings();
           const nodes = storageManager.getNodes();
           const state = storageManager.getState();
-          const selectedNodeName = resolveSelectedNodeName(nodes, state);
+          const selectedNodeName = resolveSelectedNodeName(nodes, state, settings.proxyChains);
           await mihomoManager.start({
             nodes,
             settings,
@@ -1142,7 +1142,7 @@ export class CoreUpdaterService {
           const settings = storageManager.getSettings();
           const nodes = storageManager.getNodes();
           const state = storageManager.getState();
-          const selectedNodeName = resolveSelectedNodeName(nodes, state);
+          const selectedNodeName = resolveSelectedNodeName(nodes, state, settings.proxyChains);
           await mihomoManager.start({ nodes, settings, selectedNodeName });
         } catch (restartErr: any) {
           console.warn('[CoreUpdater] 回退后重启核心失败:', restartErr?.message || restartErr);

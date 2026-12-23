@@ -6,6 +6,13 @@ import fs from 'fs';
 import path from 'path';
 import type { LogItem } from '../../shared/types';
 
+// 保留排障上下文，去除订阅 URL、分享链接与常见认证字段。
+export function redactLog(text: string): string {
+  return text
+    .replace(/\b[a-z][\w+.-]*:\/\/[^\s"'<>]+/gi, '[链接已隐藏]')
+    .replace(/(\b(?:authorization|proxy-authorization|password|passwd|token|secret|uuid|private-key|api-key)\b["']?\s*[:=]\s*)[^\r\n]+/gi, '$1[已隐藏]');
+}
+
 export class MihomoLogBuffer {
   private logDir: string = '';
   private logPath: string = '';
@@ -102,7 +109,7 @@ export class MihomoLogBuffer {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       time: timeStr,
       level: actualLevel,
-      message: actualMessage.trim(),
+      message: redactLog(actualMessage.trim()),
     };
     this.logItems.push(item);
     if (this.logItems.length > 1000) {
@@ -116,7 +123,7 @@ export class MihomoLogBuffer {
    * 解析 Mihomo 单行日志文本为标准 LogItem
    */
   public parseLogLine(rawLine: string): LogItem | null {
-    const line = rawLine.trim();
+    const line = redactLog(rawLine.trim());
     if (!line || line.startsWith('--- NexLink Mihomo')) return null;
 
     let level: 'debug' | 'info' | 'warn' | 'error' = 'info';

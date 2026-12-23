@@ -54,6 +54,9 @@ describe('智能优选与订阅作用域故障转移测试 (auto-select)', () =>
       ['n1', 'n2', 'manual']
     );
 
+    assert.deepStrictEqual(getScopedAutoCandidates(nodes, subs, 's3'), []);
+    assert.deepStrictEqual(getScopedAutoCandidates(nodes, [], 's1'), []);
+    assert.deepStrictEqual(getScopedAutoCandidates([{ ...nodes[0], port: 99999 }], subs, 's1'), []);
     const s1Candidates = getScopedAutoCandidates(nodes, subs, 's1');
     assert.deepStrictEqual(
       s1Candidates.map((n) => n.id),

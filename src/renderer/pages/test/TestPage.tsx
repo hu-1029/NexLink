@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Button } from '../../components/common/Button';
 import { CountryFlag } from '../../components/common/CountryFlag';
-import { useProxyStore } from '../../store/useProxyStore';
+import { selectChainExit, useProxyStore } from '../../store/useProxyStore';
 import { getNodeCountry } from '../../../services/parser/country';
 import {
   RotateCw,
@@ -199,11 +199,15 @@ function getDisplayNodeName(nodeName: string): string {
 }
 
 export const TestPage: React.FC = () => {
-  const nodes = useProxyStore((s) => s.nodes);
-  const activeNodeId = useProxyStore((s) => s.activeNodeId);
-  const activeNode = nodes.find((n) => n.id === activeNodeId) || nodes[0];
+  const mode = useProxyStore(s => s.activeOutboundMode);
+  const activeNode = useProxyStore(s => s.activeOutboundMode === 'chain'
+    ? selectChainExit(s)
+    : s.nodes.find(n => n.id === s.activeNodeId) || (s.activeOutboundMode === 'node' ? s.nodes[0] : undefined));
+  const selectedOutboundName = useProxyStore(s => s.selectedOutboundName);
   const { countryCode: activeCountry } = getNodeCountry(activeNode || {});
-  const activeNodeName = activeNode?.name || '默认代理链路';
+  const activeNodeName = mode === 'chain'
+    ? activeNode ? selectedOutboundName : '代理链不可用'
+    : activeNode?.name || (mode === 'auto' ? '优选已暂停' : '默认代理链路');
   const displayNodeName = getDisplayNodeName(activeNodeName);
 
   const [services, setServices] = useState<ServiceItem[]>(DEFAULT_SERVICES);

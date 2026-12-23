@@ -1,5 +1,7 @@
 import { create } from 'zustand';
 import type { ProxyChain, ProxyNode } from '../../shared/types';
+import { findSelectedChain, formatChainOutboundName, isChainAvailable, PROXY_GROUP_SELECT } from '../../shared/constants';
+import { resolveCoreLifecycleState, isCoreTransitioningState } from '../../shared/core-status';
 import { deduplicateNodes } from '../../services/node/dedup';
 import { createNodeTests, runProbePool, type NodeTests } from './nodeTests';
 import { isValidPort, isValidServer, nodeDelayMethod } from '../../services/node/node-utils';
@@ -9,7 +11,9 @@ import {
   DEFAULT_AUTO_SELECT_TOLERANCE_MS,
   evaluateAutoSelectCandidate,
   getScopedAutoCandidates,
+  resolveScopedAutoNode,
 } from '../../services/node/auto-select';
+import { showToast } from '../components/common/Toast';
 import { useProfileStore } from './useProfileStore';
 
 const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -25,14 +29,7 @@ export const DEFAULT_PROXY_GROUPS: ProxyGroupTab[] = [
   { id: 'chain', name: '🔗 链式代理', type: 'select' },
 ];
 
-export function formatChainOutboundName(name: string): string {
-  const trimmed = name.trim();
-  return trimmed.startsWith('🔗') ? trimmed : `🔗 ${trimmed}`;
-}
-
-export function normalizeChainName(name: string): string {
-  return name.replace(/^🔗\s*/, '').trim();
-}
+export { formatChainOutboundName, normalizeChainName } from '../../shared/constants';
 
 interface ProxyStore extends NodeTests {
   nodes: ProxyNode[];
@@ -48,6 +45,7 @@ interface ProxyStore extends NodeTests {
   activeChainId: string;
   activeOutboundMode: 'node' | 'chain' | 'auto';
   selectedOutboundName: string;
+  pendingSelection: { name: string } | null;
 
   // 智能优选与故障转移状态
   autoScopeSubId: string; // 'all' 或具体订阅 ID
@@ -64,12 +62,14 @@ interface ProxyStore extends NodeTests {
   reorderNode: (fromIndex: number, toIndex: number) => Promise<void>;
   setNodes: (nodes: ProxyNode[]) => void;
   setSelectedGroupId: (id: string) => void;
-  setActiveNodeId: (id: string) => void;
+  setActiveNodeId: (id: string) => Promise<void>;
+  selectManual: (mode: 'node' | 'chain', id: string) => Promise<void>;
   hydrateActiveNode: (
     id: string,
     selectedNodeName?: string,
     outboundMode?: 'node' | 'chain' | 'auto',
-    autoScopeSubId?: string
+    autoScopeSubId?: string,
+    activeChainId?: string
   ) => void;
   setSubscriptionFilter: (subId: string) => void;
 
@@ -97,6 +97,14 @@ interface ProxyStore extends NodeTests {
   testChainDelay: (chainId: string) => Promise<void>;
 }
 
+export function selectChainExit(state: ProxyStore): ProxyNode | undefined {
+  if (state.activeOutboundMode !== 'chain') return;
+  const chain = state.chains.find(c => c.id === state.activeChainId);
+  if (!chain || !isChainAvailable(chain, state.nodes)) return;
+  const exitId = chain.nodeIds.at(-1);
+  return state.nodes.find(n => n.id === exitId);
+}
+
 export const useProxyStore = create<ProxyStore>((set, get) => ({
   nodes: [],
   groups: DEFAULT_PROXY_GROUPS,
@@ -112,6 +120,7 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
   activeChainId: '',
   activeOutboundMode: 'node',
   selectedOutboundName: '',
+  pendingSelection: null,
 
   // 智能优选与故障转移初始状态
   autoScopeSubId: 'all',
@@ -126,14 +135,8 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
     if (state.activeOutboundMode === 'auto') {
       const subs = useProfileStore.getState().subscriptions;
       const candidates = getScopedAutoCandidates(nodes, subs, state.autoScopeSubId);
-      const currentValid = state.activeNodeId && candidates.some((n) => n.id === state.activeNodeId);
-      if (!currentValid && candidates.length > 0) {
-        const decision = evaluateAutoSelectCandidate({ candidates });
-        const picked = decision.targetNode || candidates[0];
-        if (picked) {
-          set({ activeNodeId: picked.id, selectedOutboundName: picked.name });
-        }
-      }
+      const picked = resolveScopedAutoNode(candidates, state.activeNodeId, state.selectedOutboundName);
+      set({ activeNodeId: picked?.id || '', selectedOutboundName: picked?.name || '' });
       return;
     }
     const currentActive = state.activeNodeId;
@@ -146,45 +149,75 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
 
   setSelectedGroupId: (id) => set({ selectedGroupId: id }),
 
-  setActiveNodeId: (id) => {
-    const node = get().nodes.find((n) => n.id === id);
-    set({
-      autoRunId: get().autoRunId + 1,
-      isAutoTesting: false,
-      activeNodeId: id,
-      activeChainId: '',
-      activeOutboundMode: 'node',
-      selectedOutboundName: node?.name || '',
-    });
-    if (window.nexlinkAPI?.storage) {
-      window.nexlinkAPI.storage
-        .saveState({
-          outboundMode: 'node',
-          activeNodeId: id,
-          selectedNodeName: node?.name,
-        })
-        .catch(console.error);
-    }
-    if (node && window.nexlinkAPI?.core) {
-      window.nexlinkAPI.core.selectNode('🚀 节点选择', node.name).catch((err: any) => {
-        console.warn('切换出站节点提示:', err.message);
+  setActiveNodeId: (id) => get().selectManual('node', id),
+
+  selectManual: async (mode, id) => {
+    const resolveName = () => {
+      const { nodes, chains } = get();
+      if (mode === 'node') return nodes.find(n => n.id === id)?.name;
+      const chain = chains.find(c => c.id === id);
+      return chain && isChainAvailable(chain, nodes) ? formatChainOutboundName(chain.name) : undefined;
+    };
+    const name = resolveName();
+    if (!name) return;
+
+    // 每次点击都有独立身份，连续点击同一目标也不能让先前的回包覆盖本次状态。
+    const request = { name };
+    const current = () => get().pendingSelection === request;
+    set({ pendingSelection: request, autoRunId: get().autoRunId + 1, isAutoTesting: false });
+    try {
+      const { core, storage } = window.nexlinkAPI ?? {};
+      const status = core ? await core.getStatus() : { running: false };
+      if (!current()) return;
+      if (!status || typeof status.running !== 'boolean') throw new Error('无法确认代理核心状态。');
+      const lifecycle = resolveCoreLifecycleState(status);
+      if (isCoreTransitioningState(lifecycle)) throw new Error('代理核心正在启动或停止，请稍后再试。');
+      if (resolveName() !== name) throw new Error('出站列表已变化，请重新选择。');
+      const running = lifecycle === 'running';
+      if (running) {
+        const confirmed = await core.selectNode(PROXY_GROUP_SELECT, name);
+        if (!current()) return;
+        if (confirmed !== true) throw new Error('代理核心未确认切换，请检查目标是否可用。');
+        if (resolveName() !== name) throw new Error('出站列表已变化，请重新选择。');
+      }
+
+      const activeNodeId = mode === 'node' ? id : '';
+      const activeChainId = mode === 'chain' ? id : '';
+      const commit = () => set({
+        activeNodeId, activeChainId, activeOutboundMode: mode, selectedOutboundName: name,
       });
+      if (running) commit();
+      try {
+        const saved = await storage?.saveState({
+          outboundMode: mode, activeNodeId, selectedNodeName: name,
+          ...(mode === 'chain' && { activeChainId }),
+        });
+        if (saved === false) throw new Error('保存失败');
+      } catch {
+        if (current()) showToast({
+          type: 'error', title: running ? '出站已切换，但未能保存' : '预选保存失败',
+          message: '请检查本地存储后重试。',
+        });
+        return;
+      }
+      if (current() && !running) commit();
+    } catch (error) {
+      if (current()) showToast({
+        type: 'error', title: '出站切换失败',
+        message: error instanceof Error ? error.message : '请检查代理核心后重试。',
+      });
+    } finally {
+      if (current()) set({ pendingSelection: null });
     }
   },
 
-  hydrateActiveNode: (id, selectedNodeName, outboundMode, autoScopeSubId) => {
+  hydrateActiveNode: (id, selectedNodeName, outboundMode, autoScopeSubId, activeChainId) => {
     const state = get();
     const resolvedScope = autoScopeSubId || state.autoScopeSubId || 'all';
-    if (outboundMode === 'auto' || selectedNodeName === '⚡ 自动选择') {
+    if (outboundMode === 'auto' || (!outboundMode && selectedNodeName === '⚡ 自动选择')) {
       const subs = useProfileStore.getState().subscriptions;
       const candidates = getScopedAutoCandidates(state.nodes, subs, resolvedScope);
-      const matched =
-        (id ? candidates.find((n) => n.id === id) : undefined) ||
-        (selectedNodeName && selectedNodeName !== '⚡ 自动选择'
-          ? candidates.find((n) => n.name === selectedNodeName)
-          : undefined) ||
-        evaluateAutoSelectCandidate({ candidates }).targetNode ||
-        candidates[0];
+      const matched = resolveScopedAutoNode(candidates, id, selectedNodeName);
       set({
         activeNodeId: matched?.id || '',
         activeChainId: '',
@@ -195,24 +228,15 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
       });
       return;
     }
-    const matchedChain = selectedNodeName
-      ? state.chains.find(
-          (c) =>
-            c.name === selectedNodeName ||
-            formatChainOutboundName(c.name) === selectedNodeName ||
-            normalizeChainName(c.name) === normalizeChainName(selectedNodeName)
-        )
-      : undefined;
+    const matchedChain = findSelectedChain(state.chains, { activeNodeId: id, selectedNodeName, outboundMode, activeChainId });
     if (outboundMode === 'chain' || matchedChain) {
-      if (matchedChain) {
-        set({
-          activeNodeId: '',
-          activeChainId: matchedChain.id,
-          activeOutboundMode: 'chain',
-          selectedOutboundName: formatChainOutboundName(matchedChain.name),
-        });
-        return;
-      }
+      set({
+        activeNodeId: '',
+        activeChainId: matchedChain?.id || activeChainId || '',
+        activeOutboundMode: 'chain',
+        selectedOutboundName: matchedChain ? formatChainOutboundName(matchedChain.name) : selectedNodeName || '',
+      });
+      return;
     }
     const node = state.nodes.find((n) => n.id === id) || (selectedNodeName ? state.nodes.find((n) => n.name === selectedNodeName) : undefined);
     if (node) {
@@ -220,17 +244,22 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
     }
   },
 
-  setChains: (chains) => set({ chains }),
+  setChains: (chains) => {
+    const active = chains.find(c => c.id === get().activeChainId);
+    set({ chains, ...(active && { selectedOutboundName: formatChainOutboundName(active.name) }) });
+  },
 
   saveChains: async (chains) => {
-    set({ chains });
     if (window.nexlinkAPI?.system) {
       try {
         await window.nexlinkAPI.system.updateSettings({ proxyChains: chains });
       } catch (err: any) {
         console.error('保存链式代理配置失败:', err);
+        showToast({ type: 'error', title: '保存链式代理配置失败', message: err.message });
+        return;
       }
     }
+    get().setChains(chains);
   },
 
   addChain: async (chainData) => {
@@ -250,9 +279,6 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
 
   deleteChain: async (id) => {
     const updated = get().chains.filter((c) => c.id !== id);
-    if (get().activeChainId === id) {
-      set({ activeChainId: '' });
-    }
     await get().saveChains(updated);
   },
 
@@ -262,33 +288,7 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
     await get().updateChain(id, { enabled: !chain.enabled });
   },
 
-  setActiveChain: async (chain) => {
-    const chainGroupName = formatChainOutboundName(chain.name);
-    set({
-      autoRunId: get().autoRunId + 1,
-      isAutoTesting: false,
-      activeChainId: chain.id,
-      activeNodeId: '',
-      activeOutboundMode: 'chain',
-      selectedOutboundName: chainGroupName,
-    });
-    if (window.nexlinkAPI?.storage) {
-      window.nexlinkAPI.storage
-        .saveState({
-          outboundMode: 'chain',
-          selectedNodeName: chainGroupName,
-          activeNodeId: '',
-        })
-        .catch(console.error);
-    }
-    if (window.nexlinkAPI?.core) {
-      try {
-        await window.nexlinkAPI.core.selectNode('🚀 节点选择', chainGroupName);
-      } catch (err: any) {
-        console.warn('切换到链式代理出站提示:', err.message);
-      }
-    }
-  },
+  setActiveChain: (chain) => get().selectManual('chain', chain.id),
 
   setActiveOutboundMode: async (mode, targetName) => {
     const state = get();
@@ -297,47 +297,23 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
       return;
     }
 
-    set({ autoRunId: state.autoRunId + 1, isAutoTesting: false });
-
-    let outName = targetName;
     if (mode === 'chain') {
-      outName = targetName || '🔗 链式代理';
-      set({
-        activeOutboundMode: 'chain',
-        selectedOutboundName: outName,
-        activeNodeId: '',
+      const chain = findSelectedChain(state.chains, {
+        activeChainId: targetName ? undefined : state.activeChainId,
+        selectedNodeName: targetName,
       });
-    } else {
-      const node = state.nodes.find((n) => n.id === state.activeNodeId) || state.nodes[0];
-      outName = targetName || node?.name || '';
-      set({
-        activeOutboundMode: 'node',
-        selectedOutboundName: outName,
-        activeChainId: '',
-      });
+      if (chain) await get().setActiveChain(chain);
+      return;
     }
-
-    if (window.nexlinkAPI?.storage) {
-      window.nexlinkAPI.storage
-        .saveState({
-          outboundMode: mode,
-          selectedNodeName: outName,
-          activeNodeId: mode === 'node' ? get().activeNodeId : '',
-        })
-        .catch(console.error);
-    }
-
-    if (outName && window.nexlinkAPI?.core) {
-      try {
-        await window.nexlinkAPI.core.selectNode('🚀 节点选择', outName);
-      } catch (err: any) {
-        console.warn('切换出站策略提示:', err.message);
-      }
-    }
+    const node = targetName
+      ? state.nodes.find(n => n.name === targetName)
+      : state.nodes.find(n => n.id === state.activeNodeId) ?? state.nodes[0];
+    if (node) await get().setActiveNodeId(node.id);
   },
 
   runAutoSelectCheck: async (options) => {
     const initial = get();
+    if (initial.pendingSelection) return;
     const periodic = (options?.reason ?? 'interval') === 'interval';
     if (periodic && initial.activeOutboundMode !== 'auto') return;
     if (initial.testTotal) {
@@ -405,12 +381,14 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
         toleranceMs: DEFAULT_AUTO_SELECT_TOLERANCE_MS,
       });
       if (!targetNode) {
-        if (!periodic) set({ testSpeedMessage: '本轮没有测通的节点，已保留当前连接。' });
+        if (!periodic) set({ testSpeedMessage: initial.activeOutboundMode === 'auto' && !initial.activeNodeId
+          ? '本轮没有测通的节点，优选仍暂停，未更改范围。'
+          : '本轮没有测通的节点，已保留当前连接。' });
         return;
       }
       if (periodic && targetNode.id === initial.activeNodeId) return;
       if (isRunning && targetNode.id !== initial.activeNodeId) {
-        const switched = await core.selectNode('🚀 节点选择', targetNode.name);
+        const switched = await core.selectNode(PROXY_GROUP_SELECT, targetNode.name);
         if (superseded()) return;
         if (switched === false) {
           set({ testSpeedMessage: '代理核心未能切换节点，已保留当前选择。' });
@@ -469,7 +447,7 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
         : [...state.testingChainIds, chainId],
     }));
 
-    const chainGroupName = chain.name.startsWith('🔗') ? chain.name : `🔗 ${chain.name}`;
+    const chainGroupName = formatChainOutboundName(chain.name);
     let realDelay = -1;
     const startTime = Date.now();
 
@@ -526,9 +504,17 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
       subscriptionFilter: subId,
       autoRunId: state.autoRunId + 1,
       isAutoTesting: false,
-      ...(auto && { autoScopeSubId: subId }),
     });
-    if (auto) void get().runAutoSelectCheck({ reason: 'scope-change' });
+    // 切换范围先完成整轮优选，失败时保留原范围，不能让巡检提前使用新的筛选条件。
+    if (auto) {
+      void get().runAutoSelectCheck({ reason: 'scope-change' }).finally(() => {
+        const current = get();
+        if (current.activeOutboundMode === 'auto' && current.subscriptionFilter === subId &&
+            !current.isAutoTesting && current.autoScopeSubId !== subId) {
+          set({ subscriptionFilter: current.autoScopeSubId });
+        }
+      });
+    }
   },
   addNodes: (newNodes) => {
     const current = get().nodes;
@@ -536,8 +522,8 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
     const combined = [...deduped, ...current];
     set({ nodes: combined });
 
-    if (!get().activeNodeId && combined.length > 0) {
-      get().setActiveNodeId(combined[0].id);
+    if (get().activeOutboundMode === 'node' && !get().activeNodeId && combined.length > 0) {
+      void get().setActiveNodeId(combined[0].id);
     }
 
     if (window.nexlinkAPI?.storage) {
@@ -668,9 +654,15 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
     const remaining = get().nodes.filter((n) => n.id !== id);
     set({ nodes: remaining });
 
-    if (get().activeNodeId === id) {
-      const fallbackId = remaining.length > 0 ? remaining[0].id : '';
-      get().setActiveNodeId(fallbackId);
+    if (get().activeOutboundMode === 'auto') {
+      const state = get();
+      state.hydrateActiveNode(state.activeNodeId, state.selectedOutboundName, 'auto', state.autoScopeSubId);
+    } else if (get().activeNodeId === id) {
+      if (remaining.length) void get().setActiveNodeId(remaining[0].id);
+      else {
+        set({ activeNodeId: '', selectedOutboundName: '', pendingSelection: null });
+        window.nexlinkAPI?.storage?.saveState({ activeNodeId: '', selectedNodeName: '' }).catch(console.error);
+      }
     }
 
     if (window.nexlinkAPI?.storage) {
@@ -679,10 +671,12 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
   },
 
   clearAllNodes: () => {
-    set({ nodes: [], activeNodeId: '' });
+    set({ nodes: [], activeNodeId: '', pendingSelection: null, ...(get().activeOutboundMode !== 'chain' && { selectedOutboundName: '' }) });
     if (window.nexlinkAPI?.storage) {
       window.nexlinkAPI.storage.saveNodes([]).catch(console.error);
-      window.nexlinkAPI.storage.saveState({ activeNodeId: '' }).catch(console.error);
+      if (get().activeOutboundMode !== 'auto') {
+        window.nexlinkAPI.storage.saveState({ activeNodeId: '' }).catch(console.error);
+      }
     }
   },
 }));

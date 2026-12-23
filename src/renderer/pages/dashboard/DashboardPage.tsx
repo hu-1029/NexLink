@@ -5,7 +5,7 @@ import { Badge } from '../../components/common/Badge';
 import { CountryFlag } from '../../components/common/CountryFlag';
 import { showToast } from '../../components/common/Toast';
 import { getNodeCountry } from '../../../services/parser/country';
-import { useProxyStore } from '../../store/useProxyStore';
+import { selectChainExit, useProxyStore } from '../../store/useProxyStore';
 import { useProfileStore } from '../../store/useProfileStore';
 import { getScopedAutoCandidates } from '../../../services/node/auto-select';
 import {
@@ -80,6 +80,8 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   const nodes = useProxyStore((s) => s.nodes);
   const activeNodeId = useProxyStore((s) => s.activeNodeId);
   const activeOutboundMode = useProxyStore((s) => s.activeOutboundMode);
+  const chainExit = useProxyStore(selectChainExit);
+  const selectedOutboundName = useProxyStore(s => s.selectedOutboundName);
   const autoScopeSubId = useProxyStore((s) => s.autoScopeSubId);
   const groups = useProxyStore((s) => s.groups);
   const testAllDelays = useProxyStore((s) => s.testAllDelays);
@@ -99,13 +101,16 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     activeOutboundMode === 'auto'
       ? getScopedAutoCandidates(nodes, subscriptions, autoScopeSubId)
       : [];
-  const activeNode =
-    nodes.find((n) => n.id === activeNodeId) || autoCandidates[0] || nodes[0];
+  const activeNode = activeOutboundMode === 'chain'
+    ? chainExit
+    : activeOutboundMode === 'auto'
+      ? autoCandidates.find(n => n.id === activeNodeId)
+      : nodes.find(n => n.id === activeNodeId) || nodes[0];
   const activeSub = subscriptions.find((s) => s.id === activeSubscriptionId) || subscriptions[0];
   const autoScopeDisplayName =
     autoScopeSubId === 'all'
       ? '全部'
-      : subscriptions.find((s) => s.id === autoScopeSubId)?.name || '当前订阅';
+      : subscriptions.find((s) => s.id === autoScopeSubId)?.name || '订阅已删除';
 
   const [isResettingProxy, setIsResettingProxy] = useState(false);
   const [isRefreshingConfig, setIsRefreshingConfig] = useState(false);
@@ -415,7 +420,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
 
   // 当前出站节点信息展示 (无活动节点时展示真实状态，杜绝任何假 IP 占位)
   const displayIP =
-    activeNode?.server ||
+    activeNode?.server || (activeOutboundMode !== 'node' && '--') ||
     (coreStatus.running
       ? '127.0.0.1'
       : coreState === 'starting'
@@ -559,14 +564,16 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             <div className="flex flex-col justify-center pl-4 border-l border-slate-100 dark:border-white/5">
               <span className="text-xs text-slate-400 font-medium flex items-center gap-1.5">
                 <Layers className="w-3.5 h-3.5 text-blue-500" />
-                <span>组织 / 策略组</span>
+                <span>{!coreStatus.running && activeNode && activeOutboundMode !== 'auto' ? '预选出站 · 待应用' : '组织 / 策略组'}</span>
               </span>
               <span className="text-lg font-bold text-slate-900 dark:text-white mt-1 tracking-tight truncate flex items-center gap-1.5">
-                <span className="text-sm">{activeOutboundMode === 'auto' ? '⚡' : '🚀'}</span>
+                <span className="text-sm">{activeOutboundMode === 'auto' ? '⚡' : activeOutboundMode === 'chain' ? '🔗' : '🚀'}</span>
                 <span className="truncate">
                   {activeOutboundMode === 'auto'
-                    ? `智能优选 (${autoScopeDisplayName})`
-                    : activeNode?.group?.replace(/^🚀\s*/, '') || '节点选择'}
+                    ? `优选${activeNode ? '' : '已暂停'} (${autoScopeDisplayName})`
+                    : activeOutboundMode === 'chain'
+                      ? chainExit ? selectedOutboundName.replace(/^🔗\s*/, '') : '代理链不可用'
+                      : activeNode?.group?.replace(/^🚀\s*/, '') || '节点选择'}
                 </span>
               </span>
             </div>

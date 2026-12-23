@@ -2,10 +2,12 @@ import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { NetworkTester } from '../../src/main/services/network-tester';
 import { isDownloadResponse } from '../../src/main/services/speed-tester';
+import { useProfileStore } from '../../src/renderer/store/useProfileStore';
 import { useProxyStore } from '../../src/renderer/store/useProxyStore';
 import type { ProxyNode } from '../../src/shared/types';
 
 const initial = useProxyStore.getState();
+const initialProfiles = useProfileStore.getState();
 const oldWindow = globalThis.window;
 const state = useProxyStore.getState;
 const makeNode = (id: string): ProxyNode => ({
@@ -14,6 +16,11 @@ const makeNode = (id: string): ProxyNode => ({
 
 function prepare(nodes: ProxyNode[], core: Record<string, unknown>) {
   (globalThis as any).window = { nexlinkAPI: { core } };
+  const subscriptions = [...new Set(nodes.map(n => n.subscriptionId))].flatMap(id => id ? [{
+    id, name: id, type: 'remote' as const, status: 'ok' as const, updatedAt: '', enabled: true,
+    nodeCount: nodes.filter(n => n.subscriptionId === id).length,
+  }] : []);
+  useProfileStore.setState({ subscriptions });
   useProxyStore.setState({ nodes });
 }
 
@@ -26,6 +33,7 @@ function deferred<T>() {
 describe('节点延迟与下载测速', () => {
   afterEach(() => {
     useProxyStore.setState(initial, true);
+    useProfileStore.setState(initialProfiles, true);
     (globalThis as any).window = oldWindow;
   });
 
@@ -244,13 +252,14 @@ describe('节点延迟与下载测速', () => {
     const pending = deferred<number>();
     const switches: string[] = [];
     prepare([makeNode('a'), makeNode('b')], {
+      getStatus: async () => ({ running: true }),
       testNodeDelay: async ({ name }: { name: string }) => name === 'a' ? pending.promise : 80,
       selectNode: async (_group: string, name: string) => { switches.push(name); return true; },
     });
     const run = state().runAutoSelectCheck({ reason: 'manual', coreRunning: true });
-    state().setActiveNodeId('b');
+    const manual = state().setActiveNodeId('b');
     pending.resolve(1);
-    await run;
+    await Promise.all([run, manual]);
     assert.deepEqual(switches, ['b']);
     assert.equal(state().activeOutboundMode, 'node');
     assert.equal(state().activeNodeId, 'b');

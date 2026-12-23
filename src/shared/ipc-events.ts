@@ -48,8 +48,10 @@ export const IPC_CHANNELS = {
   // 订阅管理联动
   SUB_UPDATE: 'nexlink:sub:update',
   SUB_UPDATE_ALL: 'nexlink:sub:update-all',
+  SUB_RETRY_APPLY: 'nexlink:sub:retry-apply',
   SUB_ADD: 'nexlink:sub:add',
   SUB_EDIT: 'nexlink:sub:edit',
+  SUB_GET_SOURCE: 'nexlink:sub:get-source',
   SUB_DELETE: 'nexlink:sub:delete',
   SUB_TOGGLE: 'nexlink:sub:toggle',
   SUB_PREVIEW_PARSE: 'nexlink:sub:preview-parse',

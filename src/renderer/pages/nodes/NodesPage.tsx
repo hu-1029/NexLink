@@ -38,6 +38,7 @@ import {
   Zap,
   X,
 } from 'lucide-react';
+import { isChainAvailable, normalizeChainName } from '../../../shared/constants';
 import type { ProxyChain, ProxyNode } from '../../../shared/types';
 import {
   formatDownloadSpeedText,
@@ -50,7 +51,8 @@ import { ProxyChainModal } from './ProxyChainModal';
 
 export { formatDownloadSpeedText };
 
-export const NodesPage: React.FC = () => {
+export const NodesPage: React.FC<{ coreRunning: boolean }> = ({ coreRunning }) => {
+  const pendingSelection = useProxyStore(s => s.pendingSelection);
   const {
     nodes,
     groups,
@@ -220,7 +222,7 @@ export const NodesPage: React.FC = () => {
   // 打开编辑链式代理弹窗
   const handleEditChain = (chain: ProxyChain) => {
     setEditingChainId(chain.id);
-    setChainName(chain.name.replace(/^🔗\s*/, ''));
+    setChainName(normalizeChainName(chain.name));
     setChainEntryId(chain.nodeIds[0] || '');
     setChainExitId(chain.nodeIds[1] || '');
     setChainEnabled(chain.enabled !== false);
@@ -420,7 +422,7 @@ export const NodesPage: React.FC = () => {
 
   const handleSelectNode = useCallback(
     (nodeId: string) => {
-      setActiveNodeId(nodeId);
+      void setActiveNodeId(nodeId);
     },
     [setActiveNodeId]
   );
@@ -439,6 +441,11 @@ export const NodesPage: React.FC = () => {
         showToast({ type: 'warning', title: '无可导出内容', message: '当前没有可导出的有效节点数据' });
         return;
       }
+      if (!await confirmDialog({
+        title: '复制节点配置',
+        message: '分享链接和 YAML 可能包含明文密码、密钥或令牌。其他应用和剪贴板历史可能读取这些信息。',
+        confirmText: '继续复制',
+      })) return;
       await navigator.clipboard.writeText(content);
       showToast({ type: 'success', title: '复制成功', message: successMsg });
     } catch (err: any) {
@@ -494,6 +501,16 @@ export const NodesPage: React.FC = () => {
                 : `共 ${filteredNodes.length} / ${nodes.length} 个节点`}
             </span>
           </div>
+          {pendingSelection ? (
+            <p role="status" className="mt-1 max-w-xs truncate text-xs text-blue-600 dark:text-blue-400">
+              正在切换至 {pendingSelection.name}…
+            </p>
+          ) : !coreRunning && !isAutoSelected && selectedOutboundName && (
+            <p role="status" className="mt-1 max-w-xs truncate text-xs text-amber-700 dark:text-amber-300"
+              title={selectedOutboundName}>
+              待应用 · {selectedOutboundName}
+            </p>
+          )}
         </div>
 
         <div className="flex items-center gap-2.5 shrink-0">
@@ -836,7 +853,7 @@ export const NodesPage: React.FC = () => {
               </span>
               <div className="min-w-0">
                 <h4 className="font-bold text-slate-900 dark:text-slate-100 text-xs flex items-center gap-2">
-                  <span>链式中继隧道 (Proxy Chaining Relay)</span>
+                  <span>链式中继隧道 (Proxy Chaining)</span>
                   <span className="text-[10px] px-2 py-0.5 rounded-full bg-blue-100 dark:bg-blue-500/20 text-blue-600 dark:text-blue-300 font-semibold">
                     多跳中继 · 智能串联
                   </span>
@@ -858,7 +875,7 @@ export const NodesPage: React.FC = () => {
                 暂未配置链式代理
               </h3>
               <p className="text-xs text-slate-400 mt-1.5 max-w-md leading-relaxed">
-                点击下方按钮选择前置跳板节点（例如香港专线）与落地出口节点（例如美国原生），系统将自动生成对应的 relay 代理组并在核心内即时生效。
+                点击下方按钮选择前置跳板节点（例如香港专线）与落地出口节点（例如美国原生），系统将按所选顺序建立代理链。
               </p>
               <Button
                 variant="primary"
@@ -874,6 +891,7 @@ export const NodesPage: React.FC = () => {
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
               {chains.map((chain) => {
                 const isSelected = activeChainId === chain.id;
+                const available = isChainAvailable(chain, nodes);
                 const isTesting = testingChainIds.includes(chain.id);
                 const chainDelayVal = chainDelays[chain.id];
                 const latency = getLatencyColor(chainDelayVal);
@@ -919,7 +937,7 @@ export const NodesPage: React.FC = () => {
                         {isSelected && (
                           <span className="px-2.5 py-1 rounded-full bg-blue-600 text-white text-[11px] font-bold flex items-center gap-1 shadow-xs">
                             <Check className="w-3 h-3 stroke-[3]" />
-                            <span>当前出站</span>
+                            <span>{!available ? '不可用' : coreRunning ? '当前出站' : '待应用'}</span>
                           </span>
                         )}
                         <button
@@ -1033,11 +1051,11 @@ export const NodesPage: React.FC = () => {
                         <Button
                           variant={isSelected ? 'secondary' : 'primary'}
                           size="sm"
-                          disabled={isSelected || chain.enabled === false}
+                          disabled={isSelected || !available}
                           onClick={() => setActiveChain(chain)}
                           className="font-bold"
                         >
-                          {isSelected ? '正在使用' : '设为出站'}
+                          {!available ? '不可用' : isSelected ? coreRunning ? '正在使用' : '已预选' : coreRunning ? '设为出站' : '预选出站'}
                         </Button>
                       </div>
                     </div>
@@ -1069,7 +1087,7 @@ export const NodesPage: React.FC = () => {
                 </span>
                 <div className="flex items-center gap-2 overflow-x-auto">
                   {chains
-                    .filter((c) => c.enabled !== false)
+                    .filter((c) => isChainAvailable(c, nodes))
                     .map((c) => {
                       const isActive = activeChainId === c.id;
                       return (

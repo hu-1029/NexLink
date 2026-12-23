@@ -19,7 +19,7 @@ import {
   installTunServiceWithFallback,
   tunServiceManager,
 } from '../network/service-manager';
-import { storageManager, type AppPersistedState } from '../storage/store';
+import { storageManager, subscriptionSummary, type AppPersistedState } from '../storage/store';
 import { subscriptionManager } from '../subscription/manager';
 import { resolveSafeLocalProfilePath } from '../subscription/fetcher';
 import { buildMihomoConfig } from '../core/config-builder';
@@ -138,7 +138,7 @@ export function resolveCoreLifecyclePayload(
     } as AppSettings;
   }
 
-  const selectedNodeName = resolveSelectedNodeName(nodes, state, raw.selectedNodeName);
+  const selectedNodeName = resolveSelectedNodeName(nodes, state, settings.proxyChains, raw.selectedNodeName);
 
   return { nodes, settings, selectedNodeName };
 }
@@ -212,6 +212,7 @@ export function sanitizeAndValidateSubAddPayload(subData: unknown, baseDir: stri
   }
 
   const safeSubData: Record<string, any> = { ...subData };
+  delete safeSubData.managedCache;
   const subType =
     safeSubData.type === 'local' ? 'local' : safeSubData.type === 'remote' ? 'remote' : null;
   if (!subType) {
@@ -411,7 +412,7 @@ export function registerIpcHandlers(
   // 绑定订阅与存储数据变更同步推送
   subscriptionManager.setOnDataChanged(() => {
     if (!mainWindow.isDestroyed()) {
-      mainWindow.webContents.send(IPC_CHANNELS.DATA_SYNC, storageManager.getData());
+      mainWindow.webContents.send(IPC_CHANNELS.DATA_SYNC, storageManager.getRendererData());
     }
   });
 
@@ -525,7 +526,7 @@ export function registerIpcHandlers(
     if (!content) {
       const state = storageManager.getState();
       const nodes = storageManager.getNodes();
-      const selectedNodeName = resolveSelectedNodeName(nodes, state);
+      const selectedNodeName = resolveSelectedNodeName(nodes, state, storageManager.getSettings().proxyChains);
 
       content = buildMihomoConfig({
         nodes,
@@ -586,24 +587,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle(
     IPC_CHANNELS.CORE_SELECT_NODE,
-    async (_, groupName: string, nodeName: string): Promise<boolean> => {
-      if (!mihomoManager.getStatus().running) {
-        return false;
-      }
-      try {
-        const res = await mihomoManager.getApiClient().selectProxy(groupName, nodeName);
-        // 若在全局模式或存在 GLOBAL 组，同步切换 GLOBAL 出站指向
-        try {
-          await mihomoManager.getApiClient().selectProxy('GLOBAL', nodeName);
-        } catch (_e) {
-          void _e;
-        }
-        return res;
-      } catch (err: any) {
-        console.error(`[IPC] 切换节点至 ${nodeName} 失败:`, err.message);
-        throw err;
-      }
-    }
+    (_, groupName: string, nodeName: string) => mihomoManager.selectOutbound(groupName, nodeName)
   );
 
   ipcMain.handle(
@@ -713,9 +697,9 @@ export function registerIpcHandlers(
   });
 
   ipcMain.handle(IPC_CHANNELS.SUB_UPDATE_ALL, async () => {
-    await subscriptionManager.updateAllSubscriptions();
-    return true;
+    return (await subscriptionManager.updateAllSubscriptions()).success;
   });
+  ipcMain.handle(IPC_CHANNELS.SUB_RETRY_APPLY, () => subscriptionManager.retryApply());
 
   const imports = new Map<number, AbortController>();
   async function runImport<T>(sender: Electron.WebContents, run: (signal: AbortSignal) => Promise<T>) {
@@ -741,16 +725,22 @@ export function registerIpcHandlers(
   });
   ipcMain.handle(IPC_CHANNELS.SUB_ADD, async ({ sender }, subData: unknown) => {
     const safeSubData = sanitizeAndValidateSubAddPayload(subData, storageManager.getBaseDir());
-    if (!safeSubData.ipImport) return subscriptionManager.addSubscription(safeSubData);
+    if (!safeSubData.ipImport) return subscriptionSummary(await subscriptionManager.addSubscription(safeSubData));
     let last = 0;
-    return runImport(sender, signal => subscriptionManager.addSubscription(safeSubData, {
+    return subscriptionSummary(await runImport(sender, signal => subscriptionManager.addSubscription(safeSubData, {
       signal,
       onProgress: safeSubData.ipImport.protocol !== 'auto' ? undefined : (done, total) => {
         if (sender.isDestroyed() || (done !== total && Date.now() - last < 100)) return;
         last = Date.now();
         sender.send(IPC_CHANNELS.SUB_IMPORT_PROGRESS, done, total);
       },
-    }));
+    })));
+  });
+
+  ipcMain.handle(IPC_CHANNELS.SUB_GET_SOURCE, (_, id: string) => {
+    const sub = storageManager.getSubscriptions().find(s => s.id === id);
+    if (!sub) throw new Error('订阅不存在');
+    return sub.type === 'remote' ? sub.url : sub.filePath || sub.rawContent;
   });
 
   ipcMain.handle(IPC_CHANNELS.SUB_EDIT, async (_, payload: unknown) => {
@@ -758,7 +748,7 @@ export function registerIpcHandlers(
       payload,
       storageManager.getSubscriptions()
     );
-    return await subscriptionManager.editSubscription(safePayload);
+    return subscriptionSummary(await subscriptionManager.editSubscription(safePayload));
   });
 
   ipcMain.handle(IPC_CHANNELS.SUB_DELETE, async (_, id: string) => {
@@ -780,11 +770,24 @@ export function registerIpcHandlers(
 
   // 持久化数据接口
   ipcMain.handle(IPC_CHANNELS.DATA_LOAD_ALL, () => {
-    return storageManager.getData();
+    return storageManager.getRendererData();
   });
 
   ipcMain.handle(IPC_CHANNELS.DATA_SAVE_NODES, async (_, nodes: ProxyNode[]) => {
     await storageManager.saveNodesAsync(nodes);
+    // 从节点页移除当前优选节点时，同样按原范围重选或暂停。普通测速回写不触发重载。
+    const state = storageManager.getState();
+    const current = storageManager.getNodes();
+    if (state.outboundMode === 'auto' && state.activeNodeId &&
+        !current.some(n => n.id === state.activeNodeId) && storageManager.syncAutoSelection()) {
+      const data = storageManager.getRendererData();
+      if (!mainWindow.isDestroyed()) mainWindow.webContents.send(IPC_CHANNELS.DATA_SYNC, data);
+      if (mihomoManager.getStatus().running) {
+        const selectedNodeName = resolveSelectedNodeName(current, data.state, data.settings.proxyChains);
+        const result = await mihomoManager.hotReloadOrRestart({ nodes: current, settings: data.settings, selectedNodeName });
+        if (!result.success) throw new Error(result.error || '优选出站更新失败');
+      }
+    }
     return true;
   });
 
@@ -918,7 +921,7 @@ export function registerIpcHandlers(
       if (shouldUpdateCore && isCoreRunning) {
         const nodes = storageManager.getNodes();
         const state = storageManager.getState();
-        const selectedNodeName = resolveSelectedNodeName(nodes, state);
+        const selectedNodeName = resolveSelectedNodeName(nodes, state, candidateSettings.proxyChains);
 
         if (needHardRestart) {
           console.log('[IPC] 检测到核心监听端口变更，执行安全重启核心...');
@@ -1063,7 +1066,7 @@ export function registerIpcHandlers(
       // 服务安装完成后若核心正在运行，平滑迁移到服务模式，使后续开关 TUN 零重启秒开
       const nodes = storageManager.getNodes();
       const state = storageManager.getState();
-      const selectedNodeName = resolveSelectedNodeName(nodes, state);
+      const selectedNodeName = resolveSelectedNodeName(nodes, state, storageManager.getSettings().proxyChains);
       await mihomoManager.restart({
         nodes,
         settings: storageManager.getSettings(),
@@ -1090,7 +1093,7 @@ export function registerIpcHandlers(
     if (wasRunning) {
       const nodes = storageManager.getNodes();
       const state = storageManager.getState();
-      const selectedNodeName = resolveSelectedNodeName(nodes, state);
+      const selectedNodeName = resolveSelectedNodeName(nodes, state, storageManager.getSettings().proxyChains);
       await mihomoManager.start({
         nodes,
         settings: storageManager.getSettings(),

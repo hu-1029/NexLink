@@ -11,7 +11,7 @@ import path from 'path';
 import util from 'util';
 
 const execFileAsync = util.promisify(execFile);
-import { DEFAULT_CORE_DISPLAY_VERSION } from '../../shared/constants';
+import { DEFAULT_CORE_DISPLAY_VERSION, PROXY_GROUP_SELECT } from '../../shared/constants';
 import type { AppSettings, CoreLifecycleState, CoreStatus, LogItem, ProxyNode, TrafficStats, TunServiceStatus } from '../../shared/types';
 import { resolveCoreLifecycleState } from '../../shared/core-status';
 import { isCurrentProcessAdmin } from '../network/tun-checker';
@@ -22,7 +22,7 @@ import { storageManager } from '../storage/store';
 import { MihomoApiClient } from './api-client';
 import { buildMihomoConfig, type DerivedPortsConfig } from './config-builder';
 import { validateMihomoConfig } from './config-validator';
-import { MihomoLogBuffer } from './log-buffer';
+import { MihomoLogBuffer, redactLog } from './log-buffer';
 import {
   buildWin32HandleVerifyAndTerminateScript,
   canConnectToPort,
@@ -86,6 +86,7 @@ export class MihomoProcessManager {
     emit: boolean = true
   ): void {
     const prevState = resolveCoreLifecycleState(this.currentStatus);
+    if (state === 'stopped') this.clearRuntimeConfig();
     this.currentStatus = {
       ...this.currentStatus,
       ...extra,
@@ -117,6 +118,7 @@ export class MihomoProcessManager {
   private isStopping: boolean = false;
   private tunActivatedInSession: boolean = false;
   private lifecycleQueue: Promise<any> = Promise.resolve();
+  private selectionSequence = 0;
 
   private withLifecycleLock<T>(fn: () => Promise<T>): Promise<T> {
     const next = this.lifecycleQueue.then(fn, fn);
@@ -186,6 +188,7 @@ export class MihomoProcessManager {
       this.mihomoExePath = bundledMihomoPath;
     }
     this.configPath = path.join(this.runtimeDir, 'config.yaml');
+    this.clearRuntimeConfig();
     this.logDir = path.join(this.runtimeDir, 'logs');
     this.logPath = path.join(this.logDir, 'mihomo.log');
     this.crashLogPath = path.join(this.logDir, 'crash.log');
@@ -525,6 +528,7 @@ export class MihomoProcessManager {
     this.currentStatus.tunActive = false;
     if (!this.isStopping && this.currentStatus.state !== 'starting') {
       this.currentStatus.state = 'stopped';
+      this.clearRuntimeConfig();
     }
   }
 
@@ -739,7 +743,7 @@ export class MihomoProcessManager {
       );
 
       if (!validation.valid) {
-        const errorMsg = `配置校验失败，已拒绝启动:\n${validation.error}`;
+        const errorMsg = redactLog(`配置校验失败，已拒绝启动:\n${validation.error}`);
         console.error('[MihomoProcess]', errorMsg);
         this.setLifecycleState('stopped');
         return { success: false, error: errorMsg };
@@ -828,7 +832,7 @@ export class MihomoProcessManager {
         }
 
         child.stdout?.on('data', (data) => {
-          const text = data.toString();
+          const text = redactLog(data.toString());
           safeWriteLog(text);
           // 仅在 /logs 实时流尚未接管时由 stdout 收集启动日志，避免 Sidecar 模式每条日志重复推送两遍
           if (!this.logStreamActive) {
@@ -837,7 +841,7 @@ export class MihomoProcessManager {
         });
 
         child.stderr?.on('data', (data) => {
-          const text = data.toString();
+          const text = redactLog(data.toString());
           lastStderrOutput = (lastStderrOutput + text).slice(-4096);
           safeWriteLog(text);
           if (!this.logStreamActive) {
@@ -947,6 +951,18 @@ export class MihomoProcessManager {
         };
       }
 
+      // 离线预选必须在宣布运行和接管系统代理前得到确认。异常沿启动失败路径清理。
+      if (selectedNodeName) {
+        for (const group of [PROXY_GROUP_SELECT, 'GLOBAL']) {
+          try {
+            if (!await this.apiClient.selectProxy(group, selectedNodeName)) throw new Error('内核拒绝切换');
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : '内核无响应';
+            throw new Error(`预选出站未能应用，请重新选择节点或代理链。${detail}`);
+          }
+        }
+      }
+
       // 8. 启动实时流量推送
       this.startTime = Date.now();
       if (effectiveSettings.tunMode) {
@@ -967,17 +983,6 @@ export class MihomoProcessManager {
       this.attachTrafficStream();
       this.attachLogStream(settings.logLevel || 'info');
       this.pushLog('info', `Mihomo 代理核心已成功启动并就绪 (代理端口: ${actualMixedPort}, 控制端口: ${actualApiPort})`);
-
-      // 8.5 核心就绪后，若指定了选定出站节点，立即通过 REST API 真正应用到策略组
-      if (selectedNodeName) {
-        try {
-          await this.apiClient.selectProxy('🚀 节点选择', selectedNodeName);
-          await this.apiClient.selectProxy('GLOBAL', selectedNodeName);
-          console.log(`[MihomoProcess] 核心就绪，已成功真正应用出站节点: ${selectedNodeName}`);
-        } catch (selErr: any) {
-          console.warn('[MihomoProcess] 启动后自动应用指定节点提示:', selErr.message);
-        }
-      }
 
       // 9. 若开启了系统代理，配置 Windows 注册表并激活独立看门狗守护（同步携带用户自定义绕过白名单）
       if (settings.systemProxy) {
@@ -1305,6 +1310,7 @@ export class MihomoProcessManager {
     nodes: ProxyNode[];
     settings: AppSettings;
     selectedNodeName?: string;
+    preserveRunning?: boolean;
   }): Promise<{ success: boolean; error?: string; warning?: string; tunDowngraded?: boolean }> {
     return this.withLifecycleLock(() => this.hotReloadOrRestartInternal(options));
   }
@@ -1313,8 +1319,10 @@ export class MihomoProcessManager {
     nodes: ProxyNode[];
     settings: AppSettings;
     selectedNodeName?: string;
+    preserveRunning?: boolean;
   }): Promise<{ success: boolean; error?: string; warning?: string; tunDowngraded?: boolean }> {
     if (!this.currentStatus.running) {
+      if (options.preserveRunning) return { success: false, error: '代理核心已停止，请启动后重试' };
       return this.startInternal(options);
     }
 
@@ -1347,6 +1355,7 @@ export class MihomoProcessManager {
           console.warn(`[MihomoProcess] 热重载: ${tunDowngradeWarning}`);
           effectiveSettings = { ...options.settings, tunMode: false };
         } else if (serviceReady && this.runMode !== 'service') {
+          if (options.preserveRunning) return { success: false, error: '请先重启代理核心以切换到服务模式' };
           // 刚安装完特权服务但当前核心仍是普通权限子进程，自动平滑迁移到服务模式以激活 TUN
           console.log('[MihomoProcess] 检测到特权服务已就绪，正在将核心从普通进程平滑切换至 Service Mode 以激活 TUN...');
           return this.restartInternal({ ...options, settings: effectiveSettings });
@@ -1406,13 +1415,18 @@ export class MihomoProcessManager {
       }
 
       if (!checkRes.valid) {
-        console.warn('[MihomoProcess] 新配置未通过预检，放弃热重载以保护现有连接:', checkRes.error);
+        console.warn('[MihomoProcess] 新配置未通过预检，放弃热重载以保护现有连接');
+        if (options.preserveRunning) {
+          // 预检输出可能包含配置片段和本机路径，不随订阅错误写入备份。
+          return { success: false, error: '配置预检失败，请检查节点参数和分流规则。' };
+        }
         return { success: false, error: checkRes.error };
       }
 
       if (this.runMode === 'service') {
         const svcReload = await tunServiceManager.reloadCoreViaService(newConfigYaml);
         if (svcReload.unsupported) {
+          if (options.preserveRunning) return { success: false, error: '当前特权服务不支持热重载，请更新服务' };
           console.warn(
             '[MihomoProcess] 当前特权服务版本不支持 /reload，安全降级为重启服务模式核心以应用新配置...'
           );
@@ -1423,16 +1437,30 @@ export class MihomoProcessManager {
         }
         // 调用 RESTful API 热重载（严格传入服务锁定目录的 lockedConfigPath，绝不传用户可写路径）
         console.log('[MihomoProcess] 正在执行 Service 模式无缝平滑热重载 (PUT /configs)...');
-        await this.apiClient.reloadConfigs(svcReload.lockedConfigPath, true);
+        try {
+          if (!await this.apiClient.reloadConfigs(svcReload.lockedConfigPath, true)) {
+            throw new Error('内核拒绝了服务配置');
+          }
+        } catch (error) {
+          // 服务已写入锁定目录，失败时用上次确认的配置恢复该副本。
+          if (options.preserveRunning && fs.existsSync(this.configPath)) {
+            const restored = await tunServiceManager.reloadCoreViaService(fs.readFileSync(this.configPath, 'utf8'));
+            if (!restored.ok) throw new Error('热重载失败，服务配置副本恢复失败，请检查特权服务');
+          }
+          throw error;
+        }
         // 同步更新本地配置缓存副本用于后续变更比对
         fs.writeFileSync(this.configPath, newConfigYaml, 'utf8');
       } else {
-        // 写入新配置
-        fs.writeFileSync(this.configPath, newConfigYaml, 'utf8');
-
-        // 调用 RESTful API 热重载，并同步重连流量流与日志流确保实时推送不断链
-        console.log('[MihomoProcess] 正在执行无缝平滑热重载 (PUT /configs)...');
-        await this.apiClient.reloadConfigs(this.configPath, true);
+        // 只有内核确认后才替换比对基线，否则重试相同内容会被误判为“无需重载”。
+        const pendingPath = path.join(this.runtimeDir, 'config.pending.yaml');
+        try {
+          fs.writeFileSync(pendingPath, newConfigYaml, 'utf8');
+          if (!await this.apiClient.reloadConfigs(pendingPath, true)) throw new Error('内核拒绝了新配置');
+          fs.renameSync(pendingPath, this.configPath);
+        } finally {
+          fs.rmSync(pendingPath, { force: true });
+        }
       }
       this.attachTrafficStream();
       this.attachLogStream(lockedSettings.logLevel || 'info');
@@ -1458,7 +1486,7 @@ export class MihomoProcessManager {
       // 切换出站节点
       if (options.selectedNodeName) {
         try {
-          await this.apiClient.selectProxy('🚀 节点选择', options.selectedNodeName);
+          await this.apiClient.selectProxy(PROXY_GROUP_SELECT, options.selectedNodeName);
           await this.apiClient.selectProxy('GLOBAL', options.selectedNodeName);
         } catch (_e) {
           void _e;
@@ -1470,6 +1498,7 @@ export class MihomoProcessManager {
         ...(tunDowngradeWarning ? { warning: tunDowngradeWarning, tunDowngraded: true } : {}),
       };
     } catch (err: any) {
+      if (options.preserveRunning) return { success: false, error: err?.message || '配置热重载失败' };
       console.warn('[MihomoProcess] 平滑热重载遇到异常，安全降级为重启核心:', err.message);
       return this.restartInternal({ ...options, settings: effectiveSettings });
     }
@@ -1484,6 +1513,47 @@ export class MihomoProcessManager {
     }
     const state = resolveCoreLifecycleState(this.currentStatus);
     return { ...this.currentStatus, state };
+  }
+
+  /**
+   * 与启动、热重载和模式切换串行。更晚的点选到达时，跳过排队的旧请求，
+   * 已写入的组先恢复原值，避免下一次切换失败时留在未经确认的中间节点。
+   */
+  public selectOutbound(groupName: string, nodeName: string): Promise<boolean> {
+    const sequence = ++this.selectionSequence;
+    return this.withLifecycleLock(async () => {
+      const current = () => sequence === this.selectionSequence && this.currentStatus.running;
+      if (!current()) return false;
+      const groups = groupName === 'GLOBAL' ? ['GLOBAL'] : [groupName, 'GLOBAL'];
+      const previous = await Promise.all(groups.map(async group => {
+        const { now } = await this.apiClient.getProxyGroup(group);
+        if (!now) throw new Error('无法确认原出站，请稍后重试。');
+        return { group, name: now };
+      }));
+
+      const attempted: typeof previous = [];
+      let failure: unknown;
+      try {
+        for (const entry of previous) {
+          if (!current()) break;
+          if (entry.name === nodeName) continue;
+          // 超时也可能已写入核心，因此在请求发出前记录回退目标。
+          attempted.push(entry);
+          if (!await this.apiClient.selectProxy(entry.group, nodeName)) {
+            throw new Error('代理核心拒绝了出站切换。');
+          }
+        }
+        if (current()) return true;
+      } catch (error) {
+        failure = error;
+      }
+      const restored = await Promise.all(attempted.map(({ group, name }) =>
+        this.apiClient.selectProxy(group, name).catch(() => false)
+      ));
+      if (restored.includes(false)) throw new Error('切换失败，无法确认原出站已恢复，请检查代理核心。');
+      if (failure) throw failure;
+      return false;
+    });
   }
 
   /**
@@ -1754,9 +1824,18 @@ export class MihomoProcessManager {
     return this.apiClient;
   }
 
-  /**
-   * 获取当前生成的运行时 config.yaml 内容
-   */
+  // 清理客户端生成的含认证信息的运行配置，保留其他应用或用户文件。
+  private clearRuntimeConfig(): void {
+    if (!this.runtimeDir) return;
+    try {
+      if (fs.lstatSync(this.runtimeDir).isSymbolicLink()) return;
+    } catch { return; }
+    for (const name of ['config.yaml', 'config.test.yaml', 'config.pending.yaml']) {
+      try { fs.rmSync(path.join(this.runtimeDir, name), { force: true }); }
+      catch { console.warn('[MihomoProcess] 运行配置暂时无法清理'); }
+    }
+  }
+
   public getRuntimeConfig(): string {
     if (this.configPath && fs.existsSync(this.configPath)) {
       try {

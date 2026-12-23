@@ -6,20 +6,39 @@
 import fs from 'fs';
 import path from 'path';
 import type { ProfileItem, ProxyNode } from '../../shared/types';
+import { resolveSelectedNodeName } from '../../shared/constants';
 import { deduplicateNodes } from '../../services/node/dedup';
-import { evaluateAutoSelectCandidate, getScopedAutoCandidates } from '../../services/node/auto-select';
 import { StorageManager, storageManager } from '../storage/store';
 import { fetchSubscription, readSubscriptionSource, type FetchSubscriptionResult } from './fetcher';
 import { readIpList } from '../../services/importer/ip-port';
 import type { ImportProgress } from './ip-nodes';
 import { MihomoProcessManager, mihomoManager } from '../core/mihomo-process';
+import { redactLog } from '../core/log-buffer';
+
+// 身份或内容时间戳变化时视为用户文件。跳过链接、替换文件及无法确认身份的文件。
+function cacheStamp(file: string): string | undefined {
+  const stat = fs.lstatSync(file, { bigint: true });
+  if (!stat.isFile() || stat.nlink !== 1n || !stat.ino) return;
+  return [stat.dev, stat.ino, stat.birthtimeNs, stat.mtimeNs, stat.size].join(':');
+}
+
+type UpdateResult = { success: boolean; error?: string };
+type Candidate = Pick<ProfileItem, 'nodes' | 'nodeCount' | 'userInfo' | 'skippedEndpoints' | 'updatedAt' | 'lastUpdateAt'>;
 
 export class SubscriptionManager {
+  // 只缓存解析后的候选，不保存原始响应，也不让未确认的节点进入常用节点库。
+  private candidates = new Map<string, Candidate>();
+  private retryInFlight?: Promise<UpdateResult>;
   private timer: NodeJS.Timeout | null = null;
   private nextDueTimer: NodeJS.Timeout | null = null;
   private schedulerRunning = false;
   private isCheckingScheduled = false;
-  private inFlightUpdates = new Map<string, Promise<{ success: boolean; error?: string }>>();
+  private inFlightUpdates = new Map<string, {
+    revision: number;
+    controller: AbortController;
+    skipSync: boolean;
+    task: Promise<{ success: boolean; error?: string }>;
+  }>();
   private syncInFlightPromise: Promise<ProxyNode[]> | null = null;
   private syncPendingRerun = false;
   private onDataChangedCallback?: () => void;
@@ -222,7 +241,7 @@ export class SubscriptionManager {
       ...sub, id: 'preview', updatedAt: '', status: 'ok', nodeCount: 0,
     }, { ...this.fetchOptions(sub), signal });
     if (signal?.aborted) throw new Error('已停止读取订阅。');
-    if (!source.success || !source.rawText?.trim()) throw new Error(source.error || '订阅内容为空');
+    if (!source.success || !source.rawText?.trim()) throw new Error(redactLog(source.error || '订阅内容为空'));
     const list = readIpList(source.rawText);
     clearTimeout(this.preview?.expires);
     this.preview = {
@@ -237,32 +256,50 @@ export class SubscriptionManager {
     id: string,
     options?: { skipSync?: boolean; initialResult?: FetchSubscriptionResult }
   ): Promise<{ success: boolean; error?: string }> {
-    const existingTask = this.inFlightUpdates.get(id);
-    if (existingTask) {
-      const existingRes = await existingTask;
-      if (!options?.skipSync && existingRes.success) {
-        await this.reaggregateAndSyncCore();
+    const initialTarget = this.storage.getSubscriptions().find(s => s.id === id);
+    if (!initialTarget) {
+      return { success: false, error: `未找到 ID 为 ${id} 的订阅配置` };
+    }
+    const revision = initialTarget.sourceRevision ?? 0;
+    const existing = this.inFlightUpdates.get(id);
+    if (existing?.revision === revision && !existing.controller.signal.aborted) {
+      const existingRes = await existing.task;
+      if (existing.skipSync && !options?.skipSync && existingRes.success && !existing.controller.signal.aborted) {
+        return this.applyUpdates([id]);
       }
       return existingRes;
     }
 
     const skipSync = Boolean(options?.skipSync);
+    const controller = new AbortController();
 
     const task = (async () => {
-      const initialSubs = this.storage.getSubscriptions();
-      const initialTarget = initialSubs.find((s) => s.id === id);
-      if (!initialTarget) {
-        return { success: false, error: `未找到 ID 为 ${id} 的订阅配置` };
-      }
-
       const fetchSnapshot = { ...initialTarget };
+      this.candidates.delete(id);
       this.mutateSubscriptionInStorage(id, (sub) => ({
         ...sub,
         status: 'updating',
+        failureStage: undefined,
+        canRetryApply: undefined,
+        errorMessage: undefined,
       }));
       this.onDataChangedCallback?.();
 
-      const fetchResult = options?.initialResult ?? await this.fetcher(fetchSnapshot, this.fetchOptions(fetchSnapshot));
+      let fetchResult: FetchSubscriptionResult;
+      try {
+        fetchResult = options?.initialResult ?? await this.fetcher(fetchSnapshot, {
+          ...this.fetchOptions(fetchSnapshot), signal: controller.signal,
+        });
+      } catch (error) {
+        fetchResult = { success: false, nodes: [], error: error instanceof Error ? error.message : '订阅拉取失败' };
+      }
+
+      // 取消后仍可能收到响应。成功、失败和超时都必须在同步写回前核对来源，覆盖 A → B → A。
+      const current = this.storage.getSubscriptions().find(s => s.id === id);
+      if (!current) return { success: false, error: '订阅在更新期间已被删除' };
+      if (controller.signal.aborted || (current.sourceRevision ?? 0) !== revision || current.url !== fetchSnapshot.url) {
+        return { success: false, error: '订阅地址已变更，已忽略旧请求' };
+      }
       const now = Date.now();
       const dateObj = new Date(now);
       const pad = (n: number) => String(n).padStart(2, '0');
@@ -270,73 +307,64 @@ export class SubscriptionManager {
 
       // 重新读取最新订阅列表并只替换目标订阅，防止并发更新时互相覆写 (Lost Update)
       if (fetchResult.success && fetchResult.nodes.length > 0) {
-        const saved = this.mutateSubscriptionInStorage(id, (sub) => ({
-          ...sub,
-          lastCheckAt: now,
-          status: 'ok',
+        this.candidates.set(id, {
           nodeCount: fetchResult.nodes.length,
           skippedEndpoints: fetchResult.skippedEndpoints,
           lastUpdateAt: now,
           updatedAt: localTimeStr,
-          errorMessage: undefined,
           userInfo: fetchResult.userInfo,
           nodes: fetchResult.nodes,
-        }));
-        if (!saved) {
-          return { success: false, error: '订阅在更新期间已被删除' };
-        }
-
-        if (!skipSync) {
-          await this.reaggregateAndSyncCore();
-        }
-        this.onDataChangedCallback?.();
-        return { success: true };
+        });
+        return skipSync ? { success: true } : this.applyUpdates([id]);
       } else {
+        const message = redactLog(fetchResult.error || '没有可用的节点，保留上次的订阅结果');
         const saved = this.mutateSubscriptionInStorage(id, (sub) => ({
           ...sub,
           lastCheckAt: now,
           status: 'error',
-          errorMessage: fetchResult.error || '没有可用的节点，保留上次的订阅结果',
+          failureStage: fetchResult.failureStage ?? 'fetch',
+          errorMessage: message,
         }));
         if (!saved) {
           return { success: false, error: '订阅在更新期间已被删除' };
         }
         this.onDataChangedCallback?.();
-        return { success: false, error: fetchResult.error || '没有可用的节点，保留上次的订阅结果' };
+        return { success: false, error: message };
       }
     })();
 
-    this.inFlightUpdates.set(id, task);
+    this.inFlightUpdates.set(id, { revision, controller, skipSync, task });
     try {
       return await task;
     } finally {
-      this.inFlightUpdates.delete(id);
+      if (this.inFlightUpdates.get(id)?.task === task) this.inFlightUpdates.delete(id);
     }
   }
 
   /**
    * 批量更新所有启用的订阅源（受控 3 并发拉取，全部完成后统一执行 1 次聚合与热重载）
    */
-  public async updateAllSubscriptions(): Promise<void> {
+  public async updateAllSubscriptions(): Promise<UpdateResult> {
     const targetIds = this.storage
       .getSubscriptions()
       .filter((s) => s.enabled !== false)
       .map((s) => s.id);
-    if (targetIds.length === 0) return;
+    if (targetIds.length === 0) return { success: true };
 
     const CONCURRENCY = 3;
     let cursor = 0;
-    let succeededCount = 0;
+    const ready: string[] = [];
+    let failure: string | undefined;
     const workerCount = Math.min(CONCURRENCY, targetIds.length);
     const workers = Array.from({ length: workerCount }, async () => {
       while (cursor < targetIds.length) {
         const subId = targetIds[cursor++];
         try {
           const res = await this.updateSubscription(subId, { skipSync: true });
-          if (res.success) {
-            succeededCount++;
-          }
+          if (res.success) ready.push(subId);
+          else failure = res.error || '部分订阅更新失败';
         } catch (err: any) {
+          failure = err?.message || '部分订阅更新异常';
           console.warn(`[SubscriptionManager] 批量更新订阅 ${subId} 异常:`, err?.message || err);
         }
       }
@@ -344,10 +372,9 @@ export class SubscriptionManager {
 
     await Promise.all(workers);
 
-    if (succeededCount > 0) {
-      await this.reaggregateAndSyncCore();
-      this.onDataChangedCallback?.();
-    }
+    const result = ready.length ? await this.applyUpdates(ready) : { success: true };
+    if (!result.success) return result;
+    return failure ? { success: false, error: failure } : result;
   }
 
   /**
@@ -358,7 +385,6 @@ export class SubscriptionManager {
     progress?: ImportProgress
   ): Promise<ProfileItem> {
     const id = `sub-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    let localFilePath = subData.filePath;
     const key = JSON.stringify([subData.type, subData.url, subData.filePath]);
     const preparedSource = this.preview?.key === key ? this.preview.source : undefined;
     if (preparedSource) {
@@ -371,25 +397,19 @@ export class SubscriptionManager {
         ...subData, id, nodeCount: 0, updatedAt: '', status: 'updating',
       }, { ...this.fetchOptions(subData), ...progress, preparedSource });
       if (progress?.signal?.aborted) throw new Error('已停止识别，未添加订阅。');
-      if (!initialResult.success) throw new Error(initialResult.error || '未解析到有效节点');
-    }
-
-    // 若为内联原始节点文本/Base64/YAML，持久化存储为本地配置文件，保证重启与刷新时一致重载
-    if (subData.rawContent && !localFilePath && this.storage.getBaseDir()) {
-      try {
-        const profilesDir = path.join(this.storage.getBaseDir(), 'profiles');
-        fs.mkdirSync(profilesDir, { recursive: true });
-        localFilePath = path.join(profilesDir, `${id}.txt`);
-        fs.writeFileSync(localFilePath, subData.rawContent, 'utf8');
-      } catch (err: any) {
-        console.warn('[SubscriptionManager] 写入本地订阅文件警告:', err.message);
-      }
+      if (!initialResult.success) throw new Error(redactLog(initialResult.error || '未解析到有效节点'));
     }
 
     const newSub: ProfileItem = {
       ...subData,
       id,
-      filePath: localFilePath,
+      sourceRevision: 0,
+      failureStage: undefined,
+      lastAppliedAt: undefined,
+      canRetryApply: undefined,
+      // 粘贴内容只在受保护的订阅库中保留一份供刷新，不再生成 profiles/*.txt。
+      rawContent: subData.type === 'local' && !subData.filePath ? subData.rawContent : undefined,
+      managedCache: undefined,
       nodeCount: 0,
       updatedAt: '从未更新',
       status: 'updating',
@@ -439,9 +459,24 @@ export class SubscriptionManager {
       }
     }
 
+    const sourceChanged = nextSub.url !== current.url;
+    if (sourceChanged) {
+      nextSub.sourceRevision = (current.sourceRevision ?? 0) + 1;
+      nextSub.status = 'pending';
+      nextSub.failureStage = undefined;
+      nextSub.canRetryApply = undefined;
+      nextSub.userInfo = undefined;
+      nextSub.errorMessage = undefined;
+      nextSub.lastCheckAt = undefined;
+      nextSub.skippedEndpoints = undefined;
+    }
     const updatedList = [...subs];
     updatedList[idx] = nextSub;
     this.storage.saveSubscriptions(updatedList);
+    if (sourceChanged) {
+      this.candidates.delete(payload.id);
+      this.inFlightUpdates.get(payload.id)?.controller.abort();
+    }
     this.onDataChangedCallback?.();
 
     if (current.type === 'remote' && payload.autoUpdateInterval !== undefined) {
@@ -451,33 +486,74 @@ export class SubscriptionManager {
     return nextSub;
   }
 
-  /**
-   * 删除订阅及该订阅名下的所有节点与本地关联物理文件
-   */
+  // 只迁移可证明归属且有相同内联副本的独占旧缓存。数据库及镜像已加密后才执行。
+  public migrateManagedCaches(): void {
+    const subs = this.storage.getSubscriptions();
+    let changed = false;
+    const next = subs.map(sub => {
+      if (sub.type !== 'local' || !sub.managedCache || !sub.filePath || !sub.rawContent) return sub;
+      try {
+        if (fs.existsSync(sub.filePath)) {
+          const file = this.releaseCache(sub, subs.filter(other => other !== sub));
+          if (!file || fs.readFileSync(file, 'utf8') !== sub.rawContent ||
+              cacheStamp(file) !== sub.managedCache.stamp) return sub;
+          fs.unlinkSync(file);
+        }
+        changed = true;
+        return { ...sub, filePath: undefined, managedCache: undefined };
+      } catch {
+        console.warn('[SubscriptionManager] 旧缓存无法安全迁移，已保留原文件');
+        return sub;
+      }
+    });
+    if (changed) this.storage.saveSubscriptions(next);
+  }
+
+  private releaseCache(target: ProfileItem, remaining: ProfileItem[]): string | undefined {
+    const cache = target.managedCache;
+    const base = this.storage.getBaseDir();
+    if (!cache?.stamp || !base || !target.filePath || !/^sub-\d+-[a-z0-9]+\.txt$/.test(cache.fileName)) return;
+    const dir = path.resolve(base, 'profiles');
+    const file = path.join(dir, cache.fileName);
+    if (path.relative(file, target.filePath) || fs.lstatSync(dir).isSymbolicLink() ||
+        cacheStamp(file) !== cache.stamp) return;
+
+    const real = fs.realpathSync(file);
+    for (let i = 0; i < remaining.length; i++) {
+      const sub = remaining[i];
+      if (!sub.filePath) continue;
+      const ref = path.resolve(sub.filePath.trim());
+      if (!path.relative(file, ref)) {
+        // 原创建者先移除时，将缓存归属交给下一个引用者，停用的订阅也算引用。
+        remaining[i] = { ...sub, managedCache: cache };
+        return;
+      }
+      if (fs.existsSync(ref) && !path.relative(real, fs.realpathSync(ref))) return;
+    }
+    return file;
+  }
+
   public async deleteSubscription(id: string): Promise<void> {
     const subs = this.storage.getSubscriptions();
-    const target = subs.find((s) => s.id === id);
-
-    // 物理安全删除本地关联的配置文件或节点快照（严格限制仅限 NexLink 内部下载的 profiles 缓存文件，绝不触碰用户原文件）
-    if (target?.filePath && fs.existsSync(target.filePath)) {
+    const target = subs.find(s => s.id === id);
+    const remaining = subs.filter(s => s.id !== id);
+    let cacheFile: string | undefined;
+    try {
+      if (target) cacheFile = this.releaseCache(target, remaining);
+    } catch {
+      console.warn('[SubscriptionManager] 无法确认缓存归属，已保留文件');
+    }
+    // 先提交订阅变更。落盘失败时原订阅仍能读取文件。
+    this.storage.saveSubscriptions(remaining);
+    this.candidates.delete(id);
+    this.inFlightUpdates.get(id)?.controller.abort();
+    if (cacheFile) {
       try {
-        const profilesDir = path.resolve(this.storage.getBaseDir(), 'profiles');
-        const resolved = path.resolve(target.filePath);
-        const rel = path.relative(profilesDir, resolved);
-        const isSafeInside = rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
-        if (isSafeInside) {
-          fs.unlinkSync(target.filePath);
-          console.log(`[SubscriptionManager] 已物理清理内部订阅缓存文件: ${target.filePath}`);
-        } else {
-          console.log(`[SubscriptionManager] 订阅文件为用户外部自选文件，保留原文件不予删除: ${target.filePath}`);
-        }
-      } catch (err: any) {
-        console.warn('[SubscriptionManager] 清理内部订阅缓存文件提示:', err.message);
+        if (cacheStamp(cacheFile) === target?.managedCache?.stamp) fs.unlinkSync(cacheFile);
+      } catch {
+        console.warn('[SubscriptionManager] 清理订阅缓存失败，已保留文件');
       }
     }
-
-    const remaining = subs.filter((s) => s.id !== id);
-    this.storage.saveSubscriptions(remaining);
 
     await this.reaggregateAndSyncCore();
     this.rescheduleScheduler(false);
@@ -495,6 +571,44 @@ export class SubscriptionManager {
     await this.reaggregateAndSyncCore();
     this.rescheduleScheduler(false);
     this.onDataChangedCallback?.();
+  }
+
+  public retryApply(): Promise<UpdateResult> {
+    if (this.retryInFlight) return this.retryInFlight;
+    const ids = this.storage.getSubscriptions()
+      .filter(s => s.enabled !== false && s.canRetryApply && this.candidates.has(s.id))
+      .map(s => s.id);
+    if (!ids.length) return Promise.resolve({ success: false, error: '没有可重试的更新，请重新刷新订阅。' });
+    if (!this.mihomo.getStatus().running) {
+      return Promise.resolve({ success: false, error: '请先启动代理核心，再重试应用。' });
+    }
+    this.retryInFlight = this.applyUpdates(ids, true).finally(() => { this.retryInFlight = undefined; });
+    return this.retryInFlight;
+  }
+
+  private async applyUpdates(ids: string[], retry = false): Promise<UpdateResult> {
+    const targets = new Set(ids);
+    const subs = this.storage.getSubscriptions();
+    // 单条与批量刷新可能共享同一次下载。失败的候选只能由显式重试重新提交。
+    const ready = subs.filter(s => targets.has(s.id) && this.candidates.has(s.id) &&
+      (retry ? s.canRetryApply : s.status === 'updating'));
+    if (ready.length) {
+      const selected = new Set(ready);
+      this.storage.saveSubscriptions(subs.map(s => selected.has(s) ? {
+        ...s, lastCheckAt: Date.now(), status: 'applying', errorMessage: undefined,
+        failureStage: undefined, canRetryApply: undefined,
+      } : s));
+      this.onDataChangedCallback?.();
+      await this.reaggregateAndSyncCore();
+    } else if (this.syncInFlightPromise) {
+      await this.syncInFlightPromise;
+    }
+    const latest = this.storage.getSubscriptions().filter(s => targets.has(s.id));
+    const failed = latest.find(s => s.status !== 'ok');
+    if (failed || latest.length !== targets.size) {
+      return { success: false, error: failed?.errorMessage || '订阅已变更，本次更新未应用' };
+    }
+    return { success: true };
   }
 
   /**
@@ -524,14 +638,18 @@ export class SubscriptionManager {
 
   private async performReaggregateAndSyncOnce(): Promise<ProxyNode[]> {
     const subs = this.storage.getSubscriptions();
+    const applying = new Map<string, Candidate>();
+    for (const sub of subs) {
+      const candidate = this.candidates.get(sub.id);
+      if (sub.status === 'applying' && candidate) applying.set(sub.id, candidate);
+    }
     const enabledSubs = subs.filter((s) => s.enabled !== false);
 
     // 收集所有启用订阅的原始节点
     const subNodes: ProxyNode[] = [];
     for (const sub of enabledSubs) {
-      if (Array.isArray(sub.nodes)) {
-        subNodes.push(...sub.nodes);
-      }
+      const nodes = applying.get(sub.id)?.nodes ?? sub.nodes;
+      if (Array.isArray(nodes)) subNodes.push(...nodes);
     }
 
     // 加上手动独立导入的节点 (无 subscriptionId)
@@ -547,105 +665,73 @@ export class SubscriptionManager {
       return { ...node, delay: old.delay, delayMethod: old.delayMethod,
         downloadSpeed: old.downloadSpeed, isAlive: old.isAlive };
     });
-    await this.storage.saveNodesAsync(aggregated);
-
-    // 检查当前选中的节点或出站模式是否依然有效
-    const currentState = this.storage.getState();
-    const currentSettings = this.storage.getSettings();
-    const isAutoMode =
-      currentState.outboundMode === 'auto' || currentState.selectedNodeName === '⚡ 自动选择';
-    const isChainMode =
-      !isAutoMode &&
-      Boolean(currentState.selectedNodeName) &&
-      Array.isArray(currentSettings.proxyChains) &&
-      currentSettings.proxyChains.some(
-        (c) => c.enabled !== false && c.name === currentState.selectedNodeName
-      );
-    const existingActiveNode = aggregated.find((n) => n.id === currentState.activeNodeId);
-
-    let nextActiveNodeId = currentState.activeNodeId;
-    let nextActiveNodeName = '';
-
-    if (isAutoMode) {
-      const scopeSubId = currentState.autoScopeSubId || 'all';
-      const scopedCandidates = getScopedAutoCandidates(aggregated, subs, scopeSubId);
-      const oldActiveNode = existingNodes.find((old) => old.id === currentState.activeNodeId);
-      const matchedInScope =
-        (existingActiveNode && scopedCandidates.some((n) => n.id === existingActiveNode.id)
-          ? existingActiveNode
-          : undefined) ||
-        (oldActiveNode
-          ? scopedCandidates.find(
-              (n) => n.name === oldActiveNode.name && n.type === oldActiveNode.type
-            )
-          : undefined);
-
-      if (matchedInScope) {
-        nextActiveNodeId = matchedInScope.id;
-        nextActiveNodeName = matchedInScope.name;
-      } else {
-        const decision = evaluateAutoSelectCandidate({ candidates: scopedCandidates });
-        const picked = decision.targetNode || scopedCandidates[0] || aggregated[0];
-        nextActiveNodeId = picked?.id || '';
-        nextActiveNodeName = picked?.name || '';
-      }
-
-      if (
-        nextActiveNodeId !== currentState.activeNodeId ||
-        nextActiveNodeName !== currentState.selectedNodeName ||
-        currentState.outboundMode !== 'auto'
-      ) {
-        this.storage.saveState({
-          outboundMode: 'auto',
-          autoScopeSubId: scopeSubId,
-          activeNodeId: nextActiveNodeId,
-          selectedNodeName: nextActiveNodeName,
-        });
-      }
-    } else if (isChainMode) {
-      // 处于链式代理模式时，保留用户当前出站策略，不覆写回首个单节点
-      nextActiveNodeName = currentState.selectedNodeName || '';
-    } else if (!existingActiveNode) {
-      // 容错匹配：若旧节点 ID 发生变动，优先尝试按节点名称与类型匹配同一节点
-      const oldActiveNode = existingNodes.find((old) => old.id === currentState.activeNodeId);
-      const matchedByName = oldActiveNode
-        ? aggregated.find((n) => n.name === oldActiveNode.name && n.type === oldActiveNode.type)
-        : null;
-
-      if (matchedByName) {
-        nextActiveNodeId = matchedByName.id;
-        nextActiveNodeName = matchedByName.name;
-        console.log(`[SubscriptionManager] 节点 ID 刷新，成功根据名称恢复选中节点: ${nextActiveNodeName}`);
-        this.storage.saveState({ activeNodeId: nextActiveNodeId, selectedNodeName: nextActiveNodeName });
-      } else if (aggregated.length > 0) {
-        nextActiveNodeId = aggregated[0].id;
-        nextActiveNodeName = aggregated[0].name;
-        console.log(`[SubscriptionManager] 当前激活节点已失效，安全兜底切换至: ${nextActiveNodeName}`);
-        this.storage.saveState({ activeNodeId: nextActiveNodeId, selectedNodeName: nextActiveNodeName });
-      } else {
-        nextActiveNodeId = '';
-        nextActiveNodeName = '';
-        this.storage.saveState({ activeNodeId: '', selectedNodeName: '' });
-      }
+    // 先在候选节点上计算出站。内核确认之前，节点库、订阅快照和已选节点都保持原样。
+    const state = this.storage.getState();
+    const settings = this.storage.getSettings();
+    const oldActive = existingNodes.find(n => n.id === state.activeNodeId);
+    const nextState = this.storage.normalizeAutoSelection(state, oldActive, aggregated);
+    let selectedNodeName: string | undefined;
+    let selection: { activeNodeId: string; selectedNodeName: string } | undefined;
+    if (nextState.outboundMode === 'chain' || nextState.outboundMode === 'auto') {
+      selectedNodeName = resolveSelectedNodeName(aggregated, nextState, settings.proxyChains);
     } else {
-      nextActiveNodeName = existingActiveNode.name;
-    }
-
-    // 先通知渲染进程刷新订阅与节点列表，再串行等待核心平滑热重载完成，保证后发变更有序合并
-    this.onDataChangedCallback?.();
-
-    if (this.mihomo.getStatus().running) {
-      console.log('[SubscriptionManager] 节点集或订阅发生变动，串行平滑热更新 Mihomo 核心出站节点池...');
-      try {
-        await this.mihomo.hotReloadOrRestart({
-          nodes: aggregated,
-          settings: this.storage.getSettings(),
-          selectedNodeName: nextActiveNodeName,
-        });
-      } catch (err: any) {
-        console.warn('[SubscriptionManager] 平滑热重载运行核心出站节点警告:', err?.message || err);
+      const active = aggregated.find(n => n.id === state.activeNodeId)
+        ?? (oldActive && aggregated.find(n => n.name === oldActive.name && n.type === oldActive.type))
+        ?? aggregated[0];
+      selectedNodeName = active?.name || '';
+      if (active?.id !== state.activeNodeId || selectedNodeName !== state.selectedNodeName) {
+        selection = { activeNodeId: active?.id || '', selectedNodeName };
       }
     }
+
+    const running = this.mihomo.getStatus().running;
+    let error: string | undefined;
+    if (running) {
+      try {
+        const result = await this.mihomo.hotReloadOrRestart({
+          nodes: aggregated, settings, selectedNodeName, preserveRunning: applying.size > 0,
+        });
+        if (!result.success) error = result.error || '内核拒绝了新配置';
+      } catch (err) {
+        error = err instanceof Error && err.message ? err.message : '内核热重载异常';
+      }
+    }
+
+    if (error) error = redactLog(error);
+    // 等待内核期间可能发生编辑、移除或新一轮刷新。旧版本不再提交，必要时重新同步。
+    if ([...applying].some(([id, candidate]) => this.candidates.get(id) !== candidate)) {
+      this.syncPendingRerun = true;
+      return existingNodes;
+    }
+    if (applying.size) {
+      const confirmedAt = Date.now();
+      this.storage.saveSubscriptions(this.storage.getSubscriptions().map(sub => {
+        const candidate = applying.get(sub.id);
+        if (!candidate) return sub;
+        if (error) return {
+          ...sub, status: 'error', failureStage: 'apply', canRetryApply: true,
+          errorMessage: '已下载，应用失败：' + error,
+        };
+        return {
+          ...sub, ...candidate, status: 'ok', failureStage: undefined, errorMessage: undefined,
+          canRetryApply: undefined, lastAppliedAt: running && sub.enabled !== false ? confirmedAt : undefined,
+        };
+      }));
+      if (!error) for (const id of applying.keys()) this.candidates.delete(id);
+    }
+    if (error && applying.size) {
+      this.onDataChangedCallback?.();
+      return existingNodes;
+    }
+    if (error) console.warn('[SubscriptionManager] 订阅列表变动后内核同步失败:', error);
+
+    const saved = this.storage.saveNodesAsync(aggregated);
+    if (this.storage.getState() === state) {
+      if (nextState !== state) this.storage.syncAutoSelection(oldActive);
+      else if (selection) this.storage.saveState(selection);
+    }
+    await saved;
+    this.onDataChangedCallback?.();
 
     return aggregated;
   }

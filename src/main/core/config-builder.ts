@@ -6,6 +6,9 @@
 import YAML from 'yaml';
 import type { AppSettings, ProxyNode } from '../../shared/types';
 import {
+  formatChainOutboundName,
+  PAUSED_AUTO,
+  PAUSED_CHAIN,
   PROXY_GROUP_AUTO,
   PROXY_GROUP_CHAIN,
   PROXY_GROUP_FALLBACK,
@@ -35,7 +38,7 @@ export function buildMihomoConfig(options: BuildConfigOptions): string {
   // 将所有有效节点转换为 Mihomo 原生 Proxy 字典，并强制全局名称去重防止 Mihomo 启动报错
   const rawProxies: Record<string, any>[] = [];
   const nodeNames: string[] = [];
-  const nodeMap = new Map<string, string>(); // nodeId -> uniqueNodeName
+  const nodeMap = new Map<string, Record<string, any>>();
   const usedNames = new Set<string>(RESERVED_PROXY_GROUP_NAMES);
 
   for (const node of nodes) {
@@ -55,7 +58,7 @@ export function buildMihomoConfig(options: BuildConfigOptions): string {
       mihomoProxy.name = uniqueName;
       rawProxies.push(mihomoProxy);
       nodeNames.push(uniqueName);
-      nodeMap.set(node.id, uniqueName);
+      nodeMap.set(node.id, mihomoProxy);
     } catch (err: any) {
       console.warn(`[ConfigBuilder] 节点 ${node.name} 转换失败:`, err.message);
     }
@@ -64,51 +67,46 @@ export function buildMihomoConfig(options: BuildConfigOptions): string {
   // 必须至少保留一个出站（若无节点，使用 DIRECT 兜底）
   const fallbackList = nodeNames.length > 0 ? nodeNames : ['DIRECT'];
 
-  // 构建链式代理 (Proxy Chaining / Relay) 策略组
-  const relayGroups: Record<string, any>[] = [];
+  // Mihomo 已移除 relay。每一跳使用前一跳拨号，复制后续节点以保留原节点的独立出站。
   const validChainNames: string[] = [];
-
-  if (Array.isArray(settings.proxyChains)) {
-    for (const chain of settings.proxyChains) {
-      if (chain.enabled === false) continue;
-      if (!Array.isArray(chain.nodeIds) || chain.nodeIds.length < 2) continue;
-
-      // 解析节点序列中的实际节点名称
-      const chainNodeNames: string[] = [];
-      let allNodesExist = true;
-
-      for (const nid of chain.nodeIds) {
-        const foundName = nodeMap.get(nid);
-        if (foundName) {
-          chainNodeNames.push(foundName);
-        } else {
-          allNodesExist = false;
-          break;
-        }
-      }
-
-      if (allNodesExist && chainNodeNames.length >= 2) {
-        const chainGroupName = chain.name.startsWith('🔗') ? chain.name : `🔗 ${chain.name}`;
-        relayGroups.push({
-          name: chainGroupName,
-          type: 'relay',
-          proxies: chainNodeNames,
-        });
-        validChainNames.push(chainGroupName);
-      }
+  const chains = Array.isArray(settings.proxyChains) ? settings.proxyChains.filter(c => c.enabled !== false) : [];
+  for (const chain of chains) {
+    const name = formatChainOutboundName(chain.name);
+    if (usedNames.has(name)) throw new Error(`代理链名称冲突，请修改名称：${name}`);
+    usedNames.add(name);
+  }
+  for (const chain of chains) {
+    const name = formatChainOutboundName(chain.name);
+    const hops = Array.isArray(chain.nodeIds) ? chain.nodeIds.map(id => nodeMap.get(id)) : [];
+    if (hops.length < 2 || hops.some(hop => !hop)) {
+      if (selectedNodeName === name) throw new Error(`代理链节点不可用：${name}`);
+      continue;
     }
+    let previous = hops[0]!.name;
+    for (let i = 1; i < hops.length; i++) {
+      let hopName = name;
+      if (i < hops.length - 1) {
+        hopName = `${name} · 第 ${i + 1} 跳`;
+        while (usedNames.has(hopName)) hopName += '_';
+        usedNames.add(hopName);
+      }
+      rawProxies.push({ ...hops[i], name: hopName, 'dialer-proxy': previous });
+      previous = hopName;
+    }
+    validChainNames.push(name);
   }
 
   // 可选出站代理总池 (包含普通节点与启用的链式代理)
   const allSelectableProxies = [...validChainNames, ...fallbackList];
+  const paused = selectedNodeName === PAUSED_CHAIN || selectedNodeName === PAUSED_AUTO;
+  if (paused) allSelectableProxies.unshift(selectedNodeName);
 
   // 默认节点选择（若指定了选中节点则置于策略组列表首位，严格遵循 Mihomo 标准 YAML 规范）
-  const defaultSelected =
-    selectedNodeName && (nodeNames.includes(selectedNodeName) || validChainNames.includes(selectedNodeName))
-      ? selectedNodeName
-      : allSelectableProxies[0];
+  const defaultSelected = selectedNodeName && allSelectableProxies.includes(selectedNodeName)
+    ? selectedNodeName
+    : allSelectableProxies[0];
   const orderedSelectableProxies =
-    defaultSelected && allSelectableProxies.includes(defaultSelected)
+    defaultSelected
       ? [defaultSelected, ...allSelectableProxies.filter((p) => p !== defaultSelected)]
       : allSelectableProxies;
 
@@ -135,15 +133,16 @@ export function buildMihomoConfig(options: BuildConfigOptions): string {
     },
   ];
 
-  // 若存在有效的链式代理，额外提供一个聚合选择组并追加各 relay 组
+  // 缺跳或优选范围为空时，节点选择和 GLOBAL 都明确指向拒绝出站。
+  if (paused) {
+    proxyGroups.push({ name: selectedNodeName, type: 'select', proxies: ['REJECT'] });
+  }
   if (validChainNames.length > 0) {
     proxyGroups.push({
       name: PROXY_GROUP_CHAIN,
       type: 'select',
       proxies: [...validChainNames],
     });
-    // 注入 relay 具体中继链路组
-    proxyGroups.push(...relayGroups);
   }
 
   const mixedPort = settings.mixedPort || 7890;

@@ -16,6 +16,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
+import { formatChainOutboundName } from '../../../shared/constants';
 import type { AppSettings } from '../../../shared/types';
 import { parseRuleFileContent } from '@services/parser/rule-parser';
 import { useProxyStore } from '../../store/useProxyStore';
@@ -345,9 +346,14 @@ export const ProfilesPage: React.FC = () => {
     void applyDnsChange({ ...prev, fallbacks: updated }, prev);
   };
 
-  const handleCopyYaml = () => {
+  const handleCopyYaml = async () => {
     if (!runtimeYaml) return;
-    navigator.clipboard.writeText(runtimeYaml);
+    if (!await confirmDialog({
+      title: '复制运行时配置',
+      message: '完整配置可能包含节点凭据和控制接口密钥。剪贴板历史和其他应用可能读取这些内容，请勿公开分享。',
+      confirmText: '继续复制',
+    })) return;
+    await navigator.clipboard.writeText(runtimeYaml);
     setCopied(true);
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     copyTimerRef.current = setTimeout(() => {
@@ -505,7 +511,7 @@ export const ProfilesPage: React.FC = () => {
                   {chains
                     .filter((c) => c.enabled !== false)
                     .map((c) => {
-                      const chainName = c.name.startsWith('🔗') ? c.name : `🔗 ${c.name}`;
+                      const chainName = formatChainOutboundName(c.name);
                       return (
                         <option key={c.id} value={chainName}>
                           {chainName}

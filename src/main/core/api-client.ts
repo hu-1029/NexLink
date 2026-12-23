@@ -132,7 +132,8 @@ export class MihomoApiClient {
    */
   async getProxyGroup(groupName: string): Promise<MihomoProxyItem> {
     const res = await this.fetchWithTimeout(
-      `${this.baseUrl}/proxies/${encodeURIComponent(groupName)}`
+      `${this.baseUrl}/proxies/${encodeURIComponent(groupName)}`,
+      { signal: AbortSignal.timeout(4000) } // 同时限制响应体读取时间
     );
     if (!res.ok) {
       throw new Error(`获取策略组 ${groupName} 失败: HTTP ${res.status}`);

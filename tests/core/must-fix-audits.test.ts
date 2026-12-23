@@ -281,8 +281,8 @@ describe('7项核心硬伤缺陷修复专项测试 (Must-Fix Audit Verification)
     assert.strictEqual(fs.existsSync(externalFile), true);
 
     await manager.deleteSubscription('sub-internal');
-    // 内部 profiles 缓存文件安全删除
-    assert.strictEqual(fs.existsSync(internalProfile), false);
+    // 旧记录无法证明文件归属，保留原文件
+    assert.strictEqual(fs.existsSync(internalProfile), true);
 
     // 清理测试目录
     fs.rmSync(baseDir, { recursive: true, force: true });
