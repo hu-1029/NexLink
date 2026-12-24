@@ -48,7 +48,9 @@ export const IPC_CHANNELS = {
   // 订阅管理联动
   SUB_UPDATE: 'nexlink:sub:update',
   SUB_UPDATE_ALL: 'nexlink:sub:update-all',
+  SUB_REFRESH_PROGRESS: 'nexlink:sub:refresh-progress',
   SUB_RETRY_APPLY: 'nexlink:sub:retry-apply',
+  SUB_IP_REVIEW: 'nexlink:sub:ip-review',
   SUB_ADD: 'nexlink:sub:add',
   SUB_EDIT: 'nexlink:sub:edit',
   SUB_GET_SOURCE: 'nexlink:sub:get-source',
@@ -56,7 +58,10 @@ export const IPC_CHANNELS = {
   SUB_TOGGLE: 'nexlink:sub:toggle',
   SUB_PREVIEW_PARSE: 'nexlink:sub:preview-parse',
   SUB_PREVIEW_SOURCE: 'nexlink:sub:preview-source',
+  SUB_PREVIEW_IP_OPTIONS: 'nexlink:sub:preview-ip-options',
   SUB_CANCEL_IMPORT: 'nexlink:sub:cancel-import',
+  SUB_PAUSE_IMPORT: 'nexlink:sub:pause-import',
+  SUB_CANCEL_REFRESH: 'nexlink:sub:cancel-refresh',
   SUB_IMPORT_PROGRESS: 'nexlink:sub:import-progress',
 
   // 持久化数据通信

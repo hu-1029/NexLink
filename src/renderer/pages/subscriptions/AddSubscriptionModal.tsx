@@ -4,8 +4,12 @@ import { Button } from '../../components/common/Button';
 import { Modal } from '../../components/common/Modal';
 import { useProfileStore } from '../../store/useProfileStore';
 import { useProxyStore } from '../../store/useProxyStore';
-import type { IpImport, IpListSummary, IpProtocol, ProfileItem } from '../../../shared/types';
-import { inputKind, readIpList, validateIpImport, type ImportFormat } from '../../../services/importer/ip-port';
+import { IP_DETECTION_LIMIT_MS } from '../../../shared/constants';
+import type { IpImport, IpListSummary, IpProtocol, IpSourcePreview, ProfileItem } from '../../../shared/types';
+import {
+  inputKind, IP_PREVIEW_EXPIRED, readIpList, readIpListAsync, summarizeIpList, validateIpImport,
+  type ImportFormat, type ParsedIpList,
+} from '../../../services/importer/ip-port';
 
 const field = 'w-full min-w-0 rounded-xl border border-slate-200/70 dark:border-white/10 bg-white dark:bg-[#181c26] text-slate-900 dark:text-slate-100 px-3 py-2.5 outline-none focus:ring-2 focus:ring-blue-500/30';
 const label = 'block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5';
@@ -21,6 +25,49 @@ type Props = {
   onClose: () => void;
 };
 
+type DetectionProgress = { done: number; total: number; started: number; paused: boolean };
+
+function DetectionStatus({ progress }: { progress: DetectionProgress }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 500);
+    return () => clearInterval(timer);
+  }, []);
+  const { done, total, started, paused } = progress;
+  const elapsed = Math.max(0, Math.floor((now - started) / 1000));
+  const remaining = Math.max(0, IP_DETECTION_LIMIT_MS / 1000 - elapsed);
+  const estimate = done && elapsed ? Math.ceil(elapsed * (total - done) / done) : undefined;
+  const hint = paused ? '已暂停分配新地址，上限仍计时'
+    : estimate === undefined ? '正在估算剩余时间'
+    : estimate > remaining ? '按当前速度可能超时' : `预计还需 ${estimate} 秒`;
+  return (
+    <div className="space-y-1 text-slate-600 dark:text-slate-300">
+      <div className="flex justify-between tabular-nums">
+        <span>已处理 {done} / {total}</span>
+        <span>已用 {elapsed} 秒 · 距上限 {remaining} 秒</span>
+      </div>
+      <progress className="w-full h-1.5 accent-blue-600" value={done} max={total} />
+      <p>{hint}</p>
+    </div>
+  );
+}
+
+function useIpList(text: string) {
+  const largeText = text.length >= 256 * 1024 ? text : '';
+  const [completed, setCompleted] = useState<{ text: string; list: ParsedIpList }>();
+  const smallList = useMemo(() => text && !largeText ? readIpList(text) : null, [text, largeText]);
+  useEffect(() => {
+    setCompleted(undefined);
+    if (!largeText) return;
+    const controller = new AbortController();
+    void readIpListAsync(largeText, controller.signal).then(list => {
+      if (list && !controller.signal.aborted) setCompleted({ text: largeText, list });
+    });
+    return () => controller.abort();
+  }, [largeText]);
+  return completed?.text === largeText ? completed.list : smallList;
+}
+
 export function AddSubscriptionModal({ onClose, intervals }: Props) {
   const nodes = useProxyStore(state => state.nodes);
   const addSubscription = useProfileStore(state => state.addSubscription);
@@ -35,31 +82,58 @@ export function AddSubscriptionModal({ onClose, intervals }: Props) {
   const [password, setPassword] = useState('');
   const [templateId, setTemplate] = useState(() => localStorage.getItem('ipImport.template') || '');
   const [useListPort, setUseListPort] = useState(true);
-  const [remoteList, setRemoteList] = useState<IpListSummary | null>(null);
+  const [sourcePreview, setSourcePreview] = useState<IpSourcePreview | null>(null);
+  const [recount, setRecount] = useState<{ previewId: string; options: IpImport; summary: IpListSummary }>();
   const [regular, setRegular] = useState<{ count: number; protocols: string[]; firstNodeName?: string }>();
   const [busy, setBusy] = useState('');
-  const [progress, setProgress] = useState('');
+  const [progress, setProgress] = useState<DetectionProgress>();
   const [error, setError] = useState('');
 
-  const text = source.trim();
-  const kind = inputKind(text, format);
-  const list = useMemo(() => text && kind === 'text' && format !== 'standard' ? readIpList(text) : null,
-    [text, kind, format]);
-  const showIp = format === 'ip-port' || (format === 'auto' && !!(list?.detected || remoteList));
+  const text = useMemo(() => source.trim(), [source]);
+  const kind = useMemo(() => inputKind(text, format), [text, format]);
+  const listText = kind === 'text' && format !== 'standard' ? text : '';
+  const list = useIpList(listText);
+  const parsing = !!listText && !list;
+  const showIp = kind === 'text' ? format === 'ip-port' || !!list?.detected : !!sourcePreview;
   const template = nodes.find(n => n.id === templateId);
-  const auth = authChoice ?? ((list?.summary ?? remoteList)?.hasCredentials || kind !== 'text' ? 'inline' : 'none');
-  const options = useMemo<IpImport>(() => mode === 'proxy'
-    ? { mode, protocol, auth, ...(auth === 'shared' && { username, password }) }
+  const initial = list?.summary ?? sourcePreview;
+  const auth = authChoice ?? (initial?.hasCredentials || kind !== 'text' ? 'inline' : 'none');
+  // 统一认证和无认证都会忽略逐行凭据。预览不需要把输入的账号密码发送给主进程。
+  const previewAuth = auth === 'inline' ? 'inline' : 'none';
+  const previewOptions = useMemo<IpImport>(() => mode === 'proxy'
+    ? { mode, protocol, auth: previewAuth }
     : { mode, templateId, useListPort },
-  [mode, protocol, auth, username, password, templateId, useListPort]);
-  const summary = useMemo(() => {
-    if (!showIp) return null;
-    if (!list) return remoteList;
-    return readIpList(text, options, template?.port).summary;
-  }, [showIp, list, text, options, template?.port, remoteList]);
+  [mode, protocol, previewAuth, templateId, useListPort]);
+  const missingTemplate = showIp && mode === 'template' && !template;
+  const localSummary = useMemo(() => showIp && list && !missingTemplate
+    ? summarizeIpList(list, previewOptions, template?.port) : null,
+  [showIp, list, missingTemplate, previewOptions, template?.port]);
+  // 选项变化后立即停用旧统计，防止在新结果到达之前确认导入。
+  const currentRecount = recount && recount.previewId === sourcePreview?.previewId && recount.options === previewOptions;
+  const summary = currentRecount ? recount.summary : localSummary;
+  const waiting = parsing || (!!sourcePreview && !missingTemplate && !summary);
 
   useEffect(() => {
-    if (!text || kind !== 'text' || showIp) return;
+    if (!sourcePreview || missingTemplate) return;
+    let cancelled = false;
+    const { previewId } = sourcePreview;
+    window.nexlinkAPI.subscriptions.previewIpOptions(previewId, previewOptions).then(value => {
+      if (cancelled) return;
+      if (value) setRecount({ previewId, options: previewOptions, summary: value });
+      else {
+        setSourcePreview(null);
+        setError(IP_PREVIEW_EXPIRED);
+      }
+    }).catch(() => {
+      if (cancelled) return;
+      setSourcePreview(null);
+      setError('统计失败，请检查母节点和导入设置后重新读取。');
+    });
+    return () => { cancelled = true; };
+  }, [sourcePreview, previewOptions, missingTemplate]);
+
+  useEffect(() => {
+    if (!text || kind !== 'text' || showIp || parsing) return;
     let cancelled = false;
     const timer = setTimeout(async () => {
       try {
@@ -70,11 +144,12 @@ export function AddSubscriptionModal({ onClose, intervals }: Props) {
       }
     }, 250);
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [text, kind, showIp]);
+  }, [text, kind, showIp, parsing]);
 
   function resetPreview() {
     setRegular(undefined);
-    setRemoteList(null);
+    setSourcePreview(null);
+    setRecount(undefined);
     setError('');
   }
 
@@ -104,7 +179,7 @@ export function AddSubscriptionModal({ onClose, intervals }: Props) {
   }
 
   async function submit() {
-    if (!text || busy) return;
+    if (!text || busy || waiting || missingTemplate) return;
     setError('');
     let unsubscribe: (() => void) | undefined;
     try {
@@ -114,40 +189,57 @@ export function AddSubscriptionModal({ onClose, intervals }: Props) {
         ...(kind === 'remote' ? { url: text, autoUpdateInterval: interval }
           : kind === 'file' ? { filePath: text } : { rawContent: text }),
       };
-      if (kind !== 'text' && format === 'auto' && !remoteList) {
+      if (kind !== 'text' && format !== 'standard' && !sourcePreview) {
         setBusy('读取订阅中');
-        const detected = await window.nexlinkAPI.subscriptions.previewSource(sub);
+        const detected = await window.nexlinkAPI.subscriptions.previewSource(sub, format === 'ip-port');
         if (detected) {
-          setRemoteList(detected);
+          setSourcePreview(detected);
           return;
         }
       }
       if (showIp) {
         if (summary?.count === 0) throw new Error('没有有效地址，请检查 IP 和端口。');
         if (mode === 'template' && !template) throw new Error('请选择已有的母节点。');
-        sub.ipImport = validateIpImport(options);
+        sub.ipImport = validateIpImport(mode === 'proxy' && auth === 'shared'
+          ? { mode, protocol, auth, username, password } : previewOptions);
       }
       if (showIp && mode === 'proxy' && protocol === 'auto') {
         setBusy('识别代理协议中');
-        unsubscribe = window.nexlinkAPI?.subscriptions.onImportProgress((done, total) => setProgress(done + '/' + total));
+        unsubscribe = window.nexlinkAPI?.subscriptions.onImportProgress((done, total) => {
+          setProgress(prev => ({ done, total, started: prev?.started ?? Date.now(), paused: prev?.paused ?? false }));
+        });
       } else setBusy('正在导入');
-      await addSubscription(sub);
+      await addSubscription(sub, sourcePreview?.previewId);
       if (showIp) {
         if (mode === 'proxy') localStorage.setItem('ipImport.protocol', protocol);
         else localStorage.setItem('ipImport.template', templateId);
       }
       onClose();
     } catch (err) {
+      if (err instanceof Error && err.message.includes(IP_PREVIEW_EXPIRED)) resetPreview();
       setError(err instanceof Error ? err.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '') : '导入失败');
     } finally {
       unsubscribe?.();
-      setProgress('');
+      setProgress(undefined);
       setBusy('');
     }
   }
 
-  const status = summary
-    ? `有效 ${summary.count} · 重复 ${summary.duplicates} · 无效 ${summary.invalid}`
+  async function pauseImport() {
+    if (!progress) return;
+    const paused = !progress.paused;
+    if (await window.nexlinkAPI.subscriptions.pauseImport(paused)) {
+      setProgress(prev => prev && { ...prev, paused });
+    }
+  }
+
+  const candidates = mode === 'proxy' && protocol === 'auto';
+  const merged = summary && initial ? summary.duplicates - initial.duplicates : 0;
+  const status = parsing ? '正在解析列表…'
+    : missingTemplate ? '请选择母节点以统计地址'
+    : waiting ? '正在按当前设置统计…'
+    : summary
+    ? `共 ${summary.count + summary.duplicates + summary.invalid} 行 · ${candidates ? '候选' : '有效'} ${summary.count} · 重复 ${summary.duplicates} · 无效 ${summary.invalid}`
     : !text ? '自动识别格式，去重后导入'
     : kind === 'remote' ? '远程订阅，确认后读取内容'
     : kind === 'file' ? '本地配置文件，确认后读取'
@@ -157,14 +249,17 @@ export function AddSubscriptionModal({ onClose, intervals }: Props) {
   return (
     <Modal isOpen onClose={() => { if (!busy) onClose(); }} title="添加订阅源或直接导入节点"
       footer={<>
+        {progress && progress.done < progress.total && (
+          <Button variant="outline" onClick={pauseImport}>{progress.paused ? '继续识别' : '暂停识别'}</Button>
+        )}
         {busy && (showIp || busy === '读取订阅中')
           ? <Button variant="outline" onClick={() => window.nexlinkAPI.subscriptions.cancelImport()}>
               {busy === '读取订阅中' ? '停止读取' : '停止识别'}
             </Button>
           : <Button variant="outline" onClick={onClose} disabled={!!busy}>取消</Button>}
         <Button type="submit" form="add-subscription" loading={!!busy}
-          disabled={!text || summary?.count === 0 || (showIp && mode === 'template' && !template)}>
-          {busy || '确认添加与导入'} {progress}
+          disabled={!text || waiting || missingTemplate || summary?.count === 0}>
+          {busy || (kind !== 'text' && format === 'ip-port' && !sourcePreview ? '读取并预览' : '确认添加与导入')}
         </Button>
       </>}>
       <form id="add-subscription" onSubmit={event => { event.preventDefault(); void submit(); }}>
@@ -196,6 +291,9 @@ export function AddSubscriptionModal({ onClose, intervals }: Props) {
             </div>
           </div>
 
+          {merged > 0 && <p className="text-slate-500 dark:text-slate-400">
+            {mode === 'template' ? (useListPort ? '沿用母节点配置' : '沿用母节点配置和端口') : '应用当前协议和认证设置'}后，额外合并了 {merged} 行重复地址。
+          </p>}
           {summary?.count === 0 && <p className="text-rose-600 dark:text-rose-400">
             请每行填写一个有效地址，例如 192.0.2.1:8080，端口范围为 1–65535。
           </p>}
@@ -229,10 +327,11 @@ export function AddSubscriptionModal({ onClose, intervals }: Props) {
                   <input aria-label="密码" className={field} required placeholder="密码" type="password" autoComplete="new-password" maxLength={1024} value={password} onChange={e => setPassword(e.target.value)} />
                 </div>}
                 <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
-                  {protocol === 'auto' ? '确认后仅对未标协议的地址进行代理握手，无法识别的地址会跳过。' : '未标协议的地址使用所选协议，已有协议前缀的按原协议导入。'}
+                  {protocol === 'auto' ? `仅探测未标协议的地址，同一地址在本轮内复用结果。未识别的地址会跳过。每批限时 ${IP_DETECTION_LIMIT_MS / 1000} 秒，超时或停止将丢弃本轮结果。已知协议时可选 HTTP、HTTPS 或 SOCKS5 跳过探测。` : '未标协议的地址使用所选协议，已有协议前缀的按原协议导入。'}
                   {auth === 'inline' && ' 支持 IP:端口:账号:密码 或 账号:密码@IP:端口。'}
                   {auth === 'shared' && ' 请只对可信来源使用统一账号密码。'}
                 </p>
+                {progress && <DetectionStatus progress={progress} />}
               </> : <>
                 <label><span className={label}>母节点模板</span>
                   <select className={field} value={template?.id || ''} required onChange={e => setTemplate(e.target.value)}>

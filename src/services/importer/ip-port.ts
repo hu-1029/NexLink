@@ -3,6 +3,7 @@ import { safeBase64Decode } from '../parser/base64';
 import { isValidPort } from '../node/node-utils';
 
 export type ImportFormat = 'auto' | 'standard' | 'ip-port';
+export const IP_PREVIEW_EXPIRED = '预览已失效，请重新读取并确认。';
 export type ProxyProtocol = Exclude<IpProtocol, 'auto'>;
 export interface Endpoint {
   server: string;
@@ -51,6 +52,8 @@ function parseLine(line: string): Endpoint | undefined {
   const label = hash < 0 ? undefined : line.slice(hash + 1).trim().slice(0, 100);
   let input = (hash < 0 ? line : line.slice(0, hash)).trim();
   const scheme = /^(https?|socks5):\/\//i.exec(input);
+  // 其他协议的分享链接可能同样以 @IP:端口 结尾，不能将协议名误作用户名。
+  if (!scheme && /^[a-z][\w+.-]*:\/\//i.test(input)) return;
   const protocol = scheme?.[1].toLowerCase() as ProxyProtocol | undefined;
   if (scheme) input = input.slice(scheme[0].length).replace(/\/$/, '');
   const prefix = /^(\[[^\]]+\]|[\d.]+):(\d{1,5}):([^:]+):(.+)$/.exec(input);
@@ -78,8 +81,30 @@ function parseLine(line: string): Endpoint | undefined {
   return { server, port: Number(match[2]), protocol, username, password, label };
 }
 
-// 与导入共用统计口径。仅分析文本，预览阶段不发起网络连接。
-export function readIpList(text: string, options?: IpImport, templatePort?: number) {
+export interface ParsedIpList {
+  rows: Endpoint[];
+  summary: IpListSummary;
+  detected: boolean;
+}
+
+// 解析后的地址可重复用于不同选项。不要将统一凭据或母节点端口写回原始行。
+function projectEndpoint(entry: Endpoint, options: IpImport, templatePort?: number): Endpoint {
+  if (options.mode === 'template') {
+    const port = !options.useListPort && templatePort ? templatePort : entry.port;
+    return { ...entry, port, protocol: undefined, username: undefined, password: undefined };
+  }
+  const protocol = entry.protocol ?? (options.protocol === 'auto' ? undefined : options.protocol);
+  if (options.auth === 'inline') return protocol === entry.protocol ? entry : { ...entry, protocol };
+  const username = options.auth === 'shared' ? options.username : undefined;
+  const password = options.auth === 'shared' ? options.password : undefined;
+  return { ...entry, protocol, username, password };
+}
+
+function endpointKey({ server, port, protocol, username, password }: Endpoint) {
+  return JSON.stringify([server, port, protocol, username, password]);
+}
+
+function* scanIpList(text: string, options?: IpImport, templatePort?: number): Generator<void, ParsedIpList> {
   let content = text.trim();
   if (content.length >= 12 && /^[\w+/=\s-]+$/.test(content)) {
     try {
@@ -94,7 +119,10 @@ export function readIpList(text: string, options?: IpImport, templatePort?: numb
   let hasCredentials = false;
   let otherFormat = /^(?:proxies|Proxy|mixed-port|outbounds)\s*:|^\s*\{/m.test(content);
   let looksLikeList = false;
+  let processed = 0;
   for (const raw of content.split(/[\r\n]+/)) {
+    if (processed && processed % 4096 === 0) yield;
+    processed++;
     const line = raw.trim();
     if (!line || line.startsWith('#') || line.startsWith('//') || line.startsWith(';')) continue;
     const entry = parseLine(line);
@@ -105,23 +133,63 @@ export function readIpList(text: string, options?: IpImport, templatePort?: numb
       continue;
     }
     hasCredentials ||= entry.username !== undefined;
-    if (options?.mode === 'template') {
-      if (!options.useListPort && templatePort) entry.port = templatePort;
-      entry.protocol = entry.username = entry.password = undefined;
-    } else if (options) {
-      if (!entry.protocol && options.protocol !== 'auto') entry.protocol = options.protocol;
-      if (options.auth !== 'inline') {
-        entry.username = options.auth === 'shared' ? options.username : undefined;
-        entry.password = options.auth === 'shared' ? options.password : undefined;
-      }
-    }
-    const key = JSON.stringify([entry.server, entry.port, entry.protocol, entry.username, entry.password]);
+    const row = options ? projectEndpoint(entry, options, templatePort) : entry;
+    const key = endpointKey(row);
     if (seen.has(key)) { duplicates++; continue; }
     seen.add(key);
-    rows.push(entry);
+    rows.push(row);
   }
   const summary: IpListSummary = { count: rows.length, duplicates, invalid, hasCredentials };
   return { rows, summary, detected: !otherFormat && (rows.length > 0 || looksLikeList) };
+}
+
+export function readIpList(text: string, options?: IpImport, templatePort?: number): ParsedIpList {
+  const scan = scanIpList(text, options, templatePort);
+  let result = scan.next();
+  while (!result.done) result = scan.next();
+  return result.value;
+}
+
+// 大文本分批扫描，批次之间允许界面处理输入。取消后不发布部分结果。
+export async function readIpListAsync(text: string, signal?: AbortSignal): Promise<ParsedIpList | undefined> {
+  const scan = scanIpList(text);
+  while (!signal?.aborted) {
+    const result = scan.next();
+    if (result.done) return result.value;
+    await new Promise<void>(resolve => setTimeout(resolve, 0));
+  }
+}
+
+// 原始字段完全相同的行在任何设置下都不会再分开。只需处理首次去重后的行。
+function projectIpList(list: ParsedIpList, options: IpImport, templatePort?: number, output?: Endpoint[]) {
+  const seen = new Set<string>();
+  for (const entry of list.rows) {
+    const row = projectEndpoint(entry, options, templatePort);
+    const key = endpointKey(row);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    output?.push(row);
+  }
+  return seen.size;
+}
+
+export function importIpRows(source: string | ParsedIpList, options: IpImport, templatePort?: number) {
+  if (typeof source === 'string') return readIpList(source, options, templatePort).rows;
+  const rows: Endpoint[] = [];
+  projectIpList(source, options, templatePort, rows);
+  return rows;
+}
+
+// 只在选项可能合并不同地址时重新计数。统一认证的具体账号密码不影响去重结果。
+export function summarizeIpList(list: ParsedIpList, options: IpImport, templatePort?: number): IpListSummary {
+  const { rows, summary } = list;
+  if (options.mode === 'proxy' &&
+      (options.auth === 'inline' || !summary.hasCredentials) &&
+      (options.protocol === 'auto' || !rows.some(row => row.protocol === options.protocol))) {
+    return summary;
+  }
+  const count = projectIpList(list, options, templatePort);
+  return { ...summary, count, duplicates: summary.duplicates + rows.length - count };
 }
 
 export function inputKind(source: string, format: ImportFormat): 'remote' | 'file' | 'text' {

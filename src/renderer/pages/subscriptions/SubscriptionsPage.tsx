@@ -21,7 +21,7 @@ import {
   Server,
   Trash2,
 } from 'lucide-react';
-import type { ProfileItem } from '../../../shared/types';
+import type { IpReviewPage, ProfileItem } from '../../../shared/types';
 
 const AUTO_UPDATE_OPTIONS: Array<{ label: string; minutes: number }> = [
   { label: '关闭', minutes: 0 },
@@ -51,6 +51,62 @@ function isValidHttpUrl(raw: string): boolean {
   }
 }
 
+function PartialDetection({ sub }: { sub: ProfileItem }) {
+  const [review, setReview] = useState<IpReviewPage>();
+  const request = React.useRef(0);
+  const close = () => {
+    request.current++;
+    setReview(undefined);
+  };
+  const retained = sub.retainedEndpoints ?? 0;
+  const skipped = sub.skippedEndpoints ?? 0;
+  const open = async (page: number) => {
+    const current = ++request.current;
+    try {
+      if (sub.lastUpdateAt === undefined) throw new Error();
+      const data = await window.nexlinkAPI.subscriptions.ipReview(sub.id, sub.lastUpdateAt, page);
+      if (current !== request.current) return;
+      if (!data) throw new Error();
+      setReview(data);
+    } catch {
+      if (current !== request.current) return;
+      showToast({ type: 'error', title: '无法读取复核记录', message: '请检查订阅是否已更新。' });
+    }
+  };
+  return (
+    <>
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl p-3 text-xs bg-amber-50 dark:bg-amber-500/10 text-amber-800 dark:text-amber-300">
+        <span>未识别 {retained + skipped} 项，沿用上次协议 {retained} 项，跳过 {skipped} 项</span>
+        <button type="button" onClick={() => open(0)} className="font-semibold underline underline-offset-2">复核明细</button>
+      </div>
+      {review && (
+        <Modal isOpen title="复核未识别的地址" onClose={close}
+          footer={<>
+            {review.pages > 1 && <>
+              <Button variant="outline" disabled={review.page === 0} onClick={() => open(review.page - 1)}>上一页</Button>
+              <span className="text-xs">{review.page + 1} / {review.pages}</span>
+              <Button variant="outline" disabled={review.page + 1 >= review.pages} onClick={() => open(review.page + 1)}>下一页</Button>
+            </>}
+            <Button onClick={close}>关闭</Button>
+          </>}>
+          <div className="space-y-3 text-xs text-slate-700 dark:text-slate-200">
+            <p>{review.previousCount ? `上次版本（${review.previousUpdatedAt}）共 ${review.previousCount} 个节点` : '没有可沿用的上次版本'}，本次共 {sub.nodeCount} 个节点。</p>
+            <p>仅沿用当前列表中地址、端口和认证信息均未变的节点。再次刷新会重新识别。</p>
+            <ul className="divide-y divide-slate-200 dark:divide-white/10">
+              {review.entries.map((entry, index) => (
+                <li key={index} className="flex justify-between gap-3 py-2">
+                  <code className="break-all">{entry.address}</code>
+                  <span className="shrink-0">{entry.retainedProtocol ? '沿用 ' + entry.retainedProtocol.toUpperCase() : '已跳过'}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </Modal>
+      )}
+    </>
+  );
+}
+
 export const SubscriptionsPage: React.FC = () => {
   const {
     subscriptions,
@@ -67,6 +123,13 @@ export const SubscriptionsPage: React.FC = () => {
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const retryCount = subscriptions.filter(s => s.canRetryApply && s.enabled !== false).length;
+  const stopRefresh = async (id: string) => {
+    try {
+      await window.nexlinkAPI.subscriptions.cancelRefresh(id);
+    } catch {
+      showToast({ type: 'error', title: '停止刷新失败', message: '请检查订阅状态。' });
+    }
+  };
   const retryApply = async () => {
     if (retrying) return;
     setRetrying(true);
@@ -274,6 +337,7 @@ export const SubscriptionsPage: React.FC = () => {
           subscriptions.map((sub) => {
             const isError = sub.status === 'error';
             const isUpdating = sub.status === 'updating' || sub.status === 'applying';
+            const canStop = sub.status === 'updating' && sub.ipImport?.mode === 'proxy' && sub.ipImport.protocol === 'auto';
             const isActive = sub.id === activeSubscriptionId || sub.active;
             const isEnabled = sub.enabled !== false;
 
@@ -345,12 +409,16 @@ export const SubscriptionsPage: React.FC = () => {
                       ) : isError ? (
                         <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-rose-600 bg-rose-50 dark:bg-rose-500/10 px-2.5 py-0.5 rounded-full border border-rose-200/60 shrink-0 whitespace-nowrap">
                           <AlertTriangle className="w-3 h-3" />
-                          {sub.failureStage === 'apply' ? '未应用' : sub.failureStage === 'parse' ? '解析失败' : '更新失败'}
+                          {{ apply: '未应用', detect: '识别超时', cancelled: '已停止', parse: '解析失败', fetch: '更新失败' }[sub.failureStage ?? 'fetch']}
                         </span>
                       ) : isUpdating ? (
                         <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-600 bg-blue-50 dark:bg-blue-500/10 px-2.5 py-0.5 rounded-full shrink-0 whitespace-nowrap">
                           <RefreshCw className="w-3 h-3 animate-spin" />
-                          {sub.status === 'applying' ? '正在应用…' : '拉取中…'}
+                          {sub.status === 'applying' ? '正在应用…' : canStop ? '正在刷新…' : '拉取中…'}
+                        </span>
+                      ) : sub.status === 'partial' ? (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-500/10 px-2.5 py-0.5 rounded-full shrink-0 whitespace-nowrap">
+                          <AlertTriangle className="w-3 h-3" />部分成功
                         </span>
                       ) : sub.status === 'pending' ? (
                         <span className="inline-flex items-center text-[11px] font-semibold text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-500/10 px-2.5 py-0.5 rounded-full shrink-0 whitespace-nowrap">
@@ -365,10 +433,12 @@ export const SubscriptionsPage: React.FC = () => {
                     </div>
                   </div>
 
+                  {sub.status === 'partial' && <PartialDetection key={sub.lastUpdateAt} sub={sub} />}
                   {/* 错误详情展示 */}
                   {isError && sub.errorMessage && (
                     <div className="mt-3 p-3 rounded-2xl bg-rose-50 text-xs text-rose-600 break-words">
                       {sub.errorMessage}
+                      {(sub.failureStage === 'detect' || sub.failureStage === 'parse') && sub.nodeCount > 0 && <p>已保留上次的节点列表。</p>}
                       {sub.failureStage === 'apply' && (
                         <p className="mt-1">
                           {sub.nodeCount ? '已保留上次的节点列表。' : '新节点尚未加入节点列表。'}
@@ -388,7 +458,7 @@ export const SubscriptionsPage: React.FC = () => {
                       </span>
                       <span className="font-bold text-slate-800 dark:text-slate-200 tabular-nums">
                         {sub.nodeCount} 个
-                        {!!sub.skippedEndpoints && <span className="ml-2 text-amber-600 font-normal">未识别 {sub.skippedEndpoints} 个</span>}
+                        {sub.status === 'ok' && !!sub.skippedEndpoints && <span className="ml-2 text-amber-600 font-normal">未识别 {sub.skippedEndpoints} 个</span>}
                       </span>
                     </div>
 
@@ -533,12 +603,12 @@ export const SubscriptionsPage: React.FC = () => {
                     <Button
                       variant="secondary"
                       size="sm"
-                      onClick={() => updateSubscription(sub.id)}
-                      loading={isUpdating}
+                      onClick={() => canStop ? stopRefresh(sub.id) : updateSubscription(sub.id)}
+                      loading={isUpdating && !canStop}
                       icon={<RefreshCw className="w-3.5 h-3.5" />}
                       className="h-[30px] px-2 text-xs rounded-xl"
                     >
-                      刷新
+                      {canStop ? '停止刷新' : '刷新'}
                     </Button>
 
                     <Button

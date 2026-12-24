@@ -4,10 +4,14 @@ import type {
   AppInfo,
   AppSettings,
   CoreStatus,
+  IpImport,
   IpListSummary,
+  IpReviewPage,
+  IpSourcePreview,
   LogItem,
   ProfileItem,
   ProxyNode,
+  SubscriptionProgress,
   SystemProxyConfig,
   TrafficPeriodSummary,
   TrafficStats,
@@ -151,20 +155,31 @@ export const nexlinkAPI = {
   // 订阅管理接口
   subscriptions: {
     getSource: (id: string): Promise<string | undefined> => ipcRenderer.invoke(IPC_CHANNELS.SUB_GET_SOURCE, id),
-    update: (id: string): Promise<{ success: boolean; error?: string }> =>
+    update: (id: string): Promise<{ success: boolean; error?: string; cancelled?: boolean }> =>
       ipcRenderer.invoke(IPC_CHANNELS.SUB_UPDATE, id),
     updateAll: (): Promise<boolean> => ipcRenderer.invoke(IPC_CHANNELS.SUB_UPDATE_ALL),
+    onRefreshProgress: (callback: (progress: SubscriptionProgress[]) => void) => {
+      const listener = (_: unknown, progress: SubscriptionProgress[]) => callback(progress);
+      ipcRenderer.on(IPC_CHANNELS.SUB_REFRESH_PROGRESS, listener);
+      return () => { ipcRenderer.removeListener(IPC_CHANNELS.SUB_REFRESH_PROGRESS, listener); };
+    },
     retryApply: (): Promise<{ success: boolean; error?: string }> =>
       ipcRenderer.invoke(IPC_CHANNELS.SUB_RETRY_APPLY),
-    add: (sub: any): Promise<ProfileItem> => ipcRenderer.invoke(IPC_CHANNELS.SUB_ADD, sub),
+    add: (sub: any, previewId?: string): Promise<ProfileItem> => ipcRenderer.invoke(IPC_CHANNELS.SUB_ADD, sub, previewId),
     cancelImport: (): Promise<void> => ipcRenderer.invoke(IPC_CHANNELS.SUB_CANCEL_IMPORT),
+    pauseImport: (paused: boolean): Promise<boolean> => ipcRenderer.invoke(IPC_CHANNELS.SUB_PAUSE_IMPORT, paused),
+    cancelRefresh: (id: string): Promise<boolean> => ipcRenderer.invoke(IPC_CHANNELS.SUB_CANCEL_REFRESH, id),
+    ipReview: (id: string, version: number, page: number): Promise<IpReviewPage | undefined> =>
+      ipcRenderer.invoke(IPC_CHANNELS.SUB_IP_REVIEW, id, version, page),
     onImportProgress: (callback: (done: number, total: number) => void) => {
       const listener = (_: unknown, done: number, total: number) => callback(done, total);
       ipcRenderer.on(IPC_CHANNELS.SUB_IMPORT_PROGRESS, listener);
       return () => { ipcRenderer.removeListener(IPC_CHANNELS.SUB_IMPORT_PROGRESS, listener); };
     },
-    previewSource: (sub: Pick<ProfileItem, 'type' | 'name' | 'url' | 'filePath'>): Promise<IpListSummary | null> =>
-      ipcRenderer.invoke(IPC_CHANNELS.SUB_PREVIEW_SOURCE, sub),
+    previewSource: (sub: Pick<ProfileItem, 'type' | 'name' | 'url' | 'filePath'>, forceIp?: boolean): Promise<IpSourcePreview | null> =>
+      ipcRenderer.invoke(IPC_CHANNELS.SUB_PREVIEW_SOURCE, sub, forceIp),
+    previewIpOptions: (previewId: string, options: IpImport): Promise<IpListSummary | null> =>
+      ipcRenderer.invoke(IPC_CHANNELS.SUB_PREVIEW_IP_OPTIONS, previewId, options),
     edit: (payload: {
       id: string;
       name: string;

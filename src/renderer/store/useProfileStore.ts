@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { ProfileItem } from '../../shared/types';
+import type { ProfileItem, SubscriptionProgress } from '../../shared/types';
 
 interface ProfileStore {
   subscriptions: ProfileItem[];
@@ -8,11 +8,12 @@ interface ProfileStore {
 
   // Actions
   setSubscriptions: (subs: ProfileItem[]) => void;
+  applyRefreshProgress: (progress: SubscriptionProgress[]) => void;
   setActiveSubscription: (id: string) => void;
   toggleSubscriptionEnabled: (id: string) => Promise<void>;
   updateSubscription: (id: string) => Promise<void>;
   updateAllSubscriptions: () => Promise<void>;
-  addSubscription: (sub: Omit<ProfileItem, 'id' | 'updatedAt' | 'status' | 'nodeCount'>) => Promise<string>;
+  addSubscription: (sub: Omit<ProfileItem, 'id' | 'updatedAt' | 'status' | 'nodeCount'>, previewId?: string) => Promise<string>;
   editSubscription: (payload: {
     id: string;
     name: string;
@@ -28,6 +29,17 @@ export const useProfileStore = create<ProfileStore>((set, get) => ({
   isUpdatingAll: false,
 
   setSubscriptions: (subs) => set({ subscriptions: subs }),
+
+  applyRefreshProgress: (progress) => set(state => {
+    const changes = new Map(progress.map(change => [change.id, change]));
+    return {
+      subscriptions: state.subscriptions.map(sub => {
+        const change = changes.get(sub.id);
+        if (!change || (sub.sourceRevision ?? 0) !== (change.sourceRevision ?? 0)) return sub;
+        return { ...sub, ...change };
+      }),
+    };
+  }),
 
   setActiveSubscription: (id: string) => {
     set((state) => ({
@@ -72,7 +84,7 @@ export const useProfileStore = create<ProfileStore>((set, get) => ({
     try {
       if (window.nexlinkAPI?.subscriptions) {
         const res = await window.nexlinkAPI.subscriptions.update(id);
-        if (res && res.success === false) {
+        if (res && res.success === false && !res.cancelled) {
           markFailure(res.error || '更新失败');
         }
       } else {
@@ -104,9 +116,9 @@ export const useProfileStore = create<ProfileStore>((set, get) => ({
     }
   },
 
-  addSubscription: async (newSub) => {
+  addSubscription: async (newSub, previewId) => {
     if (window.nexlinkAPI?.subscriptions) {
-      const created = await window.nexlinkAPI.subscriptions.add(newSub);
+      const created = await window.nexlinkAPI.subscriptions.add(newSub, previewId);
       return created.id;
     }
 

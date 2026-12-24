@@ -16,6 +16,7 @@ import {
   RESERVED_PROXY_GROUP_NAMES,
 } from '../../shared/constants';
 import { proxyNodeToMihomo } from '../../services/converter/mihomo-generator';
+import { createNodeNameAllocator } from '../../services/node/dedup';
 import { isValidPort, isValidServer } from '../../services/node/node-utils';
 
 export interface DerivedPortsConfig {
@@ -40,6 +41,7 @@ export function buildMihomoConfig(options: BuildConfigOptions): string {
   const nodeNames: string[] = [];
   const nodeMap = new Map<string, Record<string, any>>();
   const usedNames = new Set<string>(RESERVED_PROXY_GROUP_NAMES);
+  const allocateName = createNodeNameAllocator(usedNames);
 
   for (const node of nodes) {
     if (!node.server || !node.port || !isValidServer(node.server) || !isValidPort(node.port)) {
@@ -48,13 +50,7 @@ export function buildMihomoConfig(options: BuildConfigOptions): string {
     }
     try {
       const mihomoProxy = proxyNodeToMihomo(node);
-      let uniqueName = (mihomoProxy.name || node.name || 'Node').trim();
-      if (usedNames.has(uniqueName)) {
-        let suffix = 2;
-        while (usedNames.has(`${uniqueName} (${suffix})`)) suffix++;
-        uniqueName = `${uniqueName} (${suffix})`;
-      }
-      usedNames.add(uniqueName);
+      const uniqueName = allocateName((mihomoProxy.name || node.name || 'Node').trim());
       mihomoProxy.name = uniqueName;
       rawProxies.push(mihomoProxy);
       nodeNames.push(uniqueName);

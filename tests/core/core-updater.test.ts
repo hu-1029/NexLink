@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
+import { geoIpDatabase as validGeoIp, geoSiteDatabase as validGeoSite } from '../fixtures/geo-rules';
 import {
   CoreUpdaterService,
   httpsGetBuffer,
@@ -259,14 +260,21 @@ describe('Mihomo 内核更新与服务指纹同步测试', () => {
         '校验失败时不应残留 .tmp 文件'
       );
 
-      // 2) 含 \xab\xcd\xefMaxMind.com 魔数的合法文件 -> 原子替换成功且无 .tmp 残留
-      const validBuf = Buffer.alloc(128 * 1024, 0x00);
-      Buffer.from('\xab\xcd\xefMaxMind.com', 'latin1').copy(validBuf, validBuf.length - 32);
+      // 2) 仅有魔数的填充数据无法查询，不应被当成可恢复版本。
+      const markerOnly = Buffer.alloc(128 * 1024, 0x00);
+      Buffer.from('\xab\xcd\xefMaxMind.com', 'latin1').copy(markerOnly, markerOnly.length - 32);
+      const invalid = await coreUpdater.updateGeoDatabases({
+        fetchBuffer: async url => url.endsWith('.dat') ? validGeoSite : markerOnly,
+      });
+      assert.equal(invalid.success, false);
+      assert.deepEqual(fs.readFileSync(geoPath), originalData);
+
+      // 3) 可读取的数据库 -> 原子替换成功且无 .tmp 残留
       const okRes = await coreUpdater.updateGeoDatabases({
-        fetchBuffer: async () => validBuf,
+        fetchBuffer: async url => url.endsWith('.dat') ? validGeoSite : validGeoIp,
       });
       assert.equal(okRes.success, true);
-      assert.deepEqual(fs.readFileSync(geoPath), validBuf);
+      assert.deepEqual(fs.readFileSync(geoPath), validGeoIp);
       assert.equal(
         fs.readdirSync(tmpRuntimeDir).some((f) => f.includes('.tmp.')),
         false,
@@ -351,9 +359,6 @@ describe('Mihomo 内核更新与服务指纹同步测试', () => {
 
     try {
       const coreUpdater = new CoreUpdaterService();
-      const validGeoIp = Buffer.alloc(120 * 1024, 0x11);
-      Buffer.from('\xab\xcd\xefMaxMind.com', 'latin1').copy(validGeoIp, validGeoIp.length - 32);
-      const validGeoSite = Buffer.alloc(130 * 1024, 0x22);
 
       // 1) geosite.dat 返回 HTML 错误页应拒绝写入
       const htmlBuf = Buffer.concat([Buffer.from('<!DOCTYPE html><html>404</html>', 'utf8'), Buffer.alloc(120 * 1024, 0x20)]);
@@ -362,6 +367,11 @@ describe('Mihomo 内核更新与服务指纹同步测试', () => {
       });
       assert.equal(badSiteRes.success, false);
       assert.match(badSiteRes.message, /geosite\.dat.*HTML/);
+      const invalid = await coreUpdater.updateGeoDatabases({
+        fetchBuffer: async url => url.endsWith('.dat') ? Buffer.alloc(130 * 1024, 0x22) : validGeoIp,
+      });
+      assert.equal(invalid.success, false);
+      assert.equal(fs.existsSync(path.join(tmpRuntimeDir, 'geoip.metadb')), false);
 
       // 2) 两者均有效时，均应原子写入成功且无 .tmp 残留
       const okRes = await coreUpdater.updateGeoDatabases({

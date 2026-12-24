@@ -69,6 +69,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
 export function subscriptionSummary(sub: ProfileItem): ProfileItem {
   const summary = { ...sub };
   delete summary.nodes;
+  delete summary.ipReview;
   delete summary.managedCache;
   delete summary.rawContent;
   delete summary.url;
@@ -103,6 +104,7 @@ export class StorageManager {
   private trafficSyncSeq = 0;
   private lastTrafficFlushAt = 0;
   private nodesDirty = false;
+  private subscriptionProgressDirty = false;
   private nodesPendingDiskFlush = false;
   private nodesAsyncSeq = 0;
   private nodesSyncSeq = 0;
@@ -585,6 +587,17 @@ export class StorageManager {
   public saveSubscriptions(subs: ProfileItem[]): void {
     this.atomicWriteJSON('subscriptions.json', subs);
     this.memoryCache.subscriptions = subs;
+    this.subscriptionProgressDirty = false;
+  }
+
+  // 批量拉取仅暂存状态。编辑、删除和正式提交始终基于最新内存，并立即保存。
+  public stageSubscriptionProgress(subs: ProfileItem[]): void {
+    this.memoryCache.subscriptions = subs;
+    this.subscriptionProgressDirty = true;
+  }
+
+  public flushSubscriptionProgress(): void {
+    if (this.subscriptionProgressDirty) this.saveSubscriptions(this.memoryCache.subscriptions);
   }
 
   public getNodes(): ProxyNode[] {
@@ -739,6 +752,7 @@ export class StorageManager {
       this.resolveNodesWaiters(this.nodesAsyncSeq);
     }
     this.flushTrafficHistory();
+    this.flushSubscriptionProgress();
   }
 
   /**

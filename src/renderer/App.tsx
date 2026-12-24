@@ -163,6 +163,9 @@ export const App: React.FC = () => {
         .catch(console.error);
 
       // 监听主进程后台调度、托盘操作与数据同步事件
+      const unsubProgress = window.nexlinkAPI.subscriptions.onRefreshProgress(
+        useProfileStore.getState().applyRefreshProgress
+      );
       const unsubSync = window.nexlinkAPI.storage.onSync((data) => {
         setSubscriptions(data.subscriptions);
         setNodes(data.nodes);
@@ -220,6 +223,7 @@ export const App: React.FC = () => {
 
       return () => {
         unsubStatus?.();
+        unsubProgress();
         unsubSync?.();
         unsubUpdate?.();
       };

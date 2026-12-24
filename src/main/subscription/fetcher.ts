@@ -10,16 +10,20 @@ import net from 'net';
 import path from 'path';
 import type { ParseError, ProfileItem, ProxyNode, SubscriptionUserInfo } from '../../shared/types';
 import { smartParse } from '../../services/importer/smart-importer';
+import type { ParsedIpList } from '../../services/importer/ip-port';
 import { storageManager } from '../storage/store';
-import { detectProxyProtocol, importIpNodes, type ImportProgress } from './ip-nodes';
+import { importIpNodes, type ImportProgress } from './ip-nodes';
+import { DetectionTimeout } from './detection-batch';
 
 export interface FetchSubscriptionResult {
   success: boolean;
-  failureStage?: 'fetch' | 'parse';
+  failureStage?: 'fetch' | 'parse' | 'detect';
   nodes: ProxyNode[];
   userInfo?: SubscriptionUserInfo;
   rawText?: string;
   skippedEndpoints?: number;
+  retainedEndpoints?: number;
+  ipReview?: ProfileItem['ipReview'];
   error?: string;
 }
 
@@ -83,6 +87,7 @@ export type DnsLookupFn = (
 export interface FetchOptions extends ImportProgress {
   template?: ProxyNode;
   preparedSource?: FetchSubscriptionResult;
+  preparedIpList?: ParsedIpList;
   timeoutMs?: number;
   retries?: number;
   maxBytes?: number;
@@ -637,16 +642,15 @@ export async function fetchSubscription(
   const subscriptionId = sub?.id ?? 'temp';
   try {
     if (sub?.ipImport) {
-      const result = await importIpNodes(source.rawText, subscriptionId, sub.ipImport, {
+      const result = await importIpNodes(options.preparedIpList ?? source.rawText, subscriptionId, sub.ipImport, {
         signal: options.signal,
+        batch: options.batch,
         onProgress: options.onProgress,
         template: options.template,
         baseDir: options.allowedBaseDir,
-        detect: async endpoint => {
-          // 远程订阅不得借助自动协商向用户的内网或本地服务发起请求。
-          if (sub.type === 'remote' && isPrivateOrReservedIp(endpoint.server)) return;
-          return detectProxyProtocol(endpoint, options.signal);
-        },
+        previous: (sub.nodesSourceRevision ?? 0) === (sub.sourceRevision ?? 0) ? sub : undefined,
+        // 远程列表中禁止探测的地址也禁止沿用旧识别结果。
+        allowed: sub.type === 'remote' ? server => !isPrivateOrReservedIp(server) : undefined,
       });
       return { ...source, ...result };
     }
@@ -658,6 +662,7 @@ export async function fetchSubscription(
     }
     return { ...source, nodes: parsed.nodes };
   } catch (error) {
+    if (error instanceof DetectionTimeout) return { success: false, failureStage: 'detect', nodes: [], error: error.message };
     return { success: false, failureStage: 'parse', nodes: [], error: error instanceof Error ? error.message : '解析订阅失败' };
   }
 }

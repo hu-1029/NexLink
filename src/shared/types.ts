@@ -275,6 +275,19 @@ export interface IpListSummary {
   hasCredentials: boolean;
 }
 
+export interface IpSourcePreview extends IpListSummary {
+  previewId: string;
+}
+
+// 仅记录未识别行的复核信息，不保存账号、密码、备注或可重新导入的旧配置。
+export interface IpDetectionReview {
+  previousCount: number;
+  previousUpdatedAt?: string;
+  entries: { address: string; retainedProtocol?: Exclude<IpProtocol, 'auto'> }[];
+}
+
+export type IpReviewPage = IpDetectionReview & { page: number; pages: number };
+
 export interface ProfileItem {
   id: string;
   name: string;
@@ -286,12 +299,15 @@ export interface ProfileItem {
   rawContent?: string;
   ipImport?: IpImport;
   skippedEndpoints?: number;
+  retainedEndpoints?: number;
+  ipReview?: IpDetectionReview;
+  nodesSourceRevision?: number; // 已生效节点所属的来源版本，修改 URL 后不能沿用旧协议
   nodeCount: number;
   updatedAt: string;
   lastUpdateAt?: number; // 绝对毫秒时间戳 (Date.now())，彻底消除时区解析差导致的虚假超时
   lastCheckAt?: number;  // 最后一次拉取尝试时间戳 (含失败退避)
-  status: 'ok' | 'updating' | 'applying' | 'error' | 'pending';
-  failureStage?: 'fetch' | 'parse' | 'apply';
+  status: 'ok' | 'partial' | 'updating' | 'applying' | 'error' | 'pending';
+  failureStage?: 'fetch' | 'parse' | 'detect' | 'cancelled' | 'apply';
   lastAppliedAt?: number; // 运行中的内核确认该订阅版本的时间
   canRetryApply?: boolean; // 仅本次会话保留待应用节点
   errorMessage?: string;
@@ -301,6 +317,11 @@ export interface ProfileItem {
   userInfo?: SubscriptionUserInfo; // 订阅流量与到期信息
   nodes?: ProxyNode[]; // 该订阅抓取到的原始节点列表
 }
+
+// 刷新进度只能携带状态字段，不包含节点、订阅地址或认证配置。
+export type SubscriptionProgress = Pick<ProfileItem,
+  'id' | 'sourceRevision' | 'status' | 'lastCheckAt' | 'failureStage' | 'errorMessage' | 'canRetryApply'
+>;
 
 export interface ParseError {
   line?: number;

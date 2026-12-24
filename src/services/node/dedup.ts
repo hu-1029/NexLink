@@ -72,6 +72,24 @@ export function getNodeFingerprint(node: ProxyNode): string {
   return `${subId}#${node.type.toLowerCase()}://${node.server.toLowerCase()}:${node.port}#${network}#${authKey}#${sni}#${wsHost}#${path}#${realityKey}#${shortId}#${extra}`;
 }
 
+// 每批单独分配名称。已用集合只增不减，跳过的编号不会再空出。
+export function createNodeNameAllocator(usedNames: Set<string>) {
+  const nextSuffix = new Map<string, number>();
+  return (base: string): string => {
+    let name = base;
+    if (usedNames.has(base)) {
+      let suffix = nextSuffix.get(base) ?? 2;
+      // 原始名称也可能带编号，仍需核对全局占用情况。
+      do {
+        name = `${base} (${suffix++})`;
+      } while (usedNames.has(name));
+      nextSuffix.set(base, suffix);
+    }
+    usedNames.add(name);
+    return name;
+  };
+}
+
 /**
  * 智能去重节点数组，并在同名节点间添加递增编号后缀
  */
@@ -85,6 +103,7 @@ export function deduplicateNodes(nodes: ProxyNode[], existingNodes: ProxyNode[] 
     seenNames.add(n.name);
   }
 
+  const allocateName = createNodeNameAllocator(seenNames);
   const result: ProxyNode[] = [];
 
   for (const node of nodes) {
@@ -95,15 +114,7 @@ export function deduplicateNodes(nodes: ProxyNode[], existingNodes: ProxyNode[] 
     }
     seenFingerprints.add(fp);
 
-    // 处理重名情况
-    let finalName = node.name;
-    let counter = 1;
-    while (seenNames.has(finalName)) {
-      counter++;
-      finalName = `${node.name} (${counter})`;
-    }
-    seenNames.add(finalName);
-
+    const finalName = allocateName(node.name);
     const finalId =
       finalName !== node.name
         ? generateDeterministicNodeId(node.type, node.server, node.port, fp, finalName, node.subscriptionId)

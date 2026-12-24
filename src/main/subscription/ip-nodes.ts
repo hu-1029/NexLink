@@ -1,11 +1,12 @@
 import net from 'node:net';
 import tls from 'node:tls';
 import { createIpCountryLookup } from './ip-geo';
-import type { IpImport, ProxyNode } from '../../shared/types';
-import { readIpList, type Endpoint, type ProxyProtocol } from '../../services/importer/ip-port';
+import type { HttpProxyConfig, IpDetectionReview, IpImport, ProfileItem, ProxyNode } from '../../shared/types';
+import { importIpRows, type Endpoint, type ParsedIpList, type ProxyProtocol } from '../../services/importer/ip-port';
 import { deduplicateNodes, getNodeFingerprint } from '../../services/node/dedup';
 import { generateDeterministicNodeId } from '../../services/node/node-utils';
 import { proxyNodeToMihomo } from '../../services/converter/mihomo-generator';
+import { DetectionBatch } from './detection-batch';
 
 // 用户确认导入后才协商代理协议。只使用给定地址，不发送账号密码或业务数据。
 function negotiate({ server, port }: Endpoint, protocol: ProxyProtocol, signal?: AbortSignal): Promise<boolean> {
@@ -72,14 +73,59 @@ function cloneTemplate(template: ProxyNode, entry: Endpoint): ProxyNode {
   return node;
 }
 
+function formatAddress({ server, port }: Endpoint) {
+  return (server.includes(':') ? '[' + server + ']' : server) + ':' + port;
+}
+
+// 同一地址可能有多组账号。匹配键仅供本轮内存比较，不能用于日志或复核界面。
+function accountKey({ server, port, username, password }: Endpoint) {
+  return JSON.stringify([server, port, username, password]);
+}
+
+function retainUnrecognized(
+  rows: Endpoint[], nodes: ProxyNode[], subscriptionId: string,
+  previous?: Pick<ProfileItem, 'nodes' | 'updatedAt'>,
+  allowed?: (server: string) => boolean
+) {
+  const prior = new Map<string, ProxyNode | undefined>();
+  for (const node of previous?.nodes ?? []) {
+    if (node.subscriptionId !== subscriptionId || (node.type !== 'http' && node.type !== 'socks5')) continue;
+    const { username, password } = (node.protocolConfig ?? {}) as HttpProxyConfig;
+    const key = accountKey({ server: node.server, port: node.port, username, password });
+    // 旧协议有歧义时不猜测。当前源已明确协议的同一账号也无需补回旧协议。
+    prior.set(key, prior.has(key) ? undefined : node);
+  }
+  for (const row of rows) if (row.protocol) prior.delete(accountKey(row));
+  const ipReview: IpDetectionReview = {
+    previousCount: previous?.nodes?.length ?? 0, previousUpdatedAt: previous?.updatedAt, entries: [],
+  };
+  let retainedEndpoints = 0;
+  rows.forEach((row, index) => {
+    if (nodes[index]) return;
+    const old = allowed && !allowed(row.server) ? undefined : prior.get(accountKey(row));
+    const address = formatAddress(row);
+    if (!old) {
+      ipReview.entries.push({ address });
+      return;
+    }
+    nodes[index] = old;
+    retainedEndpoints++;
+    const tls = (old.protocolConfig as HttpProxyConfig | undefined)?.tls;
+    ipReview.entries.push({ address, retainedProtocol: old.type === 'socks5' ? 'socks5' : tls ? 'https' : 'http' });
+  });
+  return { ipReview, retainedEndpoints, skippedEndpoints: ipReview.entries.length - retainedEndpoints };
+}
+
 export async function importIpNodes(
-  text: string,
+  source: string | ParsedIpList,
   subscriptionId: string,
   options: IpImport,
   context: ImportProgress & {
     template?: ProxyNode;
     baseDir?: string;
     detect?: typeof detectProxyProtocol;
+    previous?: Pick<ProfileItem, 'nodes' | 'updatedAt'>;
+    allowed?: (server: string) => boolean;
   } = {}
 ) {
   const template = options.mode === 'template' ? context.template : undefined;
@@ -89,21 +135,24 @@ export async function importIpNodes(
     }
     proxyNodeToMihomo(template);
   }
-  const { rows } = readIpList(text, options, template?.port);
+  const rows = importIpRows(source, options, template?.port);
   if (!rows.length) throw new Error('没有有效的 IP 和端口，请检查地址及端口范围（1–65535）。');
+  context.signal?.throwIfAborted();
+  const batch = !template && rows.some(row => !row.protocol) ? context.batch ?? new DetectionBatch() : undefined;
   const lookup = createIpCountryLookup(context.baseDir);
   const nodes: ProxyNode[] = [];
   const pending = new Map<string, Promise<ProxyProtocol | undefined>>();
   let cursor = 0;
   let completed = 0;
-  context.onProgress?.(0, rows.length);
-  const worker = async () => {
+  const worker = async (signal?: AbortSignal) => {
     while (cursor < rows.length) {
-      context.signal?.throwIfAborted();
+      while (batch?.paused) await batch.paused;
+      signal?.throwIfAborted();
+      if (cursor >= rows.length) break;
       const index = cursor++;
       const entry = rows[index];
       const { server, port, username, password } = entry;
-      const address = (server.includes(':') ? '[' + server + ']' : server) + ':' + port;
+      const address = formatAddress(entry);
       let node: ProxyNode;
       if (template) {
         node = cloneTemplate(template, entry);
@@ -112,10 +161,13 @@ export async function importIpNodes(
         if (!protocol) {
           let task = pending.get(address);
           if (!task) {
-            task = (context.detect ?? detectProxyProtocol)({ server, port }, context.signal);
+            task = context.allowed && !context.allowed(server) ? Promise.resolve(undefined)
+              : (context.detect ?? detectProxyProtocol)({ server, port }, signal);
             pending.set(address, task);
           }
           protocol = await task;
+          while (batch?.paused) await batch.paused;
+          signal?.throwIfAborted();
           if (!protocol) {
             context.onProgress?.(++completed, rows.length);
             continue;
@@ -134,14 +186,24 @@ export async function importIpNodes(
       context.onProgress?.(++completed, rows.length);
     }
   };
-  await Promise.all(Array.from({ length: Math.min(6, rows.length) }, worker));
+  const run = async (signal?: AbortSignal) => {
+    context.onProgress?.(0, rows.length);
+    await Promise.all(Array.from({ length: Math.min(6, rows.length) }, () => worker(signal)));
+    while (batch?.paused) await batch.paused;
+    signal?.throwIfAborted();
+  };
+  if (batch) await batch.run(context.signal, run);
+  else await run(context.signal);
   context.signal?.throwIfAborted();
   const valid = nodes.filter(Boolean);
-  if (!valid.length) throw new Error('未能识别代理协议，请指定 HTTP、HTTPS 或 SOCKS5，或选择优选 IP 模板。');
-  return { nodes: deduplicateNodes(valid), skippedEndpoints: rows.length - valid.length };
+  if (!valid.length) throw new Error(`全部 ${rows.length} 项均未能识别代理协议，请指定 HTTP、HTTPS 或 SOCKS5，或选择优选 IP 模板。`);
+  if (valid.length === rows.length) return { nodes: deduplicateNodes(valid), skippedEndpoints: 0 };
+  const review = retainUnrecognized(rows, nodes, subscriptionId, context.previous, context.allowed);
+  return { nodes: deduplicateNodes(nodes.filter(Boolean)), ...review };
 }
 
 export interface ImportProgress {
   signal?: AbortSignal;
+  batch?: DetectionBatch;
   onProgress?: (done: number, total: number) => void;
 }

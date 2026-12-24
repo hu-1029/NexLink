@@ -5,12 +5,13 @@
 
 import fs from 'fs';
 import path from 'path';
-import type { ProfileItem, ProxyNode } from '../../shared/types';
+import { randomUUID } from 'node:crypto';
+import type { IpImport, IpSourcePreview, ProfileItem, ProxyNode, SubscriptionProgress } from '../../shared/types';
 import { resolveSelectedNodeName } from '../../shared/constants';
 import { deduplicateNodes } from '../../services/node/dedup';
 import { StorageManager, storageManager } from '../storage/store';
 import { fetchSubscription, readSubscriptionSource, type FetchSubscriptionResult } from './fetcher';
-import { readIpList } from '../../services/importer/ip-port';
+import { IP_PREVIEW_EXPIRED, readIpListAsync, summarizeIpList, type ParsedIpList } from '../../services/importer/ip-port';
 import type { ImportProgress } from './ip-nodes';
 import { MihomoProcessManager, mihomoManager } from '../core/mihomo-process';
 import { redactLog } from '../core/log-buffer';
@@ -22,8 +23,11 @@ function cacheStamp(file: string): string | undefined {
   return [stat.dev, stat.ino, stat.birthtimeNs, stat.mtimeNs, stat.size].join(':');
 }
 
-type UpdateResult = { success: boolean; error?: string };
-type Candidate = Pick<ProfileItem, 'nodes' | 'nodeCount' | 'userInfo' | 'skippedEndpoints' | 'updatedAt' | 'lastUpdateAt'>;
+type UpdateResult = { success: boolean; error?: string; cancelled?: boolean };
+type Candidate = Pick<ProfileItem,
+  'nodes' | 'nodeCount' | 'userInfo' | 'skippedEndpoints' | 'retainedEndpoints' | 'ipReview' |
+  'nodesSourceRevision' | 'updatedAt' | 'lastUpdateAt'
+>;
 
 export class SubscriptionManager {
   // 只缓存解析后的候选，不保存原始响应，也不让未确认的节点进入常用节点库。
@@ -32,20 +36,28 @@ export class SubscriptionManager {
   private timer: NodeJS.Timeout | null = null;
   private nextDueTimer: NodeJS.Timeout | null = null;
   private schedulerRunning = false;
-  private isCheckingScheduled = false;
+  private scheduledRun?: { stopped: boolean };
   private inFlightUpdates = new Map<string, {
     revision: number;
     controller: AbortController;
     skipSync: boolean;
-    task: Promise<{ success: boolean; error?: string }>;
+    scheduled: boolean;
+    task: Promise<UpdateResult>;
   }>();
   private syncInFlightPromise: Promise<ProxyNode[]> | null = null;
   private syncPendingRerun = false;
   private onDataChangedCallback?: () => void;
+  private onRefreshProgress?: (progress: SubscriptionProgress[]) => void;
   private storage: StorageManager;
   private mihomo: MihomoProcessManager;
   private fetcher: typeof fetchSubscription;
-  private preview?: { key: string; source: FetchSubscriptionResult; expires: NodeJS.Timeout };
+  private preview?: {
+    id: string;
+    key: string;
+    source: FetchSubscriptionResult;
+    list?: ParsedIpList;
+    expires: NodeJS.Timeout;
+  };
 
   constructor(
     storage: StorageManager = storageManager,
@@ -61,31 +73,28 @@ export class SubscriptionManager {
     this.onDataChangedCallback = callback;
   }
 
+  public setOnRefreshProgress(callback: (progress: SubscriptionProgress[]) => void) {
+    this.onRefreshProgress = callback;
+  }
+
+  private reportProgress(subs: ProfileItem[]): void {
+    this.onRefreshProgress?.(subs.map(({
+      id, sourceRevision, status, lastCheckAt, failureStage, errorMessage, canRetryApply,
+    }) => ({ id, sourceRevision, status, lastCheckAt, failureStage, errorMessage, canRetryApply })));
+  }
+
+  private scheduledDelay(sub: ProfileItem, now: number): number | null {
+    if (!sub.enabled || sub.type === 'local' || !sub.autoUpdateInterval || sub.autoUpdateInterval <= 0) return null;
+    const lastTs = sub.lastUpdateAt || Date.parse(sub.updatedAt) || 0;
+    const retryAt = sub.status === 'error' && sub.lastCheckAt ? sub.lastCheckAt + 30 * 60 * 1000 : 0;
+    return Math.max(0, retryAt - now, lastTs + sub.autoUpdateInterval * 60 * 1000 - now);
+  }
+
   private getNextScheduledDelayMs(now: number = Date.now()): number | null {
-    const subs = this.storage.getSubscriptions();
     let minDelay: number | null = null;
-
-    for (const sub of subs) {
-      if (!sub.enabled || sub.type === 'local' || !sub.autoUpdateInterval || sub.autoUpdateInterval <= 0) {
-        continue;
-      }
-
-      if (sub.status === 'error' && sub.lastCheckAt) {
-        const retryDelay = Math.max(0, sub.lastCheckAt + 30 * 60 * 1000 - now);
-        minDelay = minDelay === null ? retryDelay : Math.min(minDelay, retryDelay);
-        continue;
-      }
-
-      let lastTs = sub.lastUpdateAt || 0;
-      if (!lastTs && sub.updatedAt && sub.updatedAt !== '从未更新') {
-        const parsed = new Date(sub.updatedAt).getTime();
-        if (!isNaN(parsed)) {
-          lastTs = parsed;
-        }
-      }
-
-      const intervalMs = sub.autoUpdateInterval * 60 * 1000;
-      const dueIn = Math.max(0, lastTs + intervalMs - now);
+    for (const sub of this.storage.getSubscriptions()) {
+      const dueIn = this.scheduledDelay(sub, now);
+      if (dueIn === null) continue;
       minDelay = minDelay === null ? dueIn : Math.min(minDelay, dueIn);
     }
 
@@ -150,6 +159,7 @@ export class SubscriptionManager {
 
   public stopScheduler(): void {
     this.schedulerRunning = false;
+    if (this.scheduledRun) this.scheduledRun.stopped = true;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
@@ -158,67 +168,59 @@ export class SubscriptionManager {
       clearTimeout(this.nextDueTimer);
       this.nextDueTimer = null;
     }
+    for (const [id, task] of this.inFlightUpdates) {
+      if (!task.scheduled) continue;
+      try {
+        this.cancelRefresh(id);
+      } catch {
+        // 退出时仍需继续回滚系统代理和停止内核。
+        console.warn('[SubscriptionScheduler] 保存停止状态失败');
+      }
+    }
   }
 
   /**
    * 检查并执行到期的定时订阅更新
    */
   public async checkScheduledUpdates(): Promise<void> {
-    if (this.isCheckingScheduled) return;
-    this.isCheckingScheduled = true;
+    if (this.scheduledRun) return;
+    const run = this.scheduledRun = { stopped: false };
     try {
-    const subs = [...this.storage.getSubscriptions()];
-    const now = Date.now();
-
-    for (const sub of subs) {
-      if (!sub.enabled || sub.type === 'local' || !sub.autoUpdateInterval || sub.autoUpdateInterval <= 0) {
-        continue;
-      }
-
-      // 失败订阅实施退避策略：若上次拉取失败，至少间隔 30 分钟再重试，防止每 5 分钟死循环重试
-      if (sub.status === 'error' && sub.lastCheckAt) {
-        if (now - sub.lastCheckAt < 30 * 60 * 1000) {
-          continue;
-        }
-      }
-
-      // 优先采用毫秒时间戳 lastUpdateAt，若无则使用标准时间解析
-      let lastTs = sub.lastUpdateAt || 0;
-      if (!lastTs && sub.updatedAt && sub.updatedAt !== '从未更新') {
-        const parsed = new Date(sub.updatedAt).getTime();
-        if (!isNaN(parsed)) {
-          lastTs = parsed;
-        }
-      }
-
-      const intervalMs = sub.autoUpdateInterval * 60 * 1000;
-
-      if (now - lastTs >= intervalMs) {
+      const now = Date.now();
+      const due = this.storage.getSubscriptions().filter(s => this.scheduledDelay(s, now) === 0);
+      for (const snapshot of due) {
+        if (run.stopped) break;
+        // 前一份列表可能耗时较长。启动下一份前重新核对来源、启用状态和刷新周期。
+        const sub = this.storage.getSubscriptions().find(s => s.id === snapshot.id);
+        if (!sub || sub.sourceRevision !== snapshot.sourceRevision || this.scheduledDelay(sub, Date.now()) !== 0) continue;
         console.log(`[SubscriptionScheduler] 订阅 "${sub.name}" 触发定时自动更新...`);
-        await this.updateSubscription(sub.id);
+        await this.updateSubscription(sub.id, { scheduled: true });
       }
-    }
     } finally {
-      this.isCheckingScheduled = false;
+      this.scheduledRun = undefined;
       if (this.schedulerRunning) {
         this.armNextDueTimer(1000);
       }
     }
   }
 
-  private mutateSubscriptionInStorage(
+  private updateFetchStatus(
     id: string,
-    mutator: (sub: ProfileItem) => ProfileItem
+    batch: boolean,
+    patch: Pick<SubscriptionProgress, 'status' | 'failureStage' | 'errorMessage' | 'lastCheckAt'>
   ): boolean {
     const subs = this.storage.getSubscriptions();
-    let found = false;
-    const nextSubs = subs.map((s) => {
-      if (s.id !== id) return s;
-      found = true;
-      return mutator({ ...s });
-    });
-    if (!found) return false;
-    this.storage.saveSubscriptions(nextSubs);
+    const index = subs.findIndex(s => s.id === id);
+    if (index < 0) return false;
+    const next = [...subs];
+    next[index] = { ...subs[index], canRetryApply: undefined, ...patch };
+    if (batch) {
+      this.storage.stageSubscriptionProgress(next);
+      this.reportProgress([next[index]]);
+    } else {
+      this.storage.saveSubscriptions(next);
+      this.onDataChangedCallback?.();
+    }
     return true;
   }
 
@@ -235,27 +237,44 @@ export class SubscriptionManager {
   }
 
   // 仅在用户确认后读取链接或文件。主进程短暂保留本次响应，避免添加动态代理池时二次拉取。
-  public async previewSource(sub: Omit<ProfileItem, 'id' | 'updatedAt' | 'status' | 'nodeCount'>, signal?: AbortSignal) {
+  public async previewSource(
+    sub: Omit<ProfileItem, 'id' | 'updatedAt' | 'status' | 'nodeCount'>,
+    signal?: AbortSignal,
+    forceIp = false
+  ): Promise<IpSourcePreview | null> {
     if (!sub.url && !sub.filePath) throw new Error('请指定远程订阅或本地文件');
     const source = await readSubscriptionSource({
       ...sub, id: 'preview', updatedAt: '', status: 'ok', nodeCount: 0,
     }, { ...this.fetchOptions(sub), signal });
     if (signal?.aborted) throw new Error('已停止读取订阅。');
     if (!source.success || !source.rawText?.trim()) throw new Error(redactLog(source.error || '订阅内容为空'));
-    const list = readIpList(source.rawText);
+    const list = await readIpListAsync(source.rawText, signal);
+    if (!list || signal?.aborted) throw new Error('已停止读取订阅。');
     clearTimeout(this.preview?.expires);
     this.preview = {
+      id: randomUUID(),
       key: JSON.stringify([sub.type, sub.url, sub.filePath]),
       source,
+      list: list.detected || forceIp ? list : undefined,
       expires: setTimeout(() => { this.preview = undefined; }, 120000).unref(),
     };
-    return list.detected ? list.summary : null;
+    return list.detected || forceIp ? { ...list.summary, previewId: this.preview.id } : null;
+  }
+
+  // 只使用本次读取的内容。切换选项不重新访问文件、网络或探测代理。
+  public previewIpOptions(previewId: string, options: IpImport) {
+    const preview = this.preview;
+    if (!preview?.list || preview.id !== previewId) return null;
+    const template = options.mode === 'template'
+      ? this.storage.getNodes().find(node => node.id === options.templateId) : undefined;
+    if (options.mode === 'template' && !template) throw new Error('母节点已不可用，请重新选择。');
+    return summarizeIpList(preview.list, options, template?.port);
   }
 
   public async updateSubscription(
     id: string,
-    options?: { skipSync?: boolean; initialResult?: FetchSubscriptionResult }
-  ): Promise<{ success: boolean; error?: string }> {
+    options?: { skipSync?: boolean; scheduled?: boolean; initialResult?: FetchSubscriptionResult }
+  ): Promise<UpdateResult> {
     const initialTarget = this.storage.getSubscriptions().find(s => s.id === id);
     if (!initialTarget) {
       return { success: false, error: `未找到 ID 为 ${id} 的订阅配置` };
@@ -276,14 +295,11 @@ export class SubscriptionManager {
     const task = (async () => {
       const fetchSnapshot = { ...initialTarget };
       this.candidates.delete(id);
-      this.mutateSubscriptionInStorage(id, (sub) => ({
-        ...sub,
+      this.updateFetchStatus(id, skipSync, {
         status: 'updating',
         failureStage: undefined,
-        canRetryApply: undefined,
         errorMessage: undefined,
-      }));
-      this.onDataChangedCallback?.();
+      });
 
       let fetchResult: FetchSubscriptionResult;
       try {
@@ -297,9 +313,10 @@ export class SubscriptionManager {
       // 取消后仍可能收到响应。成功、失败和超时都必须在同步写回前核对来源，覆盖 A → B → A。
       const current = this.storage.getSubscriptions().find(s => s.id === id);
       if (!current) return { success: false, error: '订阅在更新期间已被删除' };
-      if (controller.signal.aborted || (current.sourceRevision ?? 0) !== revision || current.url !== fetchSnapshot.url) {
+      if ((current.sourceRevision ?? 0) !== revision || current.url !== fetchSnapshot.url) {
         return { success: false, error: '订阅地址已变更，已忽略旧请求' };
       }
+      if (controller.signal.aborted) return { success: false, cancelled: true, error: '已停止本次刷新' };
       const now = Date.now();
       const dateObj = new Date(now);
       const pad = (n: number) => String(n).padStart(2, '0');
@@ -310,6 +327,9 @@ export class SubscriptionManager {
         this.candidates.set(id, {
           nodeCount: fetchResult.nodes.length,
           skippedEndpoints: fetchResult.skippedEndpoints,
+          retainedEndpoints: fetchResult.retainedEndpoints,
+          ipReview: fetchResult.ipReview,
+          nodesSourceRevision: revision,
           lastUpdateAt: now,
           updatedAt: localTimeStr,
           userInfo: fetchResult.userInfo,
@@ -318,22 +338,20 @@ export class SubscriptionManager {
         return skipSync ? { success: true } : this.applyUpdates([id]);
       } else {
         const message = redactLog(fetchResult.error || '没有可用的节点，保留上次的订阅结果');
-        const saved = this.mutateSubscriptionInStorage(id, (sub) => ({
-          ...sub,
+        const saved = this.updateFetchStatus(id, skipSync, {
           lastCheckAt: now,
           status: 'error',
           failureStage: fetchResult.failureStage ?? 'fetch',
           errorMessage: message,
-        }));
+        });
         if (!saved) {
           return { success: false, error: '订阅在更新期间已被删除' };
         }
-        this.onDataChangedCallback?.();
         return { success: false, error: message };
       }
     })();
 
-    this.inFlightUpdates.set(id, { revision, controller, skipSync, task });
+    this.inFlightUpdates.set(id, { revision, controller, skipSync, task, scheduled: !!options?.scheduled });
     try {
       return await task;
     } finally {
@@ -360,6 +378,7 @@ export class SubscriptionManager {
       while (cursor < targetIds.length) {
         const subId = targetIds[cursor++];
         try {
+          if (!this.storage.getSubscriptions().some(s => s.id === subId && s.enabled !== false)) continue;
           const res = await this.updateSubscription(subId, { skipSync: true });
           if (res.success) ready.push(subId);
           else failure = res.error || '部分订阅更新失败';
@@ -370,11 +389,31 @@ export class SubscriptionManager {
       }
     });
 
-    await Promise.all(workers);
+    // 慢批次只额外保存一次拉取进度。短批次直接由应用前的保存合并，避免按源反复加密整库。
+    const checkpoint = setTimeout(() => {
+      try {
+        this.storage.flushSubscriptionProgress();
+      } catch {
+        console.warn('[SubscriptionManager] 保存刷新进度失败，将在批次结束时重试');
+      }
+    }, 300);
+    try {
+      await Promise.all(workers);
+    } finally {
+      clearTimeout(checkpoint);
+    }
 
-    const result = ready.length ? await this.applyUpdates(ready) : { success: true };
-    if (!result.success) return result;
-    return failure ? { success: false, error: failure } : result;
+    try {
+      if (ready.length) {
+        const result = await this.applyUpdates(ready, { batch: true });
+        if (!result.success) return result;
+      }
+      return failure ? { success: false, error: failure } : { success: true };
+    } finally {
+      // 全部拉取失败或候选已失效时不会进入内核应用阶段，仍须提交失败原因与退避时间。
+      this.storage.flushSubscriptionProgress();
+      if (!ready.length) this.onDataChangedCallback?.();
+    }
   }
 
   /**
@@ -382,22 +421,27 @@ export class SubscriptionManager {
    */
   public async addSubscription(
     subData: Omit<ProfileItem, 'id' | 'updatedAt' | 'status' | 'nodeCount'>,
-    progress?: ImportProgress
+    progress?: ImportProgress,
+    previewId?: string
   ): Promise<ProfileItem> {
     const id = `sub-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const key = JSON.stringify([subData.type, subData.url, subData.filePath]);
-    const preparedSource = this.preview?.key === key ? this.preview.source : undefined;
-    if (preparedSource) {
-      clearTimeout(this.preview?.expires);
-      this.preview = undefined;
+    const preview = this.preview?.key === key ? this.preview : undefined;
+    if (previewId !== undefined && (!preview || preview.id !== previewId)) {
+      throw new Error(IP_PREVIEW_EXPIRED);
     }
+    const preparedSource = preview?.source;
     let initialResult: FetchSubscriptionResult | undefined;
     if (subData.ipImport || preparedSource) {
       initialResult = await this.fetcher({
         ...subData, id, nodeCount: 0, updatedAt: '', status: 'updating',
-      }, { ...this.fetchOptions(subData), ...progress, preparedSource });
+      }, { ...this.fetchOptions(subData), ...progress, preparedSource, preparedIpList: preview?.list });
       if (progress?.signal?.aborted) throw new Error('已停止识别，未添加订阅。');
       if (!initialResult.success) throw new Error(redactLog(initialResult.error || '未解析到有效节点'));
+    }
+    if (preview && this.preview === preview) {
+      clearTimeout(preview.expires);
+      this.preview = undefined;
     }
 
     const newSub: ProfileItem = {
@@ -469,9 +513,12 @@ export class SubscriptionManager {
       nextSub.errorMessage = undefined;
       nextSub.lastCheckAt = undefined;
       nextSub.skippedEndpoints = undefined;
+      nextSub.retainedEndpoints = undefined;
+      nextSub.ipReview = undefined;
     }
+    const stopScheduled = !sourceChanged && payload.autoUpdateInterval === 0 && this.inFlightUpdates.get(payload.id)?.scheduled;
     const updatedList = [...subs];
-    updatedList[idx] = nextSub;
+    updatedList[idx] = stopScheduled ? this.stopAutoRefresh(nextSub) : nextSub;
     this.storage.saveSubscriptions(updatedList);
     if (sourceChanged) {
       this.candidates.delete(payload.id);
@@ -483,7 +530,7 @@ export class SubscriptionManager {
       this.rescheduleScheduler(true);
     }
 
-    return nextSub;
+    return updatedList[idx];
   }
 
   // 只迁移可证明归属且有相同内联副本的独占旧缓存。数据库及镜像已加密后才执行。
@@ -560,13 +607,36 @@ export class SubscriptionManager {
     this.onDataChangedCallback?.();
   }
 
-  /**
-   * 切换订阅启用 (聚合开关)
-   */
+  // 只在拉取或等待批量应用时允许停止，不能撤销正在提交给内核的配置。
+  private stopAutoRefresh(sub: ProfileItem): ProfileItem {
+    if (sub.status !== 'updating' || sub.ipImport?.mode !== 'proxy' || sub.ipImport.protocol !== 'auto') return sub;
+    this.inFlightUpdates.get(sub.id)?.controller.abort();
+    this.candidates.delete(sub.id);
+    return {
+      ...sub, status: 'error', failureStage: 'cancelled', lastCheckAt: Date.now(), canRetryApply: undefined,
+      errorMessage: '本次刷新已停止，未应用本轮结果。',
+    };
+  }
+
+  public cancelRefresh(id: string): boolean {
+    const subs = this.storage.getSubscriptions();
+    const index = subs.findIndex(s => s.id === id);
+    if (index < 0) return false;
+    const stopped = this.stopAutoRefresh(subs[index]);
+    if (stopped === subs[index]) return false;
+    const next = [...subs];
+    next[index] = stopped;
+    this.storage.saveSubscriptions(next);
+    this.onDataChangedCallback?.();
+    return true;
+  }
+
   public async toggleSubscription(id: string): Promise<void> {
-    const subs = this.storage.getSubscriptions().map((s) =>
-      s.id === id ? { ...s, enabled: !s.enabled } : s
-    );
+    const subs = this.storage.getSubscriptions().map(s => {
+      if (s.id !== id) return s;
+      const enabled = s.enabled === false;
+      return { ...(enabled ? s : this.stopAutoRefresh(s)), enabled };
+    });
     this.storage.saveSubscriptions(subs);
     await this.reaggregateAndSyncCore();
     this.rescheduleScheduler(false);
@@ -582,11 +652,11 @@ export class SubscriptionManager {
     if (!this.mihomo.getStatus().running) {
       return Promise.resolve({ success: false, error: '请先启动代理核心，再重试应用。' });
     }
-    this.retryInFlight = this.applyUpdates(ids, true).finally(() => { this.retryInFlight = undefined; });
+    this.retryInFlight = this.applyUpdates(ids, { retry: true }).finally(() => { this.retryInFlight = undefined; });
     return this.retryInFlight;
   }
 
-  private async applyUpdates(ids: string[], retry = false): Promise<UpdateResult> {
+  private async applyUpdates(ids: string[], { retry = false, batch = false } = {}): Promise<UpdateResult> {
     const targets = new Set(ids);
     const subs = this.storage.getSubscriptions();
     // 单条与批量刷新可能共享同一次下载。失败的候选只能由显式重试重新提交。
@@ -594,17 +664,19 @@ export class SubscriptionManager {
       (retry ? s.canRetryApply : s.status === 'updating'));
     if (ready.length) {
       const selected = new Set(ready);
-      this.storage.saveSubscriptions(subs.map(s => selected.has(s) ? {
+      const next: ProfileItem[] = subs.map(s => selected.has(s) ? {
         ...s, lastCheckAt: Date.now(), status: 'applying', errorMessage: undefined,
         failureStage: undefined, canRetryApply: undefined,
-      } : s));
-      this.onDataChangedCallback?.();
+      } : s);
+      this.storage.saveSubscriptions(next);
+      if (batch) this.reportProgress(next.filter((_, index) => selected.has(subs[index])));
+      else this.onDataChangedCallback?.();
       await this.reaggregateAndSyncCore();
     } else if (this.syncInFlightPromise) {
       await this.syncInFlightPromise;
     }
     const latest = this.storage.getSubscriptions().filter(s => targets.has(s.id));
-    const failed = latest.find(s => s.status !== 'ok');
+    const failed = latest.find(s => s.status !== 'ok' && s.status !== 'partial');
     if (failed || latest.length !== targets.size) {
       return { success: false, error: failed?.errorMessage || '订阅已变更，本次更新未应用' };
     }
@@ -713,7 +785,7 @@ export class SubscriptionManager {
           errorMessage: '已下载，应用失败：' + error,
         };
         return {
-          ...sub, ...candidate, status: 'ok', failureStage: undefined, errorMessage: undefined,
+          ...sub, ...candidate, status: candidate.ipReview ? 'partial' : 'ok', failureStage: undefined, errorMessage: undefined,
           canRetryApply: undefined, lastAppliedAt: running && sub.enabled !== false ? confirmedAt : undefined,
         };
       }));

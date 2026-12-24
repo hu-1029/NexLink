@@ -18,6 +18,7 @@ import {
   resolveSelectedNodeName,
 } from '../../shared/constants';
 import { mihomoManager } from '../core/mihomo-process';
+import { installGeoUpdate, runGeoHotUpdate } from '../core/rule-files';
 import { tunServiceManager, verifyMihomoInstallSource } from '../network/service-manager';
 import { isCurrentProcessAdmin } from '../network/tun-checker';
 import { createProxyTlsSocket } from '../network/wintun-manager';
@@ -1172,24 +1173,7 @@ export class CoreUpdaterService {
     }
   }
 
-  private async writeGeoFileAtomically(targetPath: string, fileName: string, buf: Buffer): Promise<void> {
-    if (fs.existsSync(targetPath) && fs.lstatSync(targetPath).isSymbolicLink()) {
-      throw new Error(`${fileName} 目标路径为符号链接，已拒绝覆盖`);
-    }
-    const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}`;
-    try {
-      fs.writeFileSync(tmpPath, buf);
-      fs.renameSync(tmpPath, targetPath);
-    } finally {
-      if (fs.existsSync(tmpPath)) {
-        try {
-          fs.unlinkSync(tmpPath);
-        } catch {
-          // ignore cleanup failure
-        }
-      }
-    }
-  }
+  private updatingGeo = false;
 
   /**
    * 更新 GeoIP / GeoSite 规则库：核心运行时优先走 Mihomo 热更新 API（免重启）；未运行时离线同步拉取 geoip.metadb 与 geosite.dat
@@ -1197,10 +1181,16 @@ export class CoreUpdaterService {
   public async updateGeoDatabases(options?: {
     fetchBuffer?: (url: string) => Promise<Buffer>;
   }): Promise<{ success: boolean; message: string }> {
+    if (this.updatingGeo) return { success: false, message: '规则库正在更新，请稍后重试' };
+    this.updatingGeo = true;
     try {
       const status = mihomoManager.getStatus();
+      const runtimeDir = mihomoManager.getRuntimeDir();
       if (status.running && !options?.fetchBuffer) {
-        const apiRes = await mihomoManager.getApiClient().updateGeoDatabases();
+        // 特权服务使用独立目录，不将客户端目录的文件标记为服务更新。
+        const update = () => mihomoManager.getApiClient().updateGeoDatabases();
+        const apiRes = status.coreRunMode !== 'service' && runtimeDir
+          ? await runGeoHotUpdate(runtimeDir, update) : await update();
         if (apiRes.ok) {
           return {
             success: true,
@@ -1211,7 +1201,6 @@ export class CoreUpdaterService {
       }
 
       // 核心未运行时，离线同步下载最新 geoip.metadb 与 geosite.dat 到运行时目录
-      const runtimeDir = mihomoManager.getRuntimeDir();
       if (!runtimeDir) {
         throw new Error('运行时目录未初始化');
       }
@@ -1247,16 +1236,7 @@ export class CoreUpdaterService {
       }
 
       fs.mkdirSync(runtimeDir, { recursive: true });
-      const geoIpPath = path.join(runtimeDir, 'geoip.metadb');
-      const geoSitePath = path.join(runtimeDir, 'geosite.dat');
-      if (fs.existsSync(geoIpPath) && fs.lstatSync(geoIpPath).isSymbolicLink()) {
-        throw new Error('geoip.metadb 目标路径为符号链接，已拒绝覆盖');
-      }
-      if (fs.existsSync(geoSitePath) && fs.lstatSync(geoSitePath).isSymbolicLink()) {
-        throw new Error('geosite.dat 目标路径为符号链接，已拒绝覆盖');
-      }
-      await this.writeGeoFileAtomically(geoIpPath, 'geoip.metadb', geoIpBuf);
-      await this.writeGeoFileAtomically(geoSitePath, 'geosite.dat', geoSiteBuf);
+      installGeoUpdate(runtimeDir, geoIpBuf, geoSiteBuf);
 
       const totalMb = ((geoIpBuf.length + geoSiteBuf.length) / (1024 * 1024)).toFixed(1);
       return {
@@ -1268,6 +1248,8 @@ export class CoreUpdaterService {
         success: false,
         message: err?.message || '更新 Geo 规则库失败，请确认网络或先开启代理后重试',
       };
+    } finally {
+      this.updatingGeo = false;
     }
   }
 }

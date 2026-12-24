@@ -20,6 +20,7 @@ import { ensureWintunDriver, getWintunStatus, type WintunDriverStatus } from '..
 import { systemProxyManager } from '../network/system-proxy';
 import { storageManager } from '../storage/store';
 import { MihomoApiClient } from './api-client';
+import { syncRules } from './rule-files';
 import { buildMihomoConfig, type DerivedPortsConfig } from './config-builder';
 import { validateMihomoConfig } from './config-validator';
 import { MihomoLogBuffer, redactLog } from './log-buffer';
@@ -248,18 +249,11 @@ export class MihomoProcessManager {
   }
 
   /**
-   * 确保地理规则库文件存在于运行时目录并保持最新
+   * 地理规则库独立于驱动同步，不按文件时间或大小覆盖在线更新。
    */
   private ensureRules(rulesDir: string, destDir: string): void {
-    if (!fs.existsSync(rulesDir)) return;
     try {
-      const files = fs.readdirSync(rulesDir);
-      for (const file of files) {
-        if (file === '.gitkeep') continue;
-        const src = path.join(rulesDir, file);
-        const dst = path.join(destDir, file);
-        this.copyIfNewerOrMissing(src, dst);
-      }
+      syncRules(rulesDir, destDir);
     } catch (err: any) {
       console.warn('[MihomoProcess] 同步规则文件警告:', err.message);
     }

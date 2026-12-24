@@ -7,6 +7,7 @@ import type {
   CoreStatus,
   ProfileItem,
   ProxyNode,
+  SubscriptionProgress,
   SystemProxyConfig,
   TrafficPeriodSummary,
 } from '../../shared/types';
@@ -21,6 +22,7 @@ import {
 } from '../network/service-manager';
 import { storageManager, subscriptionSummary, type AppPersistedState } from '../storage/store';
 import { subscriptionManager } from '../subscription/manager';
+import { DetectionBatch } from '../subscription/detection-batch';
 import { resolveSafeLocalProfilePath } from '../subscription/fetcher';
 import { buildMihomoConfig } from '../core/config-builder';
 import { smartParse } from '../../services/importer/smart-importer';
@@ -213,6 +215,11 @@ export function sanitizeAndValidateSubAddPayload(subData: unknown, baseDir: stri
 
   const safeSubData: Record<string, any> = { ...subData };
   delete safeSubData.managedCache;
+  delete safeSubData.nodes;
+  delete safeSubData.nodesSourceRevision;
+  delete safeSubData.ipReview;
+  delete safeSubData.retainedEndpoints;
+  delete safeSubData.skippedEndpoints;
   const subType =
     safeSubData.type === 'local' ? 'local' : safeSubData.type === 'remote' ? 'remote' : null;
   if (!subType) {
@@ -409,8 +416,22 @@ export function registerIpcHandlers(
     }
   );
 
-  // 绑定订阅与存储数据变更同步推送
+  // 同一窗口内只发送每个订阅的最新状态。完整快照已经包含这些变更，不能再补发旧进度。
+  const pendingProgress = new Map<string, SubscriptionProgress>();
+  let progressTimer: NodeJS.Timeout | undefined;
+  subscriptionManager.setOnRefreshProgress(changes => {
+    for (const change of changes) pendingProgress.set(change.id, change);
+    progressTimer ??= setTimeout(() => {
+      progressTimer = undefined;
+      const progress = [...pendingProgress.values()];
+      pendingProgress.clear();
+      if (!mainWindow.isDestroyed()) mainWindow.webContents.send(IPC_CHANNELS.SUB_REFRESH_PROGRESS, progress);
+    }, 40);
+  });
   subscriptionManager.setOnDataChanged(() => {
+    clearTimeout(progressTimer);
+    progressTimer = undefined;
+    pendingProgress.clear();
     if (!mainWindow.isDestroyed()) {
       mainWindow.webContents.send(IPC_CHANNELS.DATA_SYNC, storageManager.getRendererData());
     }
@@ -700,41 +721,62 @@ export function registerIpcHandlers(
     return (await subscriptionManager.updateAllSubscriptions()).success;
   });
   ipcMain.handle(IPC_CHANNELS.SUB_RETRY_APPLY, () => subscriptionManager.retryApply());
+  ipcMain.handle(IPC_CHANNELS.SUB_IP_REVIEW, (_, id: string, version: number, page: number) => {
+    if (!Number.isSafeInteger(page) || page < 0 || !Number.isFinite(version)) return;
+    const sub = storageManager.getSubscriptions().find(s => s.id === id);
+    if (!sub?.ipReview || sub.status !== 'partial' || sub.lastUpdateAt !== version) return;
+    const { entries, previousCount, previousUpdatedAt } = sub.ipReview;
+    const size = 20;
+    const start = page * size;
+    if (start >= entries.length) return;
+    return {
+      previousCount, previousUpdatedAt, page, pages: Math.ceil(entries.length / size),
+      entries: entries.slice(start, start + size).map(({ address, retainedProtocol }) => ({ address, retainedProtocol })),
+    };
+  });
 
-  const imports = new Map<number, AbortController>();
-  async function runImport<T>(sender: Electron.WebContents, run: (signal: AbortSignal) => Promise<T>) {
+  ipcMain.handle(IPC_CHANNELS.SUB_CANCEL_REFRESH, (_, id: string) => subscriptionManager.cancelRefresh(id));
+  const imports = new Map<number, { controller: AbortController; batch: DetectionBatch }>();
+  async function runImport<T>(sender: Electron.WebContents, run: (signal: AbortSignal, batch: DetectionBatch) => Promise<T>) {
     const id = sender.id;
     if (imports.has(id)) throw new Error('已有正在处理的订阅。');
     const controller = new AbortController();
-    imports.set(id, controller);
+    const batch = new DetectionBatch();
+    imports.set(id, { controller, batch });
     const abort = () => controller.abort();
     sender.once('destroyed', abort);
     try {
-      return await run(controller.signal);
+      return await run(controller.signal, batch);
     } finally {
       sender.removeListener('destroyed', abort);
       imports.delete(id);
     }
   }
   ipcMain.handle(IPC_CHANNELS.SUB_CANCEL_IMPORT, ({ sender }) => {
-    imports.get(sender.id)?.abort();
+    imports.get(sender.id)?.controller.abort();
   });
-  ipcMain.handle(IPC_CHANNELS.SUB_PREVIEW_SOURCE, async ({ sender }, data: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.SUB_PAUSE_IMPORT, ({ sender }, paused: boolean) => {
+    return typeof paused === 'boolean' && !!imports.get(sender.id)?.batch.setPaused(paused);
+  });
+  ipcMain.handle(IPC_CHANNELS.SUB_PREVIEW_SOURCE, async ({ sender }, data: unknown, forceIp?: boolean) => {
     const sub = sanitizeAndValidateSubAddPayload(data, storageManager.getBaseDir());
-    return runImport(sender, signal => subscriptionManager.previewSource(sub, signal));
+    return runImport(sender, signal => subscriptionManager.previewSource(sub, signal, forceIp === true));
   });
-  ipcMain.handle(IPC_CHANNELS.SUB_ADD, async ({ sender }, subData: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.SUB_PREVIEW_IP_OPTIONS, (_, previewId: string, options: unknown) =>
+    subscriptionManager.previewIpOptions(previewId, validateIpImport(options))
+  );
+  ipcMain.handle(IPC_CHANNELS.SUB_ADD, async ({ sender }, subData: unknown, previewId?: string) => {
     const safeSubData = sanitizeAndValidateSubAddPayload(subData, storageManager.getBaseDir());
     if (!safeSubData.ipImport) return subscriptionSummary(await subscriptionManager.addSubscription(safeSubData));
     let last = 0;
-    return subscriptionSummary(await runImport(sender, signal => subscriptionManager.addSubscription(safeSubData, {
-      signal,
+    return subscriptionSummary(await runImport(sender, (signal, batch) => subscriptionManager.addSubscription(safeSubData, {
+      signal, batch,
       onProgress: safeSubData.ipImport.protocol !== 'auto' ? undefined : (done, total) => {
         if (sender.isDestroyed() || (done !== total && Date.now() - last < 100)) return;
         last = Date.now();
         sender.send(IPC_CHANNELS.SUB_IMPORT_PROGRESS, done, total);
       },
-    })));
+    }, previewId)));
   });
 
   ipcMain.handle(IPC_CHANNELS.SUB_GET_SOURCE, (_, id: string) => {

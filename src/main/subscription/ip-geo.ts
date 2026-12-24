@@ -5,16 +5,18 @@ import { Reader, type CountryResponse } from 'mmdb-lib';
 import type { ProxyNode } from '../../shared/types';
 
 const countries = new Intl.DisplayNames(['zh-CN'], { type: 'region' });
-const cache = new Map<string, { file: string; modified: number; reader: Reader<CountryResponse> }>();
+const cache = new Map<string, { file: string; version: string; reader: Reader<CountryResponse> }>();
 
 function openReader(baseDir: string, name: string) {
   const file = path.resolve(baseDir, '../runtime', name);
   try {
-    const modified = fs.statSync(file).mtimeMs;
+    // 原子替换可能保留原修改时间，文件标识变化时也必须重新打开。
+    const stat = fs.statSync(file, { bigint: true });
+    const version = `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}`;
     const cached = cache.get(name);
-    if (cached?.file === file && cached.modified === modified) return cached.reader;
+    if (cached?.file === file && cached.version === version) return cached.reader;
     const reader = new Reader<CountryResponse>(fs.readFileSync(file));
-    cache.set(name, { file, modified, reader });
+    cache.set(name, { file, version, reader });
     return reader;
   } catch {
     return null;

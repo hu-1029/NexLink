@@ -11,6 +11,7 @@ import type { ProxyNode } from '../../shared/types';
 import { MihomoApiClient } from '../core/api-client';
 import { isPortAvailable } from '../core/mihomo-process';
 import { proxyNodeToMihomo } from '../../services/converter/mihomo-generator';
+import { createNodeNameAllocator } from '../../services/node/dedup';
 import { isValidPort, isValidServer } from '../../services/node/node-utils';
 import { getPreferredPhysicalIPv4 } from '../network/interface-utils';
 
@@ -74,7 +75,7 @@ async function allocateFreePort(startPort: number): Promise<number> {
   });
 }
 
-function buildSpeedTestMihomoConfig(
+export function buildSpeedTestMihomoConfig(
   nodes: ProxyNode[],
   mixedPort: number,
   apiPort: number,
@@ -82,7 +83,7 @@ function buildSpeedTestMihomoConfig(
   physicalIface?: string
 ): { yamlText: string; idToName: Map<string, string> } {
   const proxies: Record<string, any>[] = [];
-  const usedNames = new Set<string>(['DIRECT', 'REJECT', 'GLOBAL', 'SPEEDTEST']);
+  const allocateName = createNodeNameAllocator(new Set(['DIRECT', 'REJECT', 'GLOBAL', 'SPEEDTEST']));
   const idToName = new Map<string, string>();
 
   for (const node of nodes) {
@@ -91,13 +92,7 @@ function buildSpeedTestMihomoConfig(
     }
     try {
       const mihomoProxy = proxyNodeToMihomo(node);
-      let uniqueName = (mihomoProxy.name || node.name || node.id).trim();
-      if (usedNames.has(uniqueName)) {
-        let suffix = 2;
-        while (usedNames.has(`${uniqueName} (${suffix})`)) suffix++;
-        uniqueName = `${uniqueName} (${suffix})`;
-      }
-      usedNames.add(uniqueName);
+      const uniqueName = allocateName((mihomoProxy.name || node.name || node.id).trim());
       mihomoProxy.name = uniqueName;
       proxies.push(mihomoProxy);
       idToName.set(node.id, uniqueName);
