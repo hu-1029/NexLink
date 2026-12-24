@@ -6,6 +6,10 @@ import type { ProxyChain, ProxyNode } from './types';
 
 export const DEFAULT_CORE_VERSION = 'v1.19.29';
 export const IP_DETECTION_LIMIT_MS = 60_000;
+export const DOWNLOAD_MODES = {
+  standard: { label: '标准', bytes: 15 * 1024 * 1024, windowMs: 4000 },
+  light: { label: '小流量', bytes: 1024 * 1024, windowMs: 2000 },
+} as const;
 export const DEFAULT_CORE_DISPLAY_VERSION = `Mihomo Meta ${DEFAULT_CORE_VERSION}`;
 
 export const PROXY_GROUP_SELECT = '🚀 节点选择';

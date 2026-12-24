@@ -360,7 +360,7 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
           { name, server, port, type }, method, isRunning ? 3000 : 2500
         ).catch(() => -1);
         const delay = Number.isFinite(value) && value > 0 ? value : -1;
-        measured.set(node, { ...node, delay, delayMethod: nodeDelayMethod(method, type), isAlive: delay > 0 });
+        measured.set(node, { ...node, delay, delayMethod: nodeDelayMethod(method, type), delayTestedAt: Date.now(), isAlive: delay > 0 });
       }, superseded);
       if (superseded()) return;
 
@@ -575,6 +575,11 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
     const geo = detectCountry(nextName, nextServer);
     const draftNode: ProxyNode = {
       ...target,
+      ...(nextServer !== target.server || nextPort !== target.port ||
+        JSON.stringify(nextProtocolConfig) !== JSON.stringify(target.protocolConfig ?? {}) ? {
+          delay: undefined, delayMethod: undefined, delayTestedAt: undefined,
+          isAlive: undefined, downloadSpeed: undefined, downloadTest: undefined,
+        } : {}),
       name: nextName,
       server: nextServer,
       port: nextPort,

@@ -1,0 +1,3 @@
+resources/rules/geoip.metadb binary
+resources/rules/geosite.dat binary
+resources/rules-manifest.json text eol=crlf

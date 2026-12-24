@@ -1,3 +1,4 @@
+import { createTestRuntime } from '../fixtures/test-runtime';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'fs';
@@ -6,25 +7,10 @@ import { buildMihomoConfig } from '../../src/main/core/config-builder';
 import { validateMihomoConfig } from '../../src/main/core/config-validator';
 import { MOCK_NODES } from '../fixtures/mockData';
 
-const runtimeDir = path.resolve('data/runtime');
-const rulesDir = path.resolve('resources/rules');
 const mihomoExe = path.resolve('resources/mihomo/mihomo.exe');
 
-// 确保测试前规则文件就绪
-function prepareRules() {
-  fs.mkdirSync(runtimeDir, { recursive: true });
-  for (const file of fs.readdirSync(rulesDir)) {
-    if (file === '.gitkeep') continue;
-    const src = path.join(rulesDir, file);
-    const dst = path.join(runtimeDir, file);
-    if (!fs.existsSync(dst)) {
-      fs.copyFileSync(src, dst);
-    }
-  }
-}
-
 test('Mihomo 核心配置生成与真实预检校验测试', async (t) => {
-  prepareRules();
+  const runtimeDir = createTestRuntime();
 
   await t.test('1. 正确生成包含真实多协议节点的完整 config.yaml', () => {
     const yamlConfig = buildMihomoConfig({

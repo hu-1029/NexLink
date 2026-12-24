@@ -47,6 +47,6 @@ export default [
     },
   },
   {
-    ignores: ['dist/**', 'dist-electron/**', 'node_modules/**', 'resources/**', 'release/**'],
+    ignores: ['dist/**', 'dist-electron/**', 'node_modules/**', 'resources/**', 'release/**', '.qa-*/**'],
   },
 ];

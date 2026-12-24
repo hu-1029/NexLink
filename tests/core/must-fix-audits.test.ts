@@ -1,3 +1,4 @@
+import os from 'node:os';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'fs';
@@ -238,7 +239,7 @@ describe('7项核心硬伤缺陷修复专项测试 (Must-Fix Audit Verification)
   });
 
   it('8. 新增问题专项：删除订阅安全防线，杜绝误删用户外部原文件与 profiles-evil 越权删除', async () => {
-    const baseDir = path.join(process.cwd(), 'temp_test_storage_' + Date.now());
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'test-storage-'));
     const profilesDir = path.join(baseDir, 'profiles');
     const evilDir = path.join(baseDir, 'profiles-evil');
     fs.mkdirSync(profilesDir, { recursive: true });

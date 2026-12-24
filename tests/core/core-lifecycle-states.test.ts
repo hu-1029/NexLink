@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import net from 'node:net';
+import { allocateFreePort } from '../fixtures/test-runtime';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
@@ -15,25 +15,6 @@ import type { CoreLifecycleState, CoreStatus } from '../../src/shared/types';
 import { isolateCoreNetwork } from '../fixtures/isolate-core-network';
 
 const { restore, restoreSync } = isolateCoreNetwork();
-
-async function allocateFreePort(avoidPorts: number[] = []): Promise<number> {
-  for (let i = 0; i < 10; i++) {
-    const port = await new Promise<number>((resolve, reject) => {
-      const server = net.createServer();
-      server.unref();
-      server.on('error', reject);
-      server.listen(0, '127.0.0.1', () => {
-        const addr = server.address();
-        const assigned = typeof addr === 'object' && addr ? addr.port : 0;
-        server.close((err) => (err ? reject(err) : resolve(assigned)));
-      });
-    });
-    if (port > 0 && port <= 65533 && !avoidPorts.includes(port)) {
-      return port;
-    }
-  }
-  throw new Error('无法分配到空闲测试端口');
-}
 
 describe('核心四态 (stopped / starting / running / stopping) 状态机与展示文案测试', () => {
   it('1. 共享辅助函数正确解析四态并兼容缺失 state 字段的旧状态对象', () => {

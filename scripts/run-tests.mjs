@@ -1,41 +1,45 @@
 /* global process, console */
-import { spawnSync } from 'child_process';
-import fs from 'fs';
-import path from 'path';
-import { fileURLToPath } from 'url';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { root, selectFiles, systemRunId } from './test-groups.mjs';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const rootDir = path.resolve(__dirname, '..');
-const testsDir = path.join(rootDir, 'tests');
-
-function collectTestFiles(dir, result = []) {
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    const fullPath = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      collectTestFiles(fullPath, result);
-    } else if (entry.isFile() && entry.name.endsWith('.test.ts')) {
-      result.push(path.relative(rootDir, fullPath));
-    }
+function run() {
+  const [group = 'unit', ...args] = process.argv.slice(2);
+  const list = args[0] === '--list';
+  const files = selectFiles(group, list ? args.slice(1) : args);
+  if (list) {
+    console.log(files.join('\n'));
+    return 0;
   }
-  return result;
+  if (group === 'system') systemRunId(process.platform, process.env);
+  if (group !== 'unit' && (process.platform !== 'win32' || !fs.existsSync(path.join(root, 'resources/mihomo/mihomo.exe')))) {
+    throw new Error('Integration tests require Windows and resources/mihomo/mihomo.exe');
+  }
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nx-'));
+  try {
+    const env = { ...process.env, TEMP: tmp, TMP: tmp, TMPDIR: tmp };
+    delete env.PSModulePath;
+    const flags = ['--import', 'tsx'];
+    if (group === 'unit') {
+      env.ELECTRON_OVERRIDE_DIST_PATH = tmp;
+      flags.push('--import', './tests/fixtures/offline.mjs');
+    }
+    const result = spawnSync(process.execPath, [...flags, '--test', '--test-concurrency=1', ...files], {
+      cwd: root, stdio: 'inherit', env,
+    });
+    if (result.error) throw result.error;
+    return result.status ?? 1;
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 });
+  }
 }
 
-const extraArgs = process.argv.slice(2);
-const testFiles = extraArgs.length > 0 ? extraArgs : collectTestFiles(testsDir).sort();
-
-if (testFiles.length === 0) {
-  console.error('[run-tests] No .test.ts files found under tests/');
-  process.exit(1);
+try {
+  process.exitCode = run();
+} catch (error) {
+  console.error('[run-tests]', error.message);
+  process.exitCode = 1;
 }
-
-const tsxCli = path.join(rootDir, 'node_modules', 'tsx', 'dist', 'cli.mjs');
-const childEnv = { ...process.env };
-delete childEnv.PSModulePath;
-const res = spawnSync(
-  process.execPath,
-  [tsxCli, '--test', '--test-concurrency=1', ...testFiles],
-  { cwd: rootDir, stdio: 'inherit', env: childEnv }
-);
-
-process.exit(res.status ?? 1);

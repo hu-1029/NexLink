@@ -1,0 +1,10 @@
+{
+  "geoip.metadb": {
+    "version": "Meta-geoip0-2026-08-08T22:55:57Z",
+    "sha256": "37f067a4f587682347ee5a8e1c8fdcc88bb37b5c401f44ed643057446297d906"
+  },
+  "geosite.dat": {
+    "version": "snapshot-8481629701db",
+    "sha256": "8481629701db6f547d4e1e1c4303c396588b9931de5d523dfb9fc9ab6c036024"
+  }
+}

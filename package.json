@@ -8,12 +8,17 @@
   "main": "dist-electron/main/index.js",
   "scripts": {
     "dev": "vite",
-    "prebuild": "node scripts/update-mihomo-hash.js",
+    "verify:rules": "tsx scripts/verify-rules.ts",
+    "verify:packages": "tsx scripts/verify-rules.ts --packages",
+    "prebuild": "npm run verify:rules && node scripts/update-mihomo-hash.js",
     "build": "tsc -b && vite build",
-    "test": "node scripts/run-tests.mjs",
+    "test": "node scripts/run-tests.mjs unit",
+    "test:unit": "node scripts/run-tests.mjs unit",
+    "test:loopback": "node scripts/run-tests.mjs loopback",
+    "test:system": "node scripts/run-tests.mjs system",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
-    "dist": "npm run build && electron-builder"
+    "dist": "npm run build && electron-builder && npm run verify:packages"
   },
   "build": {
     "appId": "com.nexlink.app",
@@ -31,7 +36,12 @@
         "from": "resources",
         "to": "resources",
         "filter": [
-          "**/*"
+          "icons/**/*",
+          "mihomo/mihomo.exe",
+          "mihomo/wintun.dll",
+          "rules-manifest.json",
+          "rules/geoip.metadb",
+          "rules/geosite.dat"
         ]
       },
       {

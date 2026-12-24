@@ -521,8 +521,9 @@ describe('Batch 1 IPC 边界与本地订阅沙箱安全防回归测试', () => {
 
       await connectReceived;
       controller.abort();
-      const bps = await measurePromise;
-      assert.strictEqual(bps, -1);
+      const result = await measurePromise;
+      assert.strictEqual(result.downloadSpeed, -1);
+      assert.strictEqual(result.downloadTest.end, 'cancelled');
 
       // 等待连接完全关闭并销毁（不超过 500ms）
       const deadline = Date.now() + 500;

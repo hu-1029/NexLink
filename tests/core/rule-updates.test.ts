@@ -215,7 +215,7 @@ test('F08 隔离目录使用随附规则和真实 Mihomo 连续两次预检更�
   const exe = path.resolve('resources/mihomo/mihomo.exe');
   const rules = path.resolve('resources/rules');
   if (process.platform !== 'win32' || !fs.existsSync(exe) ||
-      !['geoip.dat', 'geosite.dat', 'Country.mmdb'].every(name => fs.existsSync(path.join(rules, name)))) {
+      !['geoip.metadb', 'geosite.dat'].every(name => fs.existsSync(path.join(rules, name)))) {
     return t.skip('需要 Windows 内核及完整的本地规则库');
   }
   const { runtime, bundled, ip, site, restart, lookup } = fixture(t);

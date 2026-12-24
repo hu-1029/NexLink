@@ -24,6 +24,7 @@ build/*
 *.node
 *.mmdb
 *.dat
+!resources/rules/geosite.dat
 
 # Vite cache
 .vite/

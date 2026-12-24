@@ -122,7 +122,7 @@ describe('智能优选与订阅作用域故障转移测试 (auto-select)', () =>
     assert.strictEqual(computeDownloadSpeedBps(1024 * 1024 * 10, 2000), 5 * 1024 * 1024);
 
     assert.strictEqual(formatDownloadSpeedText(undefined), '测速');
-    assert.strictEqual(formatDownloadSpeedText(-1), '超时');
+    assert.strictEqual(formatDownloadSpeedText(-1), '失败');
     assert.strictEqual(formatDownloadSpeedText(512), '512 B/s');
     assert.strictEqual(formatDownloadSpeedText(850 * 1024), '850 KB/s');
     assert.strictEqual(formatDownloadSpeedText(12.5 * 1024 * 1024), '12.5 MB/s');

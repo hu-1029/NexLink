@@ -236,6 +236,29 @@ export type ProtocolConfig =
   | { type: 'http'; config: HttpProxyConfig }
   | { type: 'socks5'; config: Socks5ProxyConfig };
 
+export type DownloadMode = 'standard' | 'light';
+export type DownloadEnd = 'limit' | 'window' | 'complete' | 'core' | 'invalid' | 'selection'
+  | 'timeout' | 'tunnel' | 'transfer' | 'response' | 'content' | 'encoding' | 'insufficient' | 'cancelled';
+
+export interface DownloadTest {
+  testedAt: number;
+  mode: DownloadMode;
+  end: DownloadEnd;
+  source?: string;
+  status?: number;
+  attempts: number;
+  sampleBytes: number;
+  sampleMs: number;
+  delayMethod?: ProxyNode['delayMethod'];
+}
+
+export interface DownloadResult {
+  downloadSpeed: number;
+  downloadTest: DownloadTest;
+}
+
+export type SpeedTestProgress = DownloadResult & { nodeId: string; runId?: number };
+
 export interface ProxyNode {
   id: string;
   name: string;
@@ -243,8 +266,10 @@ export interface ProxyNode {
   server: string;
   port: number;
   delayMethod?: 'TCP' | 'ICMP' | 'CONNECT';
+  delayTestedAt?: number;
   delay?: number; // 未测速时必须为 undefined
   downloadSpeed?: number; // 下载速度 (字节/秒，-1 表示测速失败，undefined 表示未测速)
+  downloadTest?: DownloadTest;
   isAlive?: boolean;
   country?: string;
   countryCode?: string;

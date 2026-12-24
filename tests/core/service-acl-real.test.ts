@@ -1,3 +1,4 @@
+import { systemRunId } from '../../scripts/test-groups.mjs';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'fs';
@@ -13,7 +14,7 @@ describe('Windows 真实 ACL 链校验专项测试 (不注入任何假结果/Moc
 
     // 在标准受保护的 Program Files 根下建立测试目录与文件，父链（Program Files）在标准 Windows 上默认安全
     const programFiles = process.env['ProgramFiles'] || 'C:\\Program Files';
-    const testDir = path.join(programFiles, `NexLink_Acl_Test_${Date.now()}`);
+    const testDir = path.join(programFiles, `NexLink_Acl_Test_${systemRunId(process.platform, process.env)}`);
     const testFile = path.join(testDir, 'mihomo.exe');
 
     try {

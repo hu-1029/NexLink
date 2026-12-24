@@ -1,12 +1,12 @@
 /**
  * NexLink 阶段三：多协议与订阅解析引擎核心单元测试
- * 运行方式: node --experimental-strip-types tests/parser/protocol-parser.test.ts
+ * 运行方式: npm run test:loopback -- tests/parser/protocol-parser.test.ts
  */
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
 import fs from 'node:fs';
-import os from 'node:os';
+import { createTestRuntime } from '../fixtures/test-runtime';
 import path from 'node:path';
 
 import { isLikelyBase64, safeBase64Decode, safeBase64Encode } from '../../src/services/parser/base64';
@@ -703,18 +703,11 @@ describe('11. 全协议 URI 前缀补齐、漏参修复与 Mihomo 实机预检�
       apiSecret: 'test-secret',
     });
 
-    const mihomoBin = path.resolve(process.cwd(), 'resources', 'mihomo', 'mihomo.exe');
-    const runtimeDir = path.resolve(process.cwd(), 'data', 'runtime');
-    if (process.platform === 'win32' && fs.existsSync(mihomoBin) && fs.existsSync(runtimeDir)) {
-      const tmpConfig = path.join(os.tmpdir(), `nexlink-all-protocols-${Date.now()}.yaml`);
-      try {
-        fs.writeFileSync(tmpConfig, yamlConfig, 'utf8');
-        const check = await validateMihomoConfig(mihomoBin, tmpConfig, runtimeDir);
-        assert.strictEqual(check.valid, true, `Mihomo -t 预检失败: ${check.error}`);
-      } finally {
-        if (fs.existsSync(tmpConfig)) fs.unlinkSync(tmpConfig);
-      }
-    }
+    const runtimeDir = createTestRuntime();
+    const tmpConfig = path.join(runtimeDir, 'protocol.yaml');
+    fs.writeFileSync(tmpConfig, yamlConfig, 'utf8');
+    const check = await validateMihomoConfig(path.resolve('resources/mihomo/mihomo.exe'), tmpConfig, runtimeDir);
+    assert.strictEqual(check.valid, true, check.error);
   });
 
   it('7. P1-12：IPv6开关、DNS空数组兜底、VLESS Reality严格校验、WireGuard MTU与peers、VMess xhttp 实测校验', async () => {
@@ -837,18 +830,11 @@ describe('11. 全协议 URI 前缀补齐、漏参修复与 Mihomo 实机预检�
     assert.match(yamlConfig, /223\.5\.5\.5/);
     assert.match(yamlConfig, /1\.1\.1\.1/);
 
-    const mihomoBin = path.resolve(process.cwd(), 'resources', 'mihomo', 'mihomo.exe');
-    const runtimeDir = path.resolve(process.cwd(), 'data', 'runtime');
-    if (process.platform === 'win32' && fs.existsSync(mihomoBin) && fs.existsSync(runtimeDir)) {
-      const tmpConfig = path.join(os.tmpdir(), `nexlink-p1-12-${Date.now()}.yaml`);
-      try {
-        fs.writeFileSync(tmpConfig, yamlConfig, 'utf8');
-        const check = await validateMihomoConfig(mihomoBin, tmpConfig, runtimeDir);
-        assert.strictEqual(check.valid, true, `P1-12 Mihomo -t 预检失败: ${check.error}`);
-      } finally {
-        if (fs.existsSync(tmpConfig)) fs.unlinkSync(tmpConfig);
-      }
-    }
+    const runtimeDir = createTestRuntime();
+    const tmpConfig = path.join(runtimeDir, 'protocol.yaml');
+    fs.writeFileSync(tmpConfig, yamlConfig, 'utf8');
+    const check = await validateMihomoConfig(path.resolve('resources/mihomo/mihomo.exe'), tmpConfig, runtimeDir);
+    assert.strictEqual(check.valid, true, check.error);
   });
 
   it('P1-13: uri-serializer 全 15 种协议 node -> URI -> parseSingleUri 往返一致性、YAML 导出与纯浏览器安全性', () => {

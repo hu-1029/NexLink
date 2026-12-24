@@ -46,6 +46,7 @@ import {
   NodeListRow,
   SpeedPill,
 } from './NodeCards';
+import { DownloadTestModal } from './DownloadTestModal';
 import { NodeDetailModal } from './NodeDetailModal';
 import { ProxyChainModal } from './ProxyChainModal';
 
@@ -153,6 +154,7 @@ export const NodesPage: React.FC<{ coreRunning: boolean }> = ({ coreRunning }) =
   const [sortBy, setSortBy] = useState<SortOption>('default');
   const [protocolFilter, setProtocolFilter] = useState('all');
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
+  const [speedRequest, setSpeedRequest] = useState<{ id?: string } | null>(null);
   const [inspectNode, setInspectNode] = useState<ProxyNode | null>(null);
 
   // 链式代理编辑/创建弹窗状态
@@ -464,12 +466,9 @@ export const NodesPage: React.FC<{ coreRunning: boolean }> = ({ coreRunning }) =
     [testSingleNodeDelay]
   );
 
-  const handleTestSingleSpeed = useCallback(
-    (nodeId: string) => {
-      void testSingleNodeSpeed(nodeId);
-    },
-    [testSingleNodeSpeed]
-  );
+  const handleTestSingleSpeed = useCallback((id: string) => {
+    if (!useProxyStore.getState().testTotal) setSpeedRequest({ id });
+  }, []);
 
   const handleDeleteNodeWithConfirm = useCallback(
     async (node: ProxyNode) => {
@@ -616,8 +615,8 @@ export const NodesPage: React.FC<{ coreRunning: boolean }> = ({ coreRunning }) =
               <Button
                 variant="primary"
                 size="md"
-                disabled={isTestingSpeed}
-                onClick={() => void testAllSpeeds(sortedNodes)}
+                disabled={isTestingSpeed || (!isTestingDownloadSpeed && !sortedNodes.length)}
+                onClick={() => isTestingDownloadSpeed ? void cancelDownloadSpeedTest() : setSpeedRequest({})}
                 icon={<Gauge className={`w-3.5 h-3.5 shrink-0 ${isTestingDownloadSpeed ? 'animate-spin' : ''}`} />}
                 title={isTestingDownloadSpeed ? '点击停止下载测速' : `测试筛选出的 ${sortedNodes.length} 个节点的延迟与下载速度，会消耗流量`}
                 className="shadow-sm shadow-blue-500/20 whitespace-nowrap shrink-0 font-bold rounded-2xl h-10 px-4"
@@ -1248,12 +1247,12 @@ export const NodesPage: React.FC<{ coreRunning: boolean }> = ({ coreRunning }) =
 
                   {fastestNode && (
                     <SpeedPill
-                      downloadSpeed={fastestNode.downloadSpeed}
+                      downloadSpeed={fastestNode.downloadSpeed} test={fastestNode.downloadTest}
                       isTesting={activeDownloadId === fastestNode.id}
                       queued={testingSpeedIdSet.has(fastestNode.id)}
                       onClick={(e) => {
                         e.stopPropagation();
-                        void testSingleNodeSpeed(fastestNode.id);
+                        handleTestSingleSpeed(fastestNode.id);
                       }}
                       title={`点击测试当前优选节点 (${fastestNode.name}) 下载速度`}
                     />
@@ -1356,12 +1355,12 @@ export const NodesPage: React.FC<{ coreRunning: boolean }> = ({ coreRunning }) =
 
                 {fastestNode && (
                   <SpeedPill
-                    downloadSpeed={fastestNode.downloadSpeed}
+                    downloadSpeed={fastestNode.downloadSpeed} test={fastestNode.downloadTest}
                     isTesting={activeDownloadId === fastestNode.id}
                     queued={testingSpeedIdSet.has(fastestNode.id)}
                     onClick={(e) => {
                       e.stopPropagation();
-                      void testSingleNodeSpeed(fastestNode.id);
+                      handleTestSingleSpeed(fastestNode.id);
                     }}
                   />
                 )}
@@ -1418,6 +1417,19 @@ export const NodesPage: React.FC<{ coreRunning: boolean }> = ({ coreRunning }) =
     </div>
   )}
 
+      {speedRequest && <DownloadTestModal
+        single={!!speedRequest.id}
+        nodes={speedRequest.id ? nodes.filter(n => n.id === speedRequest.id) : sortedNodes}
+        method={delayTestMethod}
+        coreRunning={coreRunning}
+        onClose={() => setSpeedRequest(null)}
+        onStart={(targets, mode) => {
+          setSpeedRequest(null);
+          if (speedRequest.id) void testSingleNodeSpeed(speedRequest.id, mode);
+          else void testAllSpeeds(targets, mode);
+        }}
+      />}
+
       {/* 链式代理新建 / 编辑模态弹窗 */}
       <ProxyChainModal
         isOpen={isChainModalOpen}
@@ -1437,7 +1449,7 @@ export const NodesPage: React.FC<{ coreRunning: boolean }> = ({ coreRunning }) =
 
       {/* 节点详情与编辑参数模态窗 */}
       <NodeDetailModal
-        node={inspectNode}
+        node={inspectNode ? nodes.find(n => n.id === inspectNode.id) ?? null : null}
         onClose={handleCloseInspectModal}
         onNodeUpdated={setInspectNode}
         onCopyExport={handleCopyExport}

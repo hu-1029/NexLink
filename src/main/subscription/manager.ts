@@ -735,7 +735,8 @@ export class SubscriptionManager {
       if (!old || old.server !== node.server || old.port !== node.port ||
           JSON.stringify(old.protocolConfig) !== JSON.stringify(node.protocolConfig)) return node;
       return { ...node, delay: old.delay, delayMethod: old.delayMethod,
-        downloadSpeed: old.downloadSpeed, isAlive: old.isAlive };
+        delayTestedAt: old.delayTestedAt, downloadSpeed: old.downloadSpeed,
+        downloadTest: old.downloadTest, isAlive: old.isAlive };
     });
     // 先在候选节点上计算出站。内核确认之前，节点库、订阅快照和已选节点都保持原样。
     const state = this.storage.getState();

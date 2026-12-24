@@ -166,7 +166,7 @@ test('F05 订阅页展示未应用和重试入口，成功后移除提示', asyn
 
 test('F05 真实 Mihomo 预检，模拟 API 拒绝后保留配置文件，重试相同配置仍会下发', async t => {
   const resources = path.resolve('resources');
-  if (process.platform !== 'win32' || !['mihomo/mihomo.exe', 'rules/geosite.dat', 'rules/geoip.dat']
+  if (process.platform !== 'win32' || !['mihomo/mihomo.exe', 'rules/geosite.dat', 'rules/geoip.metadb']
     .every(file => fs.existsSync(path.join(resources, file)))) {
     return t.skip('需要本机 Windows 内核与规则文件');
   }

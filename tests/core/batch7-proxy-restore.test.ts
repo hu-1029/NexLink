@@ -1,3 +1,4 @@
+import { systemRunId } from '../../scripts/test-groups.mjs';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'child_process';
@@ -59,7 +60,7 @@ describe('Batch 7 系统代理恢复完整性、ProxyGuard 备份还原与 NSIS 
   it('2. ProxyGuard 在真实 Windows 注册表隔离测试键上完整还原 PAC、第三方代理并清理残留键', () => {
     if (process.platform !== 'win32') return;
 
-    const testKeyLeaf = `NexLink_Batch7_Test_${process.pid}_${Date.now()}`;
+    const testKeyLeaf = `NexLink_Batch7_Test_${systemRunId(process.platform, process.env)}`;
     const psRegPath = `HKCU:\\Software\\${testKeyLeaf}`;
     const winRegPath = `HKCU\\Software\\${testKeyLeaf}`;
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexlink-b7-guard-'));

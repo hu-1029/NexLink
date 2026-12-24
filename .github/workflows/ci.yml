@@ -15,6 +15,11 @@ permissions:
   contents: read
 
 jobs:
+  system:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/system-tests.yml
+
   check:
     name: Lint, Typecheck, Test & Build (Windows)
     runs-on: windows-latest
@@ -41,14 +46,20 @@ jobs:
           MIHOMO_VERSION: v1.19.29
         run: node scripts/prepare-mihomo.mjs
 
+      - name: Verify pinned rules with offline Mihomo preflight
+        run: npm run verify:rules -- --offline
+
       - name: Run ESLint
         run: npm run lint
 
       - name: Run TypeScript typecheck
         run: npm run typecheck
 
-      - name: Run test suite
-        run: npm test
+      - name: Run offline tests
+        run: npm --offline test
+
+      - name: Run loopback integration tests
+        run: npm run test:loopback
 
       - name: Verify production build
         run: npm run build

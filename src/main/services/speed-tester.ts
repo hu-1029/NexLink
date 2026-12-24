@@ -1,4 +1,4 @@
-import { ChildProcess, spawn } from 'child_process';
+import childProcess, { type ChildProcess } from 'child_process';
 import crypto from 'crypto';
 import fs from 'fs';
 import http from 'http';
@@ -7,7 +7,8 @@ import os from 'os';
 import path from 'path';
 import tls from 'tls';
 import YAML from 'yaml';
-import type { ProxyNode } from '../../shared/types';
+import { DOWNLOAD_MODES } from '../../shared/constants';
+import type { DownloadEnd, DownloadMode, DownloadResult, ProxyNode, SpeedTestProgress } from '../../shared/types';
 import { MihomoApiClient } from '../core/api-client';
 import { isPortAvailable } from '../core/mihomo-process';
 import { proxyNodeToMihomo } from '../../services/converter/mihomo-generator';
@@ -22,22 +23,15 @@ export interface SpeedTestTarget {
 }
 
 const SPEED_TEST_TARGETS: SpeedTestTarget[] = [
-  { host: 'speed.cloudflare.com', port: 443, path: '/__down?bytes=15728640' },
+  { host: 'speed.cloudflare.com', port: 443, path: '/__down?bytes=' + DOWNLOAD_MODES.standard.bytes },
   { host: 'ash-speed.hetzner.com', port: 443, path: '/100MB.bin' },
   { host: 'proof.ovh.net', port: 443, path: '/files/10Mb.dat' },
 ];
-const SPEED_MEASURE_WINDOW_MS = 4000;
 const SPEED_CONNECT_TIMEOUT_MS = 4500;
 const SPEED_START_BUDGET_MS = 8500;
-const MAX_SAMPLE_BYTES = 15 * 1024 * 1024;
 const MIN_SAMPLE_BYTES = 64 * 1024;
 const SPEED_TEST_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-
-export interface SpeedTestProgressItem {
-  nodeId: string;
-  downloadSpeed: number; // bytes/s (-1 on failure)
-}
 
 /**
  * 查找物理网卡名称，使测速子进程直连物理网卡出站，避免被活跃的 TUN 虚拟网卡回环劫持
@@ -132,56 +126,65 @@ export function buildSpeedTestMihomoConfig(
   return { yamlText: YAML.stringify(configObj), idToName };
 }
 
-/**
- * 经本地临时 Mihomo HTTP CONNECT 隧道测量单个目标 URL 的下载吞吐速度 (bytes/s)
- */
+export function downloadFailure(end: DownloadEnd, mode: DownloadMode): DownloadResult {
+  return {
+    downloadSpeed: -1,
+    downloadTest: { end, mode, testedAt: Date.now(), attempts: 0, sampleBytes: 0, sampleMs: 0 },
+  };
+}
+
+/** 只计入通过响应检查的正文，握手时间和前一次尝试不参与吞吐计算。 */
 export async function measureTargetThroughProxy(
   proxyPort: number,
   target: SpeedTestTarget,
   abortSignal: AbortSignal,
-  startTimeoutMs = SPEED_CONNECT_TIMEOUT_MS
-): Promise<number> {
-  return new Promise<number>((resolve) => {
-    if (abortSignal.aborted) return resolve(-1);
-
+  startTimeoutMs = SPEED_CONNECT_TIMEOUT_MS,
+  mode: DownloadMode = 'standard'
+): Promise<DownloadResult> {
+  const limits = DOWNLOAD_MODES[mode];
+  return new Promise<DownloadResult>((resolve) => {
+    if (abortSignal.aborted) return resolve(downloadFailure('cancelled', mode));
     const tunnel = http.request({
-      host: '127.0.0.1',
-      port: proxyPort,
-      method: 'CONNECT',
-      path: `${target.host}:${target.port}`,
-      agent: false,
+      host: '127.0.0.1', port: proxyPort, method: 'CONNECT',
+      path: `${target.host}:${target.port}`, agent: false,
     });
     let settled = false;
     let socket: net.Socket | undefined;
     let download: http.ClientRequest | undefined;
     let bytes = 0;
     let start = 0;
-    const finish = (speed: number) => {
+    const finish = (end: DownloadEnd, status?: number) => {
       if (settled) return;
       settled = true;
+      const elapsed = bytes ? performance.now() - start : 0;
+      let downloadSpeed = -1;
+      if (end === 'limit' || end === 'window' || end === 'complete') {
+        if (bytes < MIN_SAMPLE_BYTES || elapsed <= 0) end = 'insufficient';
+        else downloadSpeed = computeDownloadSpeedBps(bytes, elapsed);
+      }
       clearTimeout(timer);
-      abortSignal.removeEventListener('abort', fail);
+      abortSignal.removeEventListener('abort', cancel);
       download?.destroy();
       socket?.destroy();
       tunnel.destroy();
-      resolve(speed);
+      resolve({
+        downloadSpeed,
+        downloadTest: { end, mode, testedAt: Date.now(), attempts: 1, source: target.host,
+          status, sampleBytes: bytes, sampleMs: Math.round(elapsed) },
+      });
     };
-    const fail = () => finish(-1);
-    const measure = () => {
-      if (bytes < MIN_SAMPLE_BYTES) return fail();
-      finish(computeDownloadSpeedBps(bytes, performance.now() - start));
-    };
-    let timer = setTimeout(fail, startTimeoutMs);
-    abortSignal.addEventListener('abort', fail, { once: true });
-    tunnel.once('error', fail);
+    const cancel = () => finish('cancelled');
+    const transferFailed = () => finish('transfer');
+    let timer = setTimeout(() => finish('timeout'), startTimeoutMs);
+    abortSignal.addEventListener('abort', cancel, { once: true });
+    tunnel.once('error', () => finish('tunnel'));
     tunnel.once('connect', (response, connection) => {
       if (settled || response.statusCode !== 200) {
         connection.destroy();
-        return fail();
+        return finish('tunnel', response.statusCode);
       }
       socket = connection;
-      connection.once('error', fail);
-      // 交给 Node 解析 HTTP 分块和完成状态，只计入经 TLS 验证后的响应体。
+      connection.once('error', transferFailed);
       download = http.request({
         host: target.host,
         path: target.path,
@@ -191,27 +194,27 @@ export async function measureTargetThroughProxy(
           Connection: 'close',
         },
         createConnection: () => tls.connect({
-          socket: connection,
-          servername: target.host,
-          ALPNProtocols: ['http/1.1'],
+          socket: connection, servername: target.host, ALPNProtocols: ['http/1.1'],
         }),
       });
-      download.once('error', fail);
+      download.once('error', transferFailed);
       download.once('response', (res) => {
-        res.once('error', fail);
-        if (settled || !isDownloadResponse(res.statusCode, res.headers)) return fail();
+        res.once('error', transferFailed);
+        if (settled) return;
+        const rejected = responseFailure(res.statusCode, res.headers);
+        if (rejected) return finish(rejected, res.statusCode);
         res.on('data', (chunk: Buffer) => {
           if (settled || !chunk.length) return;
           if (!bytes) {
             start = performance.now();
             clearTimeout(timer);
-            timer = setTimeout(measure, SPEED_MEASURE_WINDOW_MS);
+            timer = setTimeout(() => finish('window'), limits.windowMs);
           }
-          bytes += chunk.length;
-          if (bytes >= MAX_SAMPLE_BYTES) measure();
+          bytes = Math.min(bytes + chunk.length, limits.bytes);
+          if (bytes >= limits.bytes) finish('limit');
         });
-        res.once('end', () => res.complete ? measure() : fail());
-        res.once('aborted', fail);
+        res.once('end', () => finish(res.complete ? 'complete' : 'transfer'));
+        res.once('aborted', transferFailed);
       });
       download.end();
     });
@@ -219,27 +222,39 @@ export async function measureTargetThroughProxy(
   });
 }
 
-export function isDownloadResponse(status: number | undefined, headers: http.IncomingHttpHeaders) {
-  if (status !== 200 && status !== 206) return false;
-  if (/^(text\/|application\/(json|xml|xhtml))/i.test(headers['content-type'] || '')) return false;
-  if (headers['content-encoding'] && headers['content-encoding'] !== 'identity') return false;
-  return headers['content-length'] === undefined || Number(headers['content-length']) >= MIN_SAMPLE_BYTES;
+function responseFailure(status: number | undefined, headers: http.IncomingHttpHeaders): DownloadEnd | undefined {
+  if (status !== 200 && status !== 206) return 'response';
+  if (/^(text\/|application\/(json|xml|xhtml))/i.test(headers['content-type'] || '')) return 'content';
+  if (headers['content-encoding'] && headers['content-encoding'] !== 'identity') return 'encoding';
+  if (headers['content-length'] !== undefined && !(Number(headers['content-length']) >= MIN_SAMPLE_BYTES)) {
+    return 'insufficient';
+  }
 }
 
-async function measureHttpDownloadThroughProxy(
+export function isDownloadResponse(status: number | undefined, headers: http.IncomingHttpHeaders) {
+  return !responseFailure(status, headers);
+}
+
+export async function measureHttpDownloadThroughProxy(
   proxyPort: number,
-  abortSignal: AbortSignal
-): Promise<number> {
+  abortSignal: AbortSignal,
+  mode: DownloadMode
+): Promise<DownloadResult> {
   const deadline = performance.now() + SPEED_START_BUDGET_MS;
-  for (const target of SPEED_TEST_TARGETS) {
+  const targets = mode === 'light'
+    ? [{ ...SPEED_TEST_TARGETS[0], path: '/__down?bytes=' + DOWNLOAD_MODES.light.bytes }]
+    : SPEED_TEST_TARGETS;
+  let last = downloadFailure('timeout', mode);
+  for (const [index, target] of targets.entries()) {
     const remaining = deadline - performance.now();
     if (abortSignal.aborted || remaining <= 0) break;
-    const speed = await measureTargetThroughProxy(
-      proxyPort, target, abortSignal, Math.min(remaining, SPEED_CONNECT_TIMEOUT_MS)
+    last = await measureTargetThroughProxy(
+      proxyPort, target, abortSignal, Math.min(remaining, SPEED_CONNECT_TIMEOUT_MS), mode
     );
-    if (speed > 0) return speed;
+    last.downloadTest.attempts = index + 1;
+    if (last.downloadSpeed > 0) break;
   }
-  return -1;
+  return last;
 }
 
 /**
@@ -267,50 +282,53 @@ export class NodeSpeedTester {
   public async testNodes(
     nodes: ProxyNode[],
     mihomoExePath: string,
-    onProgress?: (item: SpeedTestProgressItem) => void
-  ): Promise<Record<string, number>> {
+    onProgress?: (item: SpeedTestProgress) => void,
+    requestedMode: DownloadMode = 'standard'
+  ): Promise<Record<string, DownloadResult>> {
     this.cancel();
-
-    const results: Record<string, number> = {};
-    if (!Array.isArray(nodes) || nodes.length === 0 || !fs.existsSync(mihomoExePath)) {
-      for (const n of nodes || []) results[n.id] = -1;
+    const mode = requestedMode === 'light' ? 'light' : 'standard';
+    const results: Record<string, DownloadResult> = Object.create(null);
+    if (!nodes.length) return results;
+    const controller = new AbortController();
+    this.activeAbortController = controller;
+    const { signal } = controller;
+    const publish = (nodeId: string, result: DownloadResult) => {
+      if (signal.aborted) return;
+      results[nodeId] = result;
+      onProgress?.({ nodeId, ...result });
+    };
+    const failPending = () => {
+      for (const { id } of nodes) {
+        if (!results[id] && !signal.aborted) publish(id, downloadFailure('core', mode));
+      }
       return results;
-    }
+    };
 
-    const abortController = new AbortController();
-    this.activeAbortController = abortController;
-
-    const mixedPort = await allocateFreePort(19200);
-    const apiPort = await allocateFreePort(mixedPort + 1);
-    if (abortController.signal.aborted) return results;
-    const apiSecret = crypto.randomBytes(12).toString('hex');
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexlink-speedtest-'));
-    const configPath = path.join(tempDir, 'config.yaml');
-    const physicalIface = getPhysicalInterfaceName();
-
-    const { yamlText, idToName } = buildSpeedTestMihomoConfig(
-      nodes,
-      mixedPort,
-      apiPort,
-      apiSecret,
-      physicalIface
-    );
-    fs.writeFileSync(configPath, yamlText, 'utf8');
-
-    const proc = spawn(mihomoExePath, ['-d', tempDir, '-f', configPath], {
-      stdio: 'ignore',
-      windowsHide: true,
-    });
-    this.activeProc = proc;
-    let exited = false;
-    proc.once('error', () => { exited = true; });
-    proc.once('exit', () => { exited = true; });
-
+    let proc: ChildProcess | undefined;
+    let tempDir: string | undefined;
     try {
+      if (!fs.existsSync(mihomoExePath)) return failPending();
+      const mixedPort = await allocateFreePort(19200);
+      const apiPort = await allocateFreePort(mixedPort + 1);
+      if (signal.aborted) return results;
+      const apiSecret = crypto.randomBytes(12).toString('hex');
+      tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexlink-speedtest-'));
+      const configPath = path.join(tempDir, 'config.yaml');
+      const { yamlText, idToName } = buildSpeedTestMihomoConfig(
+        nodes, mixedPort, apiPort, apiSecret, getPhysicalInterfaceName()
+      );
+      fs.writeFileSync(configPath, yamlText, 'utf8');
+      proc = childProcess.spawn(mihomoExePath, ['-d', tempDir, '-f', configPath], {
+        stdio: 'ignore', windowsHide: true,
+      });
+      this.activeProc = proc;
+      let exited = false;
+      proc.once('error', () => { exited = true; });
+      proc.once('exit', () => { exited = true; });
+
       const apiClient = new MihomoApiClient(apiPort, apiSecret);
       let ready = false;
-      for (let i = 0; i < 40; i++) {
-        if (abortController.signal.aborted || exited) break;
+      for (let i = 0; i < 40 && !signal.aborted && !exited; i++) {
         try {
           await apiClient.getVersion();
           ready = true;
@@ -319,58 +337,39 @@ export class NodeSpeedTester {
           await new Promise((r) => setTimeout(r, 100));
         }
       }
+      if (!ready) return failPending();
 
-      if (abortController.signal.aborted) return results;
-      if (!ready) {
-        for (const n of nodes) {
-          results[n.id] = -1;
-          onProgress?.({ nodeId: n.id, downloadSpeed: -1 });
-        }
-        return results;
-      }
-
-      for (const node of nodes) {
-        if (abortController.signal.aborted) break;
-        const mihomoName = idToName.get(node.id);
-        if (!mihomoName || exited) {
-          results[node.id] = -1;
-          onProgress?.({ nodeId: node.id, downloadSpeed: -1 });
+      for (const { id } of nodes) {
+        if (signal.aborted) break;
+        const name = idToName.get(id);
+        if (!name || exited) {
+          publish(id, downloadFailure(exited ? 'core' : 'invalid', mode));
           continue;
         }
-
-        let speed = -1;
-        try {
-          await apiClient.selectProxy('SPEEDTEST', mihomoName);
-          speed = await measureHttpDownloadThroughProxy(mixedPort, abortController.signal);
-        } catch {
-          speed = -1;
+        const selected = await apiClient.selectProxy('SPEEDTEST', name).catch(() => false);
+        if (signal.aborted) break;
+        if (!selected || exited) {
+          publish(id, downloadFailure(exited ? 'core' : 'selection', mode));
+          continue;
         }
-
-        if (abortController.signal.aborted) break;
-        results[node.id] = speed;
-        onProgress?.({ nodeId: node.id, downloadSpeed: speed });
+        const result = await measureHttpDownloadThroughProxy(mixedPort, signal, mode)
+          .catch(() => downloadFailure('transfer', mode));
+        publish(id, exited && result.downloadSpeed < 0 ? downloadFailure('core', mode) : result);
       }
-
       return results;
+    } catch {
+      return failPending();
     } finally {
-      if (this.activeProc === proc) {
-        this.activeProc = null;
-      }
-      if (this.activeAbortController === abortController) {
-        this.activeAbortController = null;
-      }
+      if (this.activeProc === proc) this.activeProc = null;
+      if (this.activeAbortController === controller) this.activeAbortController = null;
       try {
-        proc.kill();
+        proc?.kill();
       } catch {
-        // ignore
+        // 已退出
       }
-      setTimeout(() => {
-        try {
-          fs.rmSync(tempDir, { recursive: true, force: true });
-        } catch {
-          // ignore
-        }
-      }, 600);
+      if (tempDir) {
+        void fs.promises.rm(tempDir, { recursive: true, force: true, maxRetries: 5 }).catch(() => {});
+      }
     }
   }
 }

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { AlertCircle, Copy, Edit3, FileCode2, Save } from 'lucide-react';
+import { DownloadResultView, testedTime } from './DownloadResultView';
 import { Modal } from '../../components/common/Modal';
 import { Button } from '../../components/common/Button';
 import { showToast } from '../../components/common/Toast';
@@ -287,7 +288,7 @@ export const NodeDetailModal: React.FC<NodeDetailModalProps> = ({
               </span>
             </div>
             <div>
-              <span className="text-slate-400 block text-xs">当前延迟</span>
+              <span className="text-slate-400 block text-xs">上次延迟 {node.delayMethod}</span>
               <span
                 className={`font-bold mt-0.5 block ${
                   node.delay && node.delay > 0 ? 'text-emerald-500' : 'text-rose-500'
@@ -296,9 +297,10 @@ export const NodeDetailModal: React.FC<NodeDetailModalProps> = ({
                 {node.delay === undefined
                   ? '未测速'
                   : node.delay < 0
-                  ? '握手超时 / 节点离线'
+                  ? '延迟测试失败'
                   : `${node.delay} ms`}
               </span>
+              {node.delay !== undefined && <span className="text-[11px] text-slate-400">{testedTime(node.delayTestedAt)}</span>}
             </div>
             <div>
               <span className="text-slate-400 block text-xs">服务器地址</span>
@@ -310,6 +312,7 @@ export const NodeDetailModal: React.FC<NodeDetailModalProps> = ({
             </div>
           </div>
 
+          <DownloadResultView node={node} />
           <div className="p-4 rounded-2xl bg-slate-50 dark:bg-white/5 border border-slate-200/60 dark:border-white/10">
             <span className="text-slate-400 block text-xs mb-2">Mihomo 节点配置参数</span>
             <pre className="text-xs text-slate-700 dark:text-slate-300 overflow-x-auto p-3 bg-black/5 dark:bg-black/30 rounded-xl leading-relaxed">

@@ -12,10 +12,12 @@ export function isolateCoreNetwork() {
   const start = mock.method(tunServiceManager, 'startCoreViaService', async () => ({ ok: false }));
   const stop = mock.method(tunServiceManager, 'stopCoreViaService', async () => false);
   const reload = mock.method(tunServiceManager, 'reloadCoreViaService', async () => ({ ok: false }));
+  const heal = mock.method(MihomoProcessManager.prototype, 'autoHealPortCollisions', () => {});
+  const healAsync = mock.method(MihomoProcessManager.prototype, 'autoHealPortCollisionsAsync', async () => {});
   const routes = mock.method(MihomoProcessManager.prototype, 'cleanupTunRoutesAsync', async () => {});
   const routesSync = mock.method(MihomoProcessManager.prototype, 'cleanupTunRoutesSync', () => {});
   after(() => {
-    for (const fn of [restore, restoreSync, enable, cleanup, start, stop, reload, routes, routesSync]) {
+    for (const fn of [restore, restoreSync, enable, cleanup, start, stop, reload, heal, healAsync, routes, routesSync]) {
       fn.mock.restore();
     }
   });

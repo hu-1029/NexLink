@@ -1,3 +1,4 @@
+import { allocateFreePort, createTestRuntime } from '../fixtures/test-runtime';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'path';
@@ -9,7 +10,6 @@ import { isolateCoreNetwork } from '../fixtures/isolate-core-network';
 isolateCoreNetwork();
 
 test('Mihomo 真实进程生命周期与 RESTful API 实机集成测试', async (t) => {
-  const baseDir = process.cwd();
   const resourcesDir = path.resolve('resources');
   const exePath = path.join(resourcesDir, 'mihomo/mihomo.exe');
 
@@ -19,7 +19,9 @@ test('Mihomo 真实进程生命周期与 RESTful API 实机集成测试', async 
     return;
   }
 
-  const runtimeDir = path.resolve('data/runtime');
+  const runtimeDir = createTestRuntime();
+  const mixedPort = await allocateFreePort();
+  const apiPort = await allocateFreePort([mixedPort, mixedPort + 1, mixedPort + 2]);
   mihomoManager.initialize(runtimeDir, resourcesDir);
   const origTunPrereqHook = (mihomoManager as any).tunPrereqCheckHook;
   (mihomoManager as any).tunPrereqCheckHook = async () => ({
@@ -39,8 +41,8 @@ test('Mihomo 真实进程生命周期与 RESTful API 实机集成测试', async 
         tunMode: false,
         autoLaunch: false,
         silentStart: false,
-        mixedPort: 7898,
-        apiPort: 9098,
+        mixedPort,
+        apiPort,
         allowLan: false,
         logLevel: 'info',
       },
@@ -89,8 +91,8 @@ test('Mihomo 真实进程生命周期与 RESTful API 实机集成测试', async 
         tunMode: false,
         autoLaunch: false,
         silentStart: false,
-        mixedPort: 7898,
-        apiPort: 9098,
+        mixedPort,
+        apiPort,
         allowLan: false,
         logLevel: 'info',
       },
@@ -109,7 +111,7 @@ test('Mihomo 真实进程生命周期与 RESTful API 实机集成测试', async 
 
     assert.strictEqual(mihomoManager.getStatus().running, false);
 
-    const crashLogPath = path.join(baseDir, 'data/runtime/logs/crash.log');
+    const crashLogPath = path.join(runtimeDir, 'logs/crash.log');
     assert.ok(fs.existsSync(crashLogPath), 'crash.log 文件应已生成');
     const crashContent = fs.readFileSync(crashLogPath, 'utf8');
     assert.ok(crashContent.includes('Mihomo 异常退出'));

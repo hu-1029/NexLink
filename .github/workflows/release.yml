@@ -13,7 +13,13 @@ concurrency:
 permissions: {}
 
 jobs:
+  system:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/system-tests.yml
+
   build-windows:
+    needs: system
     name: Build Windows Installers
     runs-on: windows-latest
     timeout-minutes: 25
@@ -42,20 +48,29 @@ jobs:
           MIHOMO_VERSION: v1.19.29
         run: node scripts/prepare-mihomo.mjs
 
+      - name: Verify pinned rules with offline Mihomo preflight
+        run: npm run verify:rules -- --offline
+
       - name: Run ESLint
         run: npm run lint
 
       - name: Run TypeScript typecheck
         run: npm run typecheck
 
-      - name: Run test suite
-        run: npm test
+      - name: Run offline tests
+        run: npm --offline test
+
+      - name: Run loopback integration tests
+        run: npm run test:loopback
 
       - name: Build application bundles
         run: npm run build
 
       - name: Package Windows Setup & Portable installers
         run: npx --no-install electron-builder --win nsis portable --publish never
+
+      - name: Verify Setup and Portable rules in empty runtime directories
+        run: npm run verify:packages
 
       - name: Generate SHASUMS256.txt and Release Notes
         shell: pwsh

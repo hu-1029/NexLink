@@ -217,7 +217,7 @@ async function freePort() {
 
 test('F06 真实 Mihomo 回环 API 切换节点、代理链和无效目标', async t => {
   const resources = path.resolve('resources');
-  if (process.platform !== 'win32' || !['mihomo/mihomo.exe', 'rules/geosite.dat', 'rules/geoip.dat']
+  if (process.platform !== 'win32' || !['mihomo/mihomo.exe', 'rules/geosite.dat', 'rules/geoip.metadb']
     .every(file => fs.existsSync(path.join(resources, file)))) return t.skip('需要 Windows 内核及规则资源');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexlink-select-'));
   const manager = new MihomoProcessManager();

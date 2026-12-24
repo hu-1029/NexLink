@@ -67,7 +67,9 @@ function cloneTemplate(template: ProxyNode, entry: Endpoint): ProxyNode {
   delete node.rawUri;
   delete node.delay;
   delete node.delayMethod;
+  delete node.delayTestedAt;
   delete node.downloadSpeed;
+  delete node.downloadTest;
   delete node.isAlive;
   if (node.rawConfig) Object.assign(node.rawConfig, { server: entry.server, port: entry.port });
   return node;

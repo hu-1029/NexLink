@@ -5,13 +5,17 @@ import { CountryFlag } from '../../components/common/CountryFlag';
 import { getLatencyColor } from '../../styles/theme';
 import { getNodeCountry } from '../../../services/parser/country';
 import type { ProxyNode } from '../../../shared/types';
+import { downloadSummary, formatDownloadSpeedText, testedTime } from './DownloadResultView';
 
-export function formatDownloadSpeedText(bps?: number): string {
-  if (typeof bps !== 'number') return '测速';
-  if (bps < 0) return '超时';
-  if (bps >= 1024 * 1024) return `${(bps / (1024 * 1024)).toFixed(1)} MB/s`;
-  if (bps >= 1024) return `${Math.round(bps / 1024)} KB/s`;
-  return `${Math.round(bps)} B/s`;
+export { formatDownloadSpeedText };
+
+function NodeAddress({ node }: { node: ProxyNode }) {
+  const stamp = testedTime(node.downloadTest?.testedAt);
+  return <div className="flex items-center gap-1 min-w-0">
+    <span className="truncate">{node.server}:{node.port}</span>
+    {node.downloadSpeed !== undefined && <span title={downloadSummary(node.downloadTest)}
+      className="ml-auto text-[10px] shrink-0">{stamp.replace(/^\d{4}\//, '').replace(/:\d{2}$/, '')}</span>}
+  </div>;
 }
 
 function getSpeedPillStyle(bps?: number): string {
@@ -33,13 +37,14 @@ function getSpeedPillStyle(bps?: number): string {
 export interface SpeedPillProps {
   queued?: boolean;
   downloadSpeed?: number;
+  test?: ProxyNode['downloadTest'];
   isTesting: boolean;
   onClick: (e: React.MouseEvent) => void;
   title?: string;
 }
 
 export const SpeedPill: React.FC<SpeedPillProps> = React.memo(
-  ({ downloadSpeed, isTesting, queued, onClick, title }) => {
+  ({ downloadSpeed, test, isTesting, queued, onClick, title }) => {
     if (isTesting) {
       return (
         <span onClick={e => e.stopPropagation()} className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400 border border-blue-200/60 dark:border-blue-500/30 whitespace-nowrap shrink-0 select-none">
@@ -55,13 +60,13 @@ export const SpeedPill: React.FC<SpeedPillProps> = React.memo(
     return (
       <span
         onClick={onClick}
-        title={title || '点击测试此节点真实下载速度'}
+        title={[downloadSpeed !== undefined && downloadSummary(test), title || '点击选择下载测速方式'].filter(Boolean).join('\n')}
         className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold tabular-nums border cursor-pointer hover:opacity-80 transition-opacity whitespace-nowrap shrink-0 ${getSpeedPillStyle(
           downloadSpeed
         )}`}
       >
         <ArrowDown className="w-3 h-3 shrink-0" />
-        <span>{formatDownloadSpeedText(downloadSpeed)}</span>
+        <span>{formatDownloadSpeedText(downloadSpeed, test)}</span>
       </span>
     );
   }
@@ -156,7 +161,7 @@ const NodeActions: React.FC<{
       }}
       disabled={isBusy || testsBusy}
       className="p-1 rounded-lg text-slate-400 hover:text-blue-600 hover:bg-slate-100 dark:hover:bg-white/10 disabled:opacity-40 transition-colors"
-      title={`测试此节点延迟 (${delayTestMethod}) 与下载速度`}
+      title={`选择测速方式，测试此节点延迟 (${delayTestMethod}) 与下载速度`}
     >
       <RefreshCw className={`w-3.5 h-3.5 ${isBusy ? 'animate-spin text-blue-500' : ''}`} />
     </button>
@@ -166,7 +171,7 @@ const NodeActions: React.FC<{
         onInspect(node);
       }}
       className="p-1 rounded-lg text-slate-400 hover:text-blue-600 hover:bg-slate-100 dark:hover:bg-white/10 transition-colors"
-      title="查看参数"
+      title="查看节点参数与测速详情"
     >
       <Info className="w-3.5 h-3.5" />
     </button>
@@ -242,7 +247,7 @@ export const NodeGridCard: React.FC<NodeItemProps> = React.memo(
           </h3>
 
           <div className="text-xs text-slate-400 truncate mt-1 tabular-nums">
-            {node.server}:{node.port}
+            <NodeAddress node={node} />
           </div>
         </div>
 
@@ -260,7 +265,7 @@ export const NodeGridCard: React.FC<NodeItemProps> = React.memo(
               }}
             />
             <SpeedPill
-              downloadSpeed={node.downloadSpeed}
+              downloadSpeed={node.downloadSpeed} test={node.downloadTest}
               isTesting={isNodeSpeedTesting}
               queued={queued}
               onClick={(e) => {
@@ -342,7 +347,7 @@ export const NodeListRow: React.FC<NodeItemProps> = React.memo(
         </div>
 
         <div className="text-slate-500 dark:text-slate-400 text-xs font-mono truncate">
-          {node.server}:{node.port}
+          <NodeAddress node={node} />
         </div>
 
         <div className="flex justify-end items-center gap-1.5">
@@ -357,7 +362,7 @@ export const NodeListRow: React.FC<NodeItemProps> = React.memo(
             }}
           />
           <SpeedPill
-            downloadSpeed={node.downloadSpeed}
+            downloadSpeed={node.downloadSpeed} test={node.downloadTest}
             isTesting={isNodeSpeedTesting}
             queued={queued}
             onClick={(e) => {

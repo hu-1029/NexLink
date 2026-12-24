@@ -16,7 +16,7 @@ NexLink bundles or interacts with the following third-party open-source componen
    - Website / Repository: https://www.maxmind.com / https://github.com/MetaCubeX/meta-rules-dat
    - License: Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0) / GPL-3.0
    - Attribution: This product includes GeoLite2 data created by MaxMind, available from https://www.maxmind.com.
-   - Usage: GeoIP / GeoSite routing database (`resources/rules/geoip.metadb`, and runtime-synced `.mmdb` / `.dat` databases)
+   - Usage: Bundled GeoIP / GeoSite routing databases (`resources/rules/geoip.metadb` and `resources/rules/geosite.dat`). The snapshot identifiers and SHA-256 digests are recorded in `resources/rules-manifest.json`. Runtime updates are stored separately.
 
 4. **mmdb-lib**
 

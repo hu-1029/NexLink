@@ -9,6 +9,5 @@ test('Windows 系统代理安全备份与无损回滚机制测试', async (t) =>
     assert.strictEqual(typeof current.server, 'string');
     assert.strictEqual(typeof current.bypass, 'string');
     assert.ok(current.server.length > 0);
-    console.log('  -> 系统代理状态读取成功:', current);
   });
 });

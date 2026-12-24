@@ -5,6 +5,8 @@ import type {
   AppInfo,
   AppSettings,
   CoreStatus,
+  DownloadMode,
+  DownloadResult,
   ProfileItem,
   ProxyNode,
   SubscriptionProgress,
@@ -29,7 +31,7 @@ import { smartParse } from '../../services/importer/smart-importer';
 import { validateIpImport } from '../../services/importer/ip-port';
 import { isValidPort } from '../../services/node/node-utils';
 import { NetworkTester } from '../services/network-tester';
-import { nodeSpeedTester } from '../services/speed-tester';
+import { downloadFailure, nodeSpeedTester } from '../services/speed-tester';
 import { uwpToolService } from '../services/uwp-tool';
 import { updateService } from '../services/updater';
 import { coreUpdaterService } from '../services/core-updater';
@@ -642,24 +644,24 @@ export function registerIpcHandlers(
 
   ipcMain.handle(
     IPC_CHANNELS.CORE_TEST_NODE_SPEED,
-    async (_, node: ProxyNode): Promise<number> => {
+    async (_, node: ProxyNode, mode: DownloadMode): Promise<DownloadResult | undefined> => {
       if (!isPlainObject(node) || !node.id || !node.server || !isValidPort(node.port)) {
-        return -1;
+        return downloadFailure('invalid', mode === 'light' ? 'light' : 'standard');
       }
       const exePath = mihomoManager.getMihomoExePath() || mihomoManager.getBundledMihomoExePath();
-      const res = await nodeSpeedTester.testNodes([node], exePath);
-      return res[node.id] ?? -1;
+      const res = await nodeSpeedTester.testNodes([node], exePath, undefined, mode);
+      return res[node.id];
     }
   );
 
   ipcMain.handle(
     IPC_CHANNELS.CORE_TEST_BATCH_SPEED,
-    async (event, nodes: ProxyNode[], runId?: number): Promise<Record<string, number>> => {
+    async (event, nodes: ProxyNode[], runId?: number, mode?: DownloadMode): Promise<Record<string, DownloadResult>> => {
       if (!Array.isArray(nodes) || nodes.length === 0) {
         return {};
       }
       const validNodes = nodes.filter(
-        (n): n is ProxyNode => isPlainObject(n) && Boolean(n.id && n.server && isValidPort(n.port))
+        (n): n is ProxyNode => isPlainObject(n) && typeof n.id === 'string' && !!n.id
       );
       const exePath = mihomoManager.getMihomoExePath() || mihomoManager.getBundledMihomoExePath();
       return await nodeSpeedTester.testNodes(validNodes, exePath, (progress) => {
@@ -670,7 +672,7 @@ export function registerIpcHandlers(
         } catch {
           // ignore
         }
-      });
+      }, mode);
     }
   );
 

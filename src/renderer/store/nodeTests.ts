@@ -1,4 +1,4 @@
-import type { ProxyNode } from '../../shared/types';
+import type { DownloadMode, DownloadResult, ProxyNode } from '../../shared/types';
 import { getScopedAutoCandidates } from '../../services/node/auto-select';
 import { nodeDelayMethod } from '../../services/node/node-utils';
 import { useProfileStore } from './useProfileStore';
@@ -17,9 +17,9 @@ export interface NodeTests {
   setDelayTestMethod: (method: Method) => void;
   clearTestMessage: () => void;
   testSingleNodeDelay: (id: string) => Promise<void>;
-  testSingleNodeSpeed: (id: string) => Promise<void>;
+  testSingleNodeSpeed: (id: string, mode?: DownloadMode) => Promise<void>;
   testAllDelays: (coreRunning?: boolean, visible?: ProxyNode[]) => Promise<void>;
-  testAllSpeeds: (visible?: ProxyNode[]) => Promise<void>;
+  testAllSpeeds: (visible?: ProxyNode[], mode?: DownloadMode) => Promise<void>;
   cancelDownloadSpeedTest: () => Promise<void>;
 }
 
@@ -69,7 +69,7 @@ export function createNodeTests(
     await pending?.catch(console.error);
   };
 
-  const run = async (nodes: ProxyNode[], download: boolean, single: boolean, coreRunning?: boolean) => {
+  const run = async (nodes: ProxyNode[], download: boolean, single: boolean, coreRunning?: boolean, mode: DownloadMode = 'standard') => {
     if (get().testTotal) {
       set({ testSpeedMessage: '已有测试进行中，请等待完成或先停止当前测试。' });
       return;
@@ -86,7 +86,7 @@ export function createNodeTests(
     const method = get().delayTestMethod;
     const core = window.nexlinkAPI?.core;
     const pending = new Map<string, number>();
-    const speeds = new Map<string, number>();
+    const speeds = new Map<string, DownloadResult | number>();
     let passed = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let unsubscribe: (() => void) | undefined;
@@ -99,7 +99,7 @@ export function createNodeTests(
       const next = state.nodes.map(n => {
         const delay = pending.get(n.id);
         if (delay === undefined || !sameTarget(n, targets.get(n.id))) return n;
-        return { ...n, delay, delayMethod: nodeDelayMethod(method, n.type), isAlive: delay > 0 };
+        return { ...n, delay, delayMethod: nodeDelayMethod(method, n.type), delayTestedAt: Date.now(), isAlive: delay > 0 };
       });
       const remaining = state.testingNodeIds.filter(id => !pending.has(id));
       pending.clear();
@@ -110,9 +110,11 @@ export function createNodeTests(
       set({
         testingSpeedNodeIds: state.testingSpeedNodeIds.filter(id => !speeds.has(id)),
         nodes: state.nodes.map(n => {
-          const downloadSpeed = speeds.get(n.id);
-          if (downloadSpeed === undefined || downloadSpeed === n.downloadSpeed || !sameTarget(n, targets.get(n.id))) return n;
-          return { ...n, downloadSpeed };
+          const result = speeds.get(n.id);
+          if (result === undefined || !sameTarget(n, targets.get(n.id))) return n;
+          if (typeof result === 'number') return { ...n, downloadSpeed: result, downloadTest: undefined };
+          if (n.downloadTest === result.downloadTest) return n;
+          return { ...n, downloadSpeed: result.downloadSpeed, downloadTest: result.downloadTest };
         }),
       });
     };
@@ -165,24 +167,32 @@ export function createNodeTests(
       }
 
       if (download && !stopped()) {
+        const record = (id: string, result?: DownloadResult | number) => {
+          const target = targets.get(id);
+          if (!target || result === undefined || speeds.has(id)) return;
+          if (typeof result === 'number') {
+            speeds.set(id, result > 0 ? result : -1);
+            return;
+          }
+          const delayMethod = method === 'CONNECT' && !coreRunning ? undefined : nodeDelayMethod(method, target.type);
+          speeds.set(id, { downloadSpeed: result.downloadSpeed, downloadTest: { ...result.downloadTest, delayMethod } });
+        };
         if (single) {
-          const bps = await core.testNodeSpeed(nodes[0]);
+          const result = await core.testNodeSpeed(nodes[0], mode);
           if (stopped()) return;
-          speeds.set(ids[0], bps > 0 ? bps : -1);
+          record(ids[0], result);
         } else {
-          unsubscribe = core.onSpeedTestProgress?.(({ nodeId, downloadSpeed, runId: source }) => {
-            if (stopped() || (source !== undefined && source !== runId) || !targets.has(nodeId)) return;
-            speeds.set(nodeId, downloadSpeed);
+          unsubscribe = core.onSpeedTestProgress?.(event => {
+            if (stopped() || event.runId !== runId || !targets.has(event.nodeId)) return;
+            record(event.nodeId, event);
             updateSpeeds();
           });
-          const results = await core.testBatchSpeed([...targets.values()], runId);
+          const results = await core.testBatchSpeed([...targets.values()], runId, mode);
           if (stopped()) return;
-          for (const id of ids) {
-            if (!speeds.has(id)) speeds.set(id, results[id] > 0 ? results[id] : -1);
-          }
+          for (const id of ids) record(id, results[id]);
         }
         updateSpeeds();
-        const success = [...speeds.values()].filter(v => v > 0).length;
+        const success = [...speeds.values()].filter(v => (typeof v === 'number' ? v : v.downloadSpeed) > 0).length;
         message += `  ·  下载成功 ${success}/${ids.length}`;
       }
     } catch (error) {
@@ -208,11 +218,11 @@ export function createNodeTests(
     setDelayTestMethod: method => set({ delayTestMethod: method }),
     clearTestMessage: () => set({ testSpeedMessage: null }),
     testSingleNodeDelay: id => run(get().nodes.filter(n => n.id === id), false, true),
-    testSingleNodeSpeed: id => run(get().nodes.filter(n => n.id === id), true, true),
+    testSingleNodeSpeed: (id, mode) => run(get().nodes.filter(n => n.id === id), true, true, undefined, mode),
     testAllDelays: (coreRunning, visible) => run(visible ?? get().nodes, false, false, coreRunning),
-    testAllSpeeds: visible => get().isTestingDownloadSpeed ? stop() : run(
+    testAllSpeeds: (visible, mode) => get().isTestingDownloadSpeed ? stop() : run(
       visible ?? getScopedAutoCandidates(get().nodes, useProfileStore.getState().subscriptions, get().subscriptionFilter),
-      true, false
+      true, false, undefined, mode
     ),
     cancelDownloadSpeedTest: stop,
   };

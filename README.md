@@ -76,7 +76,7 @@ NexLink/
 ├── resources/                   # 软件打包与静态资源
 │   ├── icons/                   # 软件图标
 │   ├── mihomo/                  # Mihomo 内核与 wintun.dll 驱动
-│   └── rules/                   # 规则资源 (Country.mmdb, ASN.mmdb, geoip, geosite)
+│   └── rules/                   # 随包规则库 (geoip.metadb, geosite.dat)
 ├── tests/                       # 自动化测试套件
 ├── docs/                        # 项目技术设计与架构文档
 ├── LICENSE                      # MIT + NO CLAUDE License (MITNC-1.0) 协议全文
@@ -96,12 +96,16 @@ NexLink/
 ```bash
 # 1. 安装项目依赖
 npm install
+node scripts/prepare-mihomo.mjs
 
 # 2. 启动开发模式 (包含 Vite 热更新与 Electron 主窗口)
 npm run dev
 
-# 3. 运行自动化测试套件
+# 3. 常规组离线运行，回环组需 Windows 和本地内核
 npm test
+npm run test:loopback
+# 仅查看系统组清单，执行由独立的 Windows CI 作业负责
+npm run test:system -- --list
 
 # 4. 执行代码规范与 TypeScript 静态类型检查
 npm run lint
@@ -111,6 +115,8 @@ npm run typecheck
 npm run build
 npm run dist
 ```
+
+默认分流所需的两份规则库随 Git 检出。[资源清单](resources/rules-manifest.json)记录版本和 SHA-256。Windows 下可以用 `npm run verify:rules -- --offline` 验证空目录中的默认配置，打包与更新流程见[开发指南](docs/development.md)。
 
 ---
 

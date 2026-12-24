@@ -1,0 +1,61 @@
+name: Windows system tests
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  isolated:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Prepare verified Mihomo core binary
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MIHOMO_VERSION: v1.19.29
+        run: node scripts/prepare-mihomo.mjs
+
+      - name: Allocate an isolated fixture namespace
+        shell: pwsh
+        run: |
+          if ("${{ runner.environment }}" -ne "github-hosted") { throw "Disposable runner required" }
+          "NEXLINK_SYSTEM_RUN_ID=$([guid]::NewGuid().ToString('N'))" >> $env:GITHUB_ENV
+
+      - name: Snapshot Windows state
+        id: baseline
+        shell: pwsh
+        run: ./scripts/test-state.ps1 -Phase Before
+
+      - name: Run system integration tests
+        timeout-minutes: 8
+        run: npm run test:system
+
+      - name: Clean up fixtures and compare Windows state
+        if: always() && steps.baseline.outcome == 'success'
+        shell: pwsh
+        run: ./scripts/test-state.ps1 -Phase After
+
+      - name: Save state fingerprints and differences
+        if: always() && steps.baseline.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: system-test-state
+          path: ${{ runner.temp }}/nexlink-${{ env.NEXLINK_SYSTEM_RUN_ID }}/*.json
+          if-no-files-found: error
+          retention-days: 7
