@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -210,6 +211,26 @@ test('F08 运行库缺失或损坏时恢复内置版，其他规则文件只补�
   assert.deepEqual(fs.readFileSync(site), bundledSite);
 });
 
+test('F08 升级时重新校验旧版已缓存的坏库，即使运行文件和内置文件均未变化', t => {
+  const { site, bundled, restart } = fixture(t);
+  const damaged = Buffer.from(bundledSite);
+  damaged[damaged.indexOf('CATEGORY-ADS-ALL') + 'CATEGORY-ADS-ALL'.length] = 0;
+  fs.writeFileSync(site, damaged);
+  const legacyKey = (file: string) => {
+    const s = fs.lstatSync(file, { bigint: true });
+    return [s.dev, s.ino, s.ctimeNs, s.mtimeNs, s.size].join(':');
+  };
+  fs.writeFileSync(site + '.nexlink.json', JSON.stringify({
+    source: 'existing',
+    sha256: createHash('sha256').update(damaged).digest('hex'),
+    checkedFiles: legacyKey(site) + '/' + legacyKey(path.join(bundled, 'geosite.dat')),
+  }));
+  restart();
+  assert.deepEqual(fs.readFileSync(site), bundledSite);
+  restart();
+  assert.deepEqual(fs.readFileSync(site), bundledSite);
+});
+
 test('F08 已校验且未变更的规则库在下一次启动时不重复读取', t => {
   const { restart } = fixture(t);
   restart();
@@ -279,4 +300,75 @@ test('F08 默认必需 GeoSite 分组名被等长篡改后，同步会恢复内�
     const check = await validateMihomoConfig(exe, config, runtime);
     assert.ok(check.valid, check.error);
   }
+});
+
+test('F08 GeoSite 分组名完好但组内字段损坏时，同步会恢复备份或内置库并连续两次通过预检', async t => {
+  const exe = path.resolve('resources/mihomo/mihomo.exe');
+  const rules = path.resolve('resources/rules');
+  if (process.platform !== 'win32' || !fs.existsSync(exe) ||
+      !['geoip.metadb', 'geosite.dat'].every(name => fs.existsSync(path.join(rules, name)))) {
+    return t.skip('需要 Windows 内核及完整的本地规则库');
+  }
+  const { runtime, bundled, site, restart } = fixture(t);
+  fs.cpSync(rules, bundled, { recursive: true });
+  restart();
+  const config = path.join(runtime, 'default.yaml');
+  const cfg = buildMihomoConfig({ nodes: [], settings: DEFAULT_SETTINGS, apiSecret: 'test' });
+  fs.writeFileSync(
+    config,
+    cfg + '\ngeox-url:\n' + ['geoip', 'geosite', 'mmdb', 'asn'].map(k => `  ${k}: http://127.0.0.1:1/${k}`).join('\n') + '\n'
+  );
+  assert.equal((await validateMihomoConfig(exe, config, runtime)).valid, true);
+
+  const validOriginal = fs.readFileSync(site);
+  const bytes = Buffer.from(validOriginal);
+  const offset = bytes.indexOf(Buffer.from('CATEGORY-ADS-ALL'));
+  assert.ok(offset >= 0);
+  const fieldIndex = offset + 'CATEGORY-ADS-ALL'.length;
+  assert.equal(bytes[fieldIndex], 0x12);
+  bytes[fieldIndex] = 0x00; // 分组名完好，首条规则字段损坏
+
+  // 1) 无有效备份时应恢复内置库，连续两次同步均通过预检
+  fs.writeFileSync(site, bytes);
+  for (let i = 0; i < 2; i++) {
+    restart();
+    assert.equal(fs.readFileSync(site).equals(bytes), false);
+    assert.equal(JSON.parse(fs.readFileSync(site + '.nexlink.json', 'utf8')).source, 'bundled');
+    const check = await validateMihomoConfig(exe, config, runtime);
+    assert.ok(check.valid, check.error);
+  }
+
+  // 2) 存在已验证的较新在线备份时，损坏运行库应优先从备份恢复而非退回内置库
+  const extra = Buffer.from(entry);
+  extra.write('ZZ', 4);
+  const onlineDat = Buffer.concat([validOriginal, extra]);
+  const nextIp = geoIp(600);
+  const updated = await new CoreUpdaterService().updateGeoDatabases({
+    fetchBuffer: async url => url.endsWith('.dat') ? onlineDat : nextIp,
+  });
+  assert.ok(updated.success, updated.message);
+  // 再触发一次热更新写入 onlineDat -> backup（通过再次下载另一个有效库），然后模拟运行库组内字段损坏
+  const extra2 = Buffer.from(entry);
+  extra2.write('ZY', 4);
+  const onlineDat2 = Buffer.concat([onlineDat, extra2]);
+  const updated2 = await new CoreUpdaterService().updateGeoDatabases({
+    fetchBuffer: async url => url.endsWith('.dat') ? onlineDat2 : geoIp(1200),
+  });
+  assert.ok(updated2.success, updated2.message);
+  const damagedOnline = Buffer.from(onlineDat2);
+  const onlineFieldIdx = damagedOnline.indexOf(Buffer.from('CATEGORY-ADS-ALL')) + 'CATEGORY-ADS-ALL'.length;
+  assert.equal(damagedOnline[onlineFieldIdx], 0x12);
+  damagedOnline[onlineFieldIdx] = 0x00;
+  fs.writeFileSync(site, damagedOnline);
+
+  restart();
+  assert.equal(JSON.parse(fs.readFileSync(site + '.nexlink.json', 'utf8')).source, 'backup');
+  assert.ok(fs.readFileSync(site).equals(onlineDat));
+  assert.equal((await validateMihomoConfig(exe, config, runtime)).valid, true);
+  // 3) 即使更新下载拿到组内字段损坏的 GeoSite，也必须直接拒绝覆盖
+  const rejected = await new CoreUpdaterService().updateGeoDatabases({
+    fetchBuffer: async url => url.endsWith('.dat') ? damagedOnline : geoIp(1800),
+  });
+  assert.equal(rejected.success, false);
+  assert.ok(fs.readFileSync(site).equals(onlineDat));
 });

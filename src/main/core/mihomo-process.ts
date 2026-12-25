@@ -11,7 +11,13 @@ import path from 'path';
 import util from 'util';
 
 const execFileAsync = util.promisify(execFile);
-import { DEFAULT_CORE_DISPLAY_VERSION, PROXY_GROUP_AUTO, PROXY_GROUP_SELECT } from '../../shared/constants';
+import {
+  DEFAULT_CORE_DISPLAY_VERSION,
+  PROXY_GROUP_AUTO,
+  PROXY_GROUP_SELECT,
+  ROLLBACK_CONFIRMED_MARKER,
+  ROLLBACK_UNCONFIRMED_MESSAGE,
+} from '../../shared/constants';
 import type { AppSettings, CoreLifecycleState, CoreStatus, LogItem, ProxyNode, TrafficStats, TunServiceStatus } from '../../shared/types';
 import { resolveCoreLifecycleState } from '../../shared/core-status';
 import { isCurrentProcessAdmin } from '../network/tun-checker';
@@ -253,7 +259,7 @@ export class MihomoProcessManager {
    */
   private ensureRules(rulesDir: string, destDir: string): void {
     try {
-      syncRules(rulesDir, destDir);
+      syncRules(rulesDir, destDir, { mihomoExePath: this.mihomoExePath });
     } catch (err: any) {
       console.warn('[MihomoProcess] 同步规则文件警告:', err.message);
     }
@@ -1624,11 +1630,63 @@ export class MihomoProcessManager {
       const current = () => sequence === this.selectionSequence && this.currentStatus.running;
       if (!current()) return false;
       const groups = groupName === 'GLOBAL' ? ['GLOBAL'] : [groupName, 'GLOBAL'];
-      const previous = await Promise.all(groups.map(async group => {
+
+      const readGroups = () => Promise.allSettled(groups.map(async group => {
         const { now } = await this.apiClient.getProxyGroup(group);
         if (!now) throw new Error('无法确认原出站，请稍后重试。');
         return { group, name: now };
       }));
+
+      // 恢复后必须读回核实，避免只发了切换请求却未能确认策略组实际落点
+      const restoreAndVerify = async (
+        targets: Array<{ group: string; name: string }>,
+        verifyEntries: Array<{ group: string; name: string }>
+      ): Promise<boolean> => {
+        if (!this.currentStatus.running) return false;
+        const restored = await Promise.all(targets.map(({ group, name }) =>
+          this.apiClient.selectProxy(group, name).catch(() => false)
+        ));
+        if (restored.includes(false)) return false;
+        const verified = await Promise.all(verifyEntries.map(async ({ group, name }) => {
+          try {
+            const { now } = await this.apiClient.getProxyGroup(group);
+            return now === name;
+          } catch {
+            return false;
+          }
+        }));
+        return !verified.includes(false);
+      };
+
+      const throwWithRollbackOutcome = (error: unknown, markConfirmed: boolean): never => {
+        if (markConfirmed) {
+          const detail = error instanceof Error ? error.message : String(error);
+          throw new Error(detail.includes(ROLLBACK_CONFIRMED_MARKER) ? detail : `${detail}${ROLLBACK_CONFIRMED_MARKER}`);
+        }
+        throw error;
+      };
+
+      const initial = await readGroups();
+      if (!current()) return false;
+
+      const previous: Array<{ group: string; name: string }> = [];
+      let readFailure: unknown;
+      for (const item of initial) {
+        if (item.status === 'fulfilled') previous.push(item.value);
+        else if (!readFailure) readFailure = item.reason;
+      }
+
+      if (readFailure) {
+        if (!rollbackTo) throw readFailure;
+        const knownByGroup = new Map(previous.map(entry => [entry.group, entry.name]));
+        const rollbackEntries = groups
+          .filter(group => knownByGroup.get(group) !== rollbackTo)
+          .map(group => ({ group, name: rollbackTo }));
+        const verifyEntries = groups.map(group => ({ group, name: rollbackTo }));
+        const ok = await restoreAndVerify(rollbackEntries, verifyEntries);
+        if (!ok) throw new Error(ROLLBACK_UNCONFIRMED_MESSAGE);
+        throwWithRollbackOutcome(readFailure, true);
+      }
 
       const attempted: typeof previous = [];
       let failure: unknown;
@@ -1646,15 +1704,16 @@ export class MihomoProcessManager {
       } catch (error) {
         failure = error;
       }
-      // 若传入了已发布的回退基线，未尝试写入但仍停留在中间节点的策略组也必须一并恢复
+      // 若传入了已发布的回退基线，未尝试写入但仍停留在中间节点的策略组也必须一并恢复并读回两个组
       const rollbackEntries = previous
         .filter(entry => attempted.includes(entry) || (rollbackTo !== undefined && entry.name !== rollbackTo))
         .map(entry => ({ group: entry.group, name: rollbackTo ?? entry.name }));
-      const restored = await Promise.all(rollbackEntries.map(({ group, name }) =>
-        this.apiClient.selectProxy(group, name).catch(() => false)
-      ));
-      if (restored.includes(false)) throw new Error('切换失败，无法确认原出站已恢复，请检查代理核心。');
-      if (failure) throw failure;
+      const verifyEntries = rollbackTo !== undefined
+        ? groups.map(group => ({ group, name: rollbackTo }))
+        : rollbackEntries;
+      const ok = await restoreAndVerify(rollbackEntries, verifyEntries);
+      if (!ok) throw new Error(ROLLBACK_UNCONFIRMED_MESSAGE);
+      if (failure) throwWithRollbackOutcome(failure, rollbackTo !== undefined);
       return false;
     });
   }

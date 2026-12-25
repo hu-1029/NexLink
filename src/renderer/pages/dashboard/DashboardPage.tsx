@@ -7,7 +7,7 @@ import { showToast } from '../../components/common/Toast';
 import { getNodeCountry } from '../../../services/parser/country';
 import { selectChainExit, useProxyStore } from '../../store/useProxyStore';
 import { useProfileStore } from '../../store/useProfileStore';
-import { getScopedAutoCandidates } from '../../../services/node/auto-select';
+import { getConvertibleAutoCandidates } from '../../../services/node/auto-select';
 import {
   Globe,
   Radio,
@@ -99,7 +99,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
 
   const autoCandidates =
     activeOutboundMode === 'auto'
-      ? getScopedAutoCandidates(nodes, subscriptions, autoScopeSubId)
+      ? getConvertibleAutoCandidates(nodes, subscriptions, autoScopeSubId)
       : [];
   const activeNode = activeOutboundMode === 'chain'
     ? chainExit

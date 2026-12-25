@@ -18,9 +18,12 @@ import {
   recordDailyTrafficDelta,
   sanitizeTrafficHistory,
 } from './traffic-stats';
-import { getScopedAutoCandidates, resolveScopedAutoNode } from '../../services/node/auto-select';
-import { deduplicateNodes } from '../../services/node/dedup';
-import { canConvertNodeToMihomo } from '../core/config-builder';
+import { getConvertibleAutoCandidates, resolveScopedAutoNode } from '../../services/node/auto-select';
+import {
+  buildLegacyNodeIdMigration,
+  aggregateNodes,
+  migrateProxyChainsNodeIds,
+} from '../../services/node/dedup';
 import { findSelectedChain, formatChainOutboundName } from '../../shared/constants';
 import { parseVmess } from '../../services/parser/protocol-uri';
 import { createIpCountryLookup, fillMissingIpCountries } from '../subscription/ip-geo';
@@ -130,6 +133,7 @@ export class StorageManager {
   private nodesDirty = false;
   private subscriptionProgressDirty = false;
   private nodesPendingDiskFlush = false;
+  private readonly pendingIdReferences = new Set<'settings' | 'state'>();
   private nodesAsyncSeq = 0;
   private nodesSyncSeq = 0;
   private expectedCommit = '';
@@ -382,6 +386,7 @@ export class StorageManager {
         const jsonStr = JSON.stringify(this.memoryCache.nodes, null, 2);
         this.nodesDirty = false;
         try {
+          this.flushIdReferences();
           const result = await this.atomicWriteRawAsync('nodes.json', jsonStr, () => syncSeq !== this.nodesSyncSeq);
           if (result.written && syncSeq === this.nodesSyncSeq && targetCommit && targetCommit !== this.appliedCommit) {
             this.writeCommitMeta(this.expectedCommit, targetCommit);
@@ -483,7 +488,7 @@ export class StorageManager {
     }
     const manualNodes = storedNodes.filter(n => !n.subscriptionId);
     const previous = new Map(storedNodes.map(node => [node.id, node]));
-    return deduplicateNodes([...subNodes, ...manualNodes]).map(node => {
+    return aggregateNodes([...subNodes, ...manualNodes]).map(node => {
       const old = previous.get(node.id);
       if (
         !old ||
@@ -503,6 +508,14 @@ export class StorageManager {
         isAlive: old.isAlive,
       };
     });
+  }
+
+  // 旧节点库是重启后重建 ID 映射的依据。引用未落盘时禁止覆盖它，重试使用最新内存值。
+  private flushIdReferences(): void {
+    for (const key of this.pendingIdReferences) {
+      this.atomicWriteJSON(`${key}.json`, this.memoryCache[key]);
+      this.pendingIdReferences.delete(key);
+    }
   }
 
   public loadAll(): AppPersistedData {
@@ -584,16 +597,51 @@ export class StorageManager {
       const ipNodes = effectiveNodes.filter(node => node?.subscriptionId && ipSubscriptions.has(node.subscriptionId));
       if (fillMissingIpCountries(ipNodes, lookup)) nodesChanged = true;
     }
+
+    // 迁移旧版因重名编号改写的节点 ID，确保升级后首次启动或刷新不破坏既有代理链与当前选中状态
+    let finalNodes = effectiveNodes;
+    this.pendingIdReferences.clear();
+    if (hasSubsFile && subscriptions.length > 0) {
+      const referenceNodes = commitMismatch
+        ? effectiveNodes
+        : this.reaggregateFromSubscriptions(subscriptions, effectiveNodes);
+      const idMigration = buildLegacyNodeIdMigration(
+        commitMismatch ? storedNodes : effectiveNodes,
+        referenceNodes
+      );
+      if (idMigration.size > 0) {
+        const migratedChains = migrateProxyChainsNodeIds(mergedSettings.proxyChains, idMigration);
+        if (migratedChains.changed) {
+          mergedSettings.proxyChains = migratedChains.chains;
+          this.pendingIdReferences.add('settings');
+        }
+        if (state.activeNodeId && idMigration.has(state.activeNodeId)) {
+          state.activeNodeId = idMigration.get(state.activeNodeId)!;
+          this.pendingIdReferences.add('state');
+        }
+        if (!commitMismatch) {
+          finalNodes = effectiveNodes.map(n => {
+            const nextId = n.id ? idMigration.get(n.id) : undefined;
+            return nextId && nextId !== n.id ? { ...n, id: nextId } : n;
+          });
+          nodesChanged = true;
+        }
+      }
+    }
+
+    this.memoryCache = { settings: mergedSettings, subscriptions, nodes: finalNodes, state };
     if (this.baseDir && nodesChanged) {
+      if (commitMismatch) this.nodesCommitTarget = this.expectedCommit;
       try {
-        this.atomicWriteJSON('nodes.json', effectiveNodes);
+        this.flushIdReferences();
+        this.atomicWriteJSON('nodes.json', finalNodes);
         if (commitMismatch) {
           this.writeCommitMeta(this.expectedCommit, this.expectedCommit);
           this.appliedCommit = this.expectedCommit;
-          this.nodesCommitTarget = this.expectedCommit;
         }
       } catch (err: any) {
-        console.warn('[Storage] 节点自动修复写盘失败:', err?.message || err);
+        this.nodesPendingDiskFlush = true;
+        console.warn('[Storage] 节点或引用写盘失败，将在下次保存时重试:', err?.message || err);
       }
     }
     if (this.baseDir && subsChanged) {
@@ -603,13 +651,6 @@ export class StorageManager {
         console.warn('[Storage] 订阅节点自动修复写盘失败:', err?.message || err);
       }
     }
-
-    this.memoryCache = {
-      settings: mergedSettings,
-      subscriptions,
-      nodes: effectiveNodes,
-      state,
-    };
 
     this.syncChainSelection();
     this.syncAutoSelection();
@@ -687,6 +728,7 @@ export class StorageManager {
     // 仅在订阅成员、启用状态或节点快照变化时提前递增提交版本，确保在写节点库前中断也能被启动逻辑检出并重聚合。
     const nodesChanged = hasSubscriptionNodesChanged(this.memoryCache.subscriptions, subs);
     if (nodesChanged && this.baseDir) {
+      this.flushIdReferences();
       const nextCommit = randomUUID();
       this.writeCommitMeta(nextCommit, this.appliedCommit);
       this.expectedCommit = nextCommit;
@@ -712,6 +754,7 @@ export class StorageManager {
 
   public saveNodes(nodes: ProxyNode[]): void {
     nodes = this.filterOrphans(nodes);
+    this.flushIdReferences();
     this.atomicWriteJSON('nodes.json', nodes);
     this.memoryCache.nodes = nodes;
     this.nodesDirty = false;
@@ -775,7 +818,7 @@ export class StorageManager {
     const auto = state.outboundMode === 'auto' || (!state.outboundMode && state.selectedNodeName === '⚡ 自动选择');
     if (!auto) return state;
     const scope = state.autoScopeSubId || 'all';
-    const candidates = getScopedAutoCandidates(nodes.filter(canConvertNodeToMihomo), subscriptions, scope);
+    const candidates = getConvertibleAutoCandidates(nodes, subscriptions, scope);
     const picked = resolveScopedAutoNode(candidates, state.activeNodeId, state.selectedNodeName, previous);
     const activeNodeId = picked?.id || '';
     const selectedNodeName = picked?.name || '';
@@ -793,10 +836,10 @@ export class StorageManager {
     return true;
   }
 
-  public saveState(partialState: Partial<AppPersistedState>): void {
+  public saveState(partialState: Partial<AppPersistedState>, nodes = this.memoryCache.nodes): void {
     const merged = { ...this.memoryCache.state, ...partialState };
     const nextState = merged.outboundMode === 'auto'
-      ? this.normalizeAutoSelection(merged)
+      ? this.normalizeAutoSelection(merged, undefined, nodes)
       : this.normalizeChainSelection(merged);
     if (nextState.outboundMode !== 'chain') delete nextState.activeChainId;
     this.atomicWriteJSON('state.json', nextState);
@@ -859,6 +902,7 @@ export class StorageManager {
       return;
     }
     if (this.nodesDirty || this.nodesPendingDiskFlush) {
+      this.flushIdReferences();
       this.atomicWriteJSON('nodes.json', this.memoryCache.nodes);
       this.nodesDirty = false;
       this.nodesPendingDiskFlush = false;

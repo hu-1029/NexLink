@@ -16,6 +16,7 @@ import {
   RESERVED_PROXY_GROUP_NAMES,
 } from '../../shared/constants';
 import { proxyNodeToMihomo } from '../../services/converter/mihomo-generator';
+import { canConvertNodeToMihomo, getNodeConversionError } from '../../services/node/auto-select';
 import { createNodeNameAllocator } from '../../services/node/dedup';
 import { isValidPort, isValidServer } from '../../services/node/node-utils';
 
@@ -44,21 +45,7 @@ export interface BuildConfigResult {
   skippedNodes: SkippedProxyNode[];
 }
 
-export function getNodeConversionError(node: ProxyNode): string | undefined {
-  if (!node.server || !node.port || !isValidServer(node.server) || !isValidPort(node.port)) {
-    return `非法参数坏节点 (${node.server}:${node.port})`;
-  }
-  try {
-    proxyNodeToMihomo(node);
-    return undefined;
-  } catch (err: unknown) {
-    return err instanceof Error ? err.message : String(err);
-  }
-}
-
-export function canConvertNodeToMihomo(node: ProxyNode): boolean {
-  return getNodeConversionError(node) === undefined;
-}
+export { canConvertNodeToMihomo, getNodeConversionError };
 
 export function buildMihomoConfigResult(options: BuildConfigOptions): BuildConfigResult {
   const { nodes, settings, apiSecret, selectedNodeName, derivedPorts } = options;

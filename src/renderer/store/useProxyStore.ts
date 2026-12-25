@@ -1,6 +1,13 @@
 import { create } from 'zustand';
 import type { ProxyChain, ProxyNode } from '../../shared/types';
-import { findSelectedChain, formatChainOutboundName, isChainAvailable, PROXY_GROUP_SELECT } from '../../shared/constants';
+import {
+  findSelectedChain,
+  formatChainOutboundName,
+  isChainAvailable,
+  PROXY_GROUP_SELECT,
+  resolveSelectedNodeName,
+  ROLLBACK_CONFIRMED_MARKER,
+} from '../../shared/constants';
 import { resolveCoreLifecycleState, isCoreTransitioningState } from '../../shared/core-status';
 import { deduplicateNodes } from '../../services/node/dedup';
 import { createNodeTests, runProbePool, type NodeTests } from './nodeTests';
@@ -10,7 +17,7 @@ import { nodeToShareUri } from '../../services/converter/uri-serializer';
 import {
   DEFAULT_AUTO_SELECT_TOLERANCE_MS,
   evaluateAutoSelectCandidate,
-  getScopedAutoCandidates,
+  getConvertibleAutoCandidates,
   resolveScopedAutoNode,
 } from '../../services/node/auto-select';
 import { showToast } from '../components/common/Toast';
@@ -22,6 +29,15 @@ let nextManualRequestId = 0;
 let lastPublishedManualId = 0;
 let lastAbortedBeforeSelectId = 0;
 let unpublishedSelection: { name: string; rollbackTo: string; requestId: number } | null = null;
+
+function isConfirmedRollbackError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+  return msg.includes(ROLLBACK_CONFIRMED_MARKER);
+}
+
+function hasUnconfirmedRollbackHint(message: string): boolean {
+  return message.includes('无法确认原出站已恢复') || message.includes('未能确认内核已恢复原出站');
+}
 
 export interface ProxyGroupTab {
   id: string;
@@ -51,6 +67,7 @@ interface ProxyStore extends NodeTests {
   activeOutboundMode: 'node' | 'chain' | 'auto';
   selectedOutboundName: string;
   pendingSelection: { name: string } | null;
+  pendingRecovery: { name: string; rollbackTo: string } | null;
 
   // 智能优选与故障转移状态
   autoScopeSubId: string; // 'all' 或具体订阅 ID
@@ -126,6 +143,7 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
   activeOutboundMode: 'node',
   selectedOutboundName: '',
   pendingSelection: null,
+  pendingRecovery: null,
 
   // 智能优选与故障转移初始状态
   autoScopeSubId: 'all',
@@ -138,8 +156,10 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
     const state = get();
     if (state.activeOutboundMode === 'chain' || state.isAutoTesting) return;
     if (state.activeOutboundMode === 'auto') {
+      // 已明确处于暂停态（无选中节点与名称）时，不随节点列表变动擅自兜底选中首项
+      if (!state.activeNodeId && !state.selectedOutboundName) return;
       const subs = useProfileStore.getState().subscriptions;
-      const candidates = getScopedAutoCandidates(nodes, subs, state.autoScopeSubId);
+      const candidates = getConvertibleAutoCandidates(nodes, subs, state.autoScopeSubId);
       const picked = resolveScopedAutoNode(candidates, state.activeNodeId, state.selectedOutboundName);
       set({ activeNodeId: picked?.id || '', selectedOutboundName: picked?.name || '' });
       return;
@@ -168,9 +188,18 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
 
     // 每次点击都有独立身份，连续点击同一目标也不能让先前的回包覆盖本次状态。
     const requestId = ++nextManualRequestId;
-    const baseline = get().selectedOutboundName;
+    // 暂停时界面没有选中的节点，但内核的实际目标是对应的拒绝策略组。
+    const initial = get();
+    const baseline = resolveSelectedNodeName(initial.nodes, {
+      outboundMode: initial.activeOutboundMode,
+      activeNodeId: initial.activeNodeId,
+      activeChainId: initial.activeChainId,
+      autoScopeSubId: initial.autoScopeSubId,
+      selectedNodeName: initial.selectedOutboundName,
+    }, initial.chains);
     if (unpublishedSelection && unpublishedSelection.rollbackTo !== baseline) {
       unpublishedSelection = null;
+      if (get().pendingRecovery) set({ pendingRecovery: null });
     }
     const request = { name };
     const current = () => get().pendingSelection === request;
@@ -181,8 +210,8 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
         const { core } = window.nexlinkAPI ?? {};
         if (!core || !rollbackTo) return false;
         return (await core.selectNode(PROXY_GROUP_SELECT, rollbackTo, { rollbackTo })) === true;
-      } catch {
-        return false;
+      } catch (err) {
+        return isConfirmedRollbackError(err);
       }
     };
     try {
@@ -198,16 +227,29 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
         unpublishedSelection && unpublishedSelection.rollbackTo === baseline ? unpublishedSelection : null;
       if (running) {
         enteredSelectNode = true;
-        const rollbackTo = pendingRevert?.rollbackTo;
+        // 前一次选择可能已经写入内核，而 IPC 成功回包尚未送达。
+        const rollbackTo = pendingRevert?.rollbackTo ?? (initial.pendingSelection ? baseline : undefined);
         let confirmed: boolean;
         try {
           confirmed = rollbackTo
             ? await core.selectNode(PROXY_GROUP_SELECT, name, { rollbackTo })
             : await core.selectNode(PROXY_GROUP_SELECT, name);
         } catch (err) {
-          if (current() && pendingRevert && unpublishedSelection === pendingRevert) {
-            const msg = err instanceof Error ? err.message : '';
-            if (!msg.includes('无法确认原出站已恢复')) unpublishedSelection = null;
+          let confirmedRollback = false;
+          if (pendingRevert && unpublishedSelection === pendingRevert) {
+            confirmedRollback = isConfirmedRollbackError(err);
+            if (confirmedRollback) {
+              unpublishedSelection = null;
+              if (current() && get().pendingRecovery) set({ pendingRecovery: null });
+            } else if (current()) {
+              set({ pendingRecovery: { name: pendingRevert.name, rollbackTo: pendingRevert.rollbackTo } });
+            }
+          }
+          if (current() && pendingRevert && !confirmedRollback) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (!hasUnconfirmedRollbackHint(msg)) {
+              throw new Error(`${msg}（未能确认内核已恢复原出站，请检查代理核心）`);
+            }
           }
           throw err;
         }
@@ -215,25 +257,46 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
           // 前一次切换在更新的点击等待状态查询期间已于内核生效：记录未发布状态供后者回退，或在其已提前中止时恢复基线
           if (confirmed === true && lastPublishedManualId < requestId) {
             const targetBaseline = pendingRevert?.rollbackTo || baseline;
-            if (!get().pendingSelection && lastAbortedBeforeSelectId > requestId && targetBaseline) {
-              const restored = await revertUnpublished(targetBaseline);
-              if (unpublishedSelection?.requestId === requestId && restored) unpublishedSelection = null;
-            } else if (targetBaseline) {
+            if (targetBaseline) {
               unpublishedSelection = { name, rollbackTo: targetBaseline, requestId };
+              if (!get().pendingSelection && lastAbortedBeforeSelectId > requestId) {
+                const restored = await revertUnpublished(targetBaseline);
+                if (unpublishedSelection?.requestId === requestId) {
+                  if (restored) {
+                    unpublishedSelection = null;
+                    if (get().pendingRecovery?.rollbackTo === targetBaseline) set({ pendingRecovery: null });
+                  } else {
+                    set({ pendingRecovery: { name, rollbackTo: targetBaseline } });
+                    showToast({
+                      type: 'error',
+                      title: '出站恢复未确认',
+                      message: `未能确认内核已恢复至 ${targetBaseline}，请检查代理核心。`,
+                    });
+                  }
+                }
+              }
             }
           }
           return;
         }
         if (confirmed !== true) {
-          if (pendingRevert && unpublishedSelection === pendingRevert) unpublishedSelection = null;
+          if (pendingRevert && unpublishedSelection === pendingRevert) {
+            set({ pendingRecovery: { name: pendingRevert.name, rollbackTo: pendingRevert.rollbackTo } });
+            throw new Error('代理核心未确认切换（未能确认内核已恢复原出站，请检查代理核心）。');
+          }
           throw new Error('代理核心未确认切换，请检查目标是否可用。');
         }
         if (resolveName() !== name) {
-          if (pendingRevert && unpublishedSelection === pendingRevert) unpublishedSelection = null;
+          if (pendingRevert && unpublishedSelection === pendingRevert) {
+            unpublishedSelection = { name, rollbackTo: pendingRevert.rollbackTo, requestId };
+            set({ pendingRecovery: { name, rollbackTo: pendingRevert.rollbackTo } });
+            throw new Error('出站列表已变化，请重新选择（未能确认内核已恢复原出站，请检查代理核心）。');
+          }
           throw new Error('出站列表已变化，请重新选择。');
         }
       } else if (pendingRevert && unpublishedSelection === pendingRevert) {
         unpublishedSelection = null;
+        if (get().pendingRecovery) set({ pendingRecovery: null });
       }
 
       const activeNodeId = mode === 'node' ? id : '';
@@ -243,6 +306,7 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
         unpublishedSelection = null;
         set({
           activeNodeId, activeChainId, activeOutboundMode: mode, selectedOutboundName: name,
+          pendingRecovery: null,
         });
       };
       if (running) commit();
@@ -269,9 +333,17 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
         if (pendingRevert) {
           const restored = await revertUnpublished(pendingRevert.rollbackTo);
           if (restored) {
-            if (unpublishedSelection === pendingRevert) unpublishedSelection = null;
+            if (unpublishedSelection === pendingRevert) {
+              unpublishedSelection = null;
+              if (get().pendingRecovery) set({ pendingRecovery: null });
+            }
           } else {
-            message += '（未能确认内核已恢复原出站，请检查代理核心）';
+            if (unpublishedSelection === pendingRevert) {
+              set({ pendingRecovery: { name: pendingRevert.name, rollbackTo: pendingRevert.rollbackTo } });
+            }
+            if (!hasUnconfirmedRollbackHint(message)) {
+              message += '（未能确认内核已恢复原出站，请检查代理核心）';
+            }
           }
         }
       }
@@ -285,13 +357,19 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
   },
 
   hydrateActiveNode: (id, selectedNodeName, outboundMode, autoScopeSubId, activeChainId) => {
-    unpublishedSelection = null;
+    // 订阅刷新会推送上次保存的快照，不能据此断言内核已回滚或清除待恢复提示。
     const state = get();
     const resolvedScope = autoScopeSubId || state.autoScopeSubId || 'all';
     if (outboundMode === 'auto' || (!outboundMode && selectedNodeName === '⚡ 自动选择')) {
       const subs = useProfileStore.getState().subscriptions;
-      const candidates = getScopedAutoCandidates(state.nodes, subs, resolvedScope);
-      const matched = resolveScopedAutoNode(candidates, id, selectedNodeName);
+      // 尊重主进程明确返回的空选中状态（暂停态），且仅在可生成出站的候选中恢复
+      const matched = !id && !selectedNodeName
+        ? undefined
+        : resolveScopedAutoNode(
+            getConvertibleAutoCandidates(state.nodes, subs, resolvedScope),
+            id,
+            selectedNodeName
+          );
       set({
         activeNodeId: matched?.id || '',
         activeChainId: '',
@@ -397,7 +475,7 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
     if (initial.isAutoTesting) return;
 
     const scope = periodic ? initial.autoScopeSubId : initial.subscriptionFilter;
-    const scopedNodes = () => getScopedAutoCandidates(
+    const scopedNodes = () => getConvertibleAutoCandidates(
       get().nodes, useProfileStore.getState().subscriptions, scope
     );
     const candidates = scopedNodes();
@@ -476,6 +554,7 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
         activeNodeId: targetNode.id,
         activeChainId: '',
         selectedOutboundName: targetNode.name,
+        pendingRecovery: null,
       });
       window.nexlinkAPI?.storage?.saveState({
         outboundMode: 'auto',
