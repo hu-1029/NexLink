@@ -417,9 +417,11 @@ describe('Batch 2 特权服务 NTFS Owner、内核同步信任、Wintun/Rules �
           activeExe = p;
         },
       };
+      let lastInstallOptions: { fallbackResourcesDir?: string } | undefined;
       const fakeInstaller = {
-        installService: async (_isAdmin: boolean, bin?: string) => {
+        installService: async (_isAdmin: boolean, bin?: string, opts?: { fallbackResourcesDir?: string }) => {
           if (bin) installedBins.push(bin);
+          lastInstallOptions = opts;
           return { success: true };
         },
       };
@@ -479,6 +481,11 @@ describe('Batch 2 特权服务 NTFS Owner、内核同步信任、Wintun/Rules �
       assert.equal(resDirect.success, true);
       assert.equal(resDirect.usedBundledFallback, false);
       assert.deepEqual(installedBins, [badUserExe]);
+      assert.equal(
+        lastInstallOptions?.fallbackResourcesDir,
+        path.dirname(path.dirname(path.resolve(bundledExe))),
+        '使用用户目录核心安装服务时必须传入内置资源目录以补齐 wintun.dll 与规则库'
+      );
       assert.equal(backupUnverifiedMihomoBinary(path.join(tmpDir, 'missing.exe')), true);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });

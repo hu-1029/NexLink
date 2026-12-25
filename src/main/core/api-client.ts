@@ -297,6 +297,25 @@ export class MihomoApiClient {
   }
 
   /**
+   * 直接通过 API payload 热重载配置正文（供不支持 /reload 的旧版特权服务回退使用，避免传递用户可写路径）
+   */
+  async reloadConfigPayload(configContent: string, force: boolean = true): Promise<boolean> {
+    const res = await this.fetchWithTimeout(
+      `${this.baseUrl}/configs?force=${force}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ payload: configContent }),
+      },
+      8000
+    );
+    if (!res.ok && res.status !== 204) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.message || `热重载配置失败: HTTP ${res.status}`);
+    }
+    return true;
+  }
+
+  /**
    * 触发 Mihomo 热更新 GeoIP / GeoSite / ASN 数据库 (无需重启核心)
    */
   async updateGeoDatabases(): Promise<{ ok: boolean; error?: string }> {

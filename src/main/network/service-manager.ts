@@ -133,6 +133,7 @@ export interface VerifyMihomoSourceOptions {
   builtinHashes?: Readonly<Record<string, string>>;
   checkAcl?: (targetPath: string) => AclCheckResult;
   checkSignature?: (filePath: string) => AuthenticodeCheckResult;
+  fallbackResourcesDir?: string;
 }
 
 export interface VerifiedCoreUpdateProvenance {
@@ -645,6 +646,9 @@ export class TunServiceManager {
       const escapedResultLog = resultLogPath.replace(/'/g, "''");
       const escapedUserPrincipal = currentUserPrincipal.replace(/'/g, "''");
       const escapedTrustedBin = resolvedTrustedBin.replace(/'/g, "''");
+      const escapedFallbackResourcesDir = sourceOptions?.fallbackResourcesDir
+        ? path.resolve(sourceOptions.fallbackResourcesDir).replace(/'/g, "''")
+        : '';
 
       // 严格纯 ASCII PowerShell 脚本（杜绝中文 Windows GBK 编码解析引号报错）
       const installScript = [
@@ -660,6 +664,7 @@ export class TunServiceManager {
         `$tokenReader = '${escapedUserPrincipal}'`,
         `$trustedBin = '${escapedTrustedBin}'`,
         `$trustedManifest = '${escapedTrustedManifest}'`,
+        `$fallbackResourcesDir = '${escapedFallbackResourcesDir}'`,
         `$expectedMihomoHash = '${expectedMihomoSha256}'`,
         "$utf8NoBom = New-Object System.Text.UTF8Encoding($false)",
         "$appParentDir = Split-Path -Parent $serviceDir",
@@ -850,6 +855,10 @@ export class TunServiceManager {
         "    [System.IO.File]::WriteAllText($lockedBinHashPath, $copiedMihomoHash, $utf8NoBom)",
         "    $srcBinDir = Split-Path -Parent $trustedBin",
         "    $srcWintun = Join-Path $srcBinDir 'wintun.dll'",
+        "    if (-not (Test-Path -LiteralPath $srcWintun) -and $fallbackResourcesDir) {",
+        "        $fallbackWintun = Join-Path (Join-Path $fallbackResourcesDir 'mihomo') 'wintun.dll'",
+        "        if (Test-Path -LiteralPath $fallbackWintun) { $srcWintun = $fallbackWintun }",
+        "    }",
         "    if (Test-Path -LiteralPath $srcWintun) {",
         "        Assert-NoReparseChain $srcWintun",
         "        if (Test-Path -LiteralPath $lockedWintunPath) { Remove-Item -LiteralPath $lockedWintunPath -Force -ErrorAction SilentlyContinue }",
@@ -863,6 +872,21 @@ export class TunServiceManager {
         "    if (Test-Path -LiteralPath $srcRulesDir) {",
         "        Assert-NoReparseChain $srcRulesDir",
         "        Get-ChildItem -LiteralPath $srcRulesDir -File | Where-Object { (-not ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) -and ($allowedRuleExts -contains $_.Extension.ToLowerInvariant()) } | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $runtimeDir $_.Name) -Force }",
+        "    }",
+        "    if ($fallbackResourcesDir) {",
+        "        $fallbackRulesDir = Join-Path $fallbackResourcesDir 'rules'",
+        "        if (Test-Path -LiteralPath $fallbackRulesDir) {",
+        "            Assert-NoReparseChain $fallbackRulesDir",
+        "            Get-ChildItem -LiteralPath $fallbackRulesDir -File | Where-Object { (-not ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) -and ($allowedRuleExts -contains $_.Extension.ToLowerInvariant()) } | ForEach-Object {",
+        "                $destRule = Join-Path $runtimeDir $_.Name",
+        "                if (-not (Test-Path -LiteralPath $destRule)) { Copy-Item -LiteralPath $_.FullName -Destination $destRule -Force }",
+        "            }",
+        "        }",
+        "    }",
+        "    foreach ($reqRule in @('geoip.metadb', 'geosite.dat')) {",
+        "        if (-not (Test-Path -LiteralPath (Join-Path $runtimeDir $reqRule))) {",
+        "            throw ('Missing required rule database for service runtime: ' + $reqRule)",
+        "        }",
         "    }",
         "    [System.IO.File]::WriteAllText($tokenPath, $tokenValue, $utf8NoBom)",
         "    if (-not $tokenReader) { throw 'Cannot determine current user principal for service.token ACL' }",
@@ -1547,28 +1571,37 @@ export async function installTunServiceWithFallback(
   sourceOptions?: VerifyMihomoSourceOptions
 ): Promise<TunServiceInstallResult> {
   const currentExe = controller.getMihomoExePath();
-  const primaryTrust = verifyMihomoInstallSource(currentExe, sourceOptions);
+  const bundledExe = controller.getBundledMihomoExePath();
+  // 用户目录内核（在线更新后）旁边没有 wintun.dll 与 rules，安装服务时传入内置资源目录以补齐锁定 runtime
+  const fallbackResourcesDir =
+    sourceOptions?.fallbackResourcesDir ||
+    (bundledExe ? path.dirname(path.dirname(path.resolve(bundledExe))) : undefined);
+  const installOptions: VerifyMihomoSourceOptions = {
+    ...sourceOptions,
+    ...(fallbackResourcesDir ? { fallbackResourcesDir } : {}),
+  };
+  const primaryTrust = verifyMihomoInstallSource(currentExe, installOptions);
 
   if (primaryTrust.trusted) {
-    const installRes = await installer.installService(isAlreadyAdmin, currentExe, sourceOptions);
+    const installRes = await installer.installService(isAlreadyAdmin, currentExe, installOptions);
     return {
       ...installRes,
       usedBundledFallback: false,
     };
   }
 
-  const bundledExe = controller.getBundledMihomoExePath();
+
   const hasDistinctBundled =
     Boolean(bundledExe) &&
     path.resolve(bundledExe).toLowerCase() !== path.resolve(currentExe || '').toLowerCase();
 
   if (hasDistinctBundled) {
-    const bundledTrust = verifyMihomoInstallSource(bundledExe, sourceOptions);
+    const bundledTrust = verifyMihomoInstallSource(bundledExe, installOptions);
     if (bundledTrust.trusted) {
       console.warn(
         `[TunService] 当前内核未通过服务信任校验 (${primaryTrust.error || 'untrusted'})，回退使用内置可信核心安装服务: ${bundledExe}`
       );
-      const installRes = await installer.installService(isAlreadyAdmin, bundledExe, sourceOptions);
+      const installRes = await installer.installService(isAlreadyAdmin, bundledExe, installOptions);
       if (!installRes.success) {
         return installRes;
       }

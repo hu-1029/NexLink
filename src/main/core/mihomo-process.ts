@@ -1461,34 +1461,47 @@ export class MihomoProcessManager {
       const previousLogLevel = this.activeLogLevel;
       let pendingPath: string | undefined;
       let configAppliedToCore = false;
+      let usedPayloadReload = false;
       try {
         if (this.runMode === 'service') {
           const svcReload = await tunServiceManager.reloadCoreViaService(newConfigYaml);
           if (svcReload.unsupported) {
-            if (options.preserveRunning) return { success: false, error: '当前特权服务不支持热重载，请更新服务' };
-            console.warn(
-              '[MihomoProcess] 当前特权服务版本不支持 /reload，安全降级为重启服务模式核心以应用新配置...'
-            );
-            return this.restartInternal({ ...options, settings: effectiveSettings });
-          }
-          if (!svcReload.ok || !svcReload.lockedConfigPath) {
-            throw new Error(svcReload.error || '特权服务同步重载配置失败');
-          }
-          // 调用 RESTful API 热重载（严格传入服务锁定目录的 lockedConfigPath，绝不传用户可写路径）
-          console.log('[MihomoProcess] 正在执行 Service 模式无缝平滑热重载 (PUT /configs)...');
-          try {
-            if (!await this.apiClient.reloadConfigs(svcReload.lockedConfigPath, true)) {
-              throw new Error('内核拒绝了服务配置');
+            if (options.preserveRunning) {
+              // 旧版特权服务无 /reload (HTTP 404)：改用 payload 正文热重载，不重启核心且不传用户可写路径
+              console.warn(
+                '[MihomoProcess] 当前特权服务不支持 /reload，改用 API payload 平滑热重载（建议后续更新服务以同步锁定目录副本）'
+              );
+              if (!await this.apiClient.reloadConfigPayload(newConfigYaml, true)) {
+                throw new Error('内核拒绝了新配置');
+              }
+              usedPayloadReload = true;
+              configAppliedToCore = true;
+            } else {
+              console.warn(
+                '[MihomoProcess] 当前特权服务版本不支持 /reload，安全降级为重启服务模式核心以应用新配置...'
+              );
+              return this.restartInternal({ ...options, settings: effectiveSettings });
             }
-          } catch (error) {
-            // 服务已写入锁定目录，失败时用上次确认的配置恢复该副本。
-            if (options.preserveRunning && previousYaml !== undefined) {
-              const restored = await tunServiceManager.reloadCoreViaService(previousYaml);
-              if (!restored.ok) throw new Error('热重载失败，服务配置副本恢复失败，请检查特权服务');
+          } else {
+            if (!svcReload.ok || !svcReload.lockedConfigPath) {
+              throw new Error(svcReload.error || '特权服务同步重载配置失败');
             }
-            throw error;
+            // 调用 RESTful API 热重载（严格传入服务锁定目录的 lockedConfigPath，绝不传用户可写路径）
+            console.log('[MihomoProcess] 正在执行 Service 模式无缝平滑热重载 (PUT /configs)...');
+            try {
+              if (!await this.apiClient.reloadConfigs(svcReload.lockedConfigPath, true)) {
+                throw new Error('内核拒绝了服务配置');
+              }
+            } catch (error) {
+              // 服务已写入锁定目录，失败时用上次确认的配置恢复该副本。
+              if (options.preserveRunning && previousYaml !== undefined) {
+                const restored = await tunServiceManager.reloadCoreViaService(previousYaml);
+                if (!restored.ok) throw new Error('热重载失败，服务配置副本恢复失败，请检查特权服务');
+              }
+              throw error;
+            }
+            configAppliedToCore = true;
           }
-          configAppliedToCore = true;
         } else {
           // 只有内核确认配置与出站切换后才替换比对基线，否则重试相同内容会被误判为“无需重载”。
           pendingPath = path.join(this.runtimeDir, 'config.pending.yaml');
@@ -1519,11 +1532,17 @@ export class MihomoProcessManager {
             if (configAppliedToCore && previousYaml !== undefined) {
               try {
                 if (this.runMode === 'service') {
-                  const restored = await tunServiceManager.reloadCoreViaService(previousYaml);
-                  if (!restored.ok || !restored.lockedConfigPath) {
-                    rollbackIssues.push('服务配置副本恢复失败');
-                  } else if (!await this.apiClient.reloadConfigs(restored.lockedConfigPath, true)) {
-                    rollbackIssues.push('内核拒绝恢复旧配置');
+                  if (usedPayloadReload) {
+                    if (!await this.apiClient.reloadConfigPayload(previousYaml, true)) {
+                      rollbackIssues.push('内核拒绝恢复旧配置');
+                    }
+                  } else {
+                    const restored = await tunServiceManager.reloadCoreViaService(previousYaml);
+                    if (!restored.ok || !restored.lockedConfigPath) {
+                      rollbackIssues.push('服务配置副本恢复失败');
+                    } else if (!await this.apiClient.reloadConfigs(restored.lockedConfigPath, true)) {
+                      rollbackIssues.push('内核拒绝恢复旧配置');
+                    }
                   }
                 } else if (fs.existsSync(this.configPath)) {
                   if (!await this.apiClient.reloadConfigs(this.configPath, true)) {

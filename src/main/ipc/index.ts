@@ -1117,11 +1117,18 @@ export function registerIpcHandlers(
       const nodes = storageManager.getNodes();
       const state = storageManager.getState();
       const selectedNodeName = resolveSelectedNodeName(nodes, state, storageManager.getSettings().proxyChains);
-      await mihomoManager.restart({
+      const restartRes = await mihomoManager.restart({
         nodes,
         settings: storageManager.getSettings(),
         selectedNodeName,
       });
+      if (!restartRes.success) {
+        return {
+          success: false,
+          error: `特权服务已安装，但切换到服务模式启动核心失败：${restartRes.error || '未知错误'}`,
+          usedBundledFallback: res.usedBundledFallback,
+        };
+      }
       if (res.usedBundledFallback && res.fallbackFromPath) {
         backupUnverifiedMihomoBinary(res.fallbackFromPath);
       }

@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import net from 'node:net';
+import { once } from 'node:events';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { SubscriptionsPage } from '../../src/renderer/pages/subscriptions/SubscriptionsPage';
@@ -349,6 +351,93 @@ test('F05 服务模式选路失败时恢复锁定目录旧配置与原出站', a
   assert.deepEqual(reloadArgs, ['locked-1', 'locked-2']);
   assert.equal(fs.readFileSync(file, 'utf8'), previousYaml);
   assert.deepEqual(groupState, { [PROXY_GROUP_SELECT]: 'A1000', GLOBAL: 'A1000' });
+});
+
+test('F05 旧服务 404 时粘贴 VLESS、刷新及回滚均不重启真实核心，原连接继续收发', { timeout: 45000 }, async t => {
+  isolateCoreNetwork();
+  const { dir, store } = setup(t);
+  const core = new MihomoProcessManager();
+  const echo = net.createServer(socket => socket.pipe(socket));
+  const tunnel = new net.Socket();
+  try {
+    core.initialize(dir, path.resolve('resources'));
+    Object.assign(core, { tunPrereqCheckHook: async () => ({ serviceReady: false, isAdmin: false, driverOk: true }) });
+    const mixedPort = await allocateFreePort();
+    const apiPort = await allocateFreePort([mixedPort]);
+    store.saveSettings({ mixedPort, apiPort, allowLan: false, systemProxy: false, tunMode: false,
+      mode: 'rule', dns: { enable: false }, customRules: ['IP-CIDR,127.0.0.0/8,DIRECT,no-resolve'] });
+    store.saveState({ outboundMode: 'node', activeNodeId: 'A1000', selectedNodeName: 'A1000' });
+    const started = await core.start({ nodes: store.getNodes(), settings: store.getSettings(), selectedNodeName: 'A1000' });
+    assert.ok(started.success, started.error);
+    const api = core.getApiClient();
+    const readBoth = () => Promise.all([PROXY_GROUP_SELECT, 'GLOBAL'].map(async g => (await api.getProxyGroup(g)).now));
+    echo.listen(0, '127.0.0.1');
+    await once(echo, 'listening');
+    const target = (echo.address() as net.AddressInfo).port;
+    tunnel.connect(core.getStatus().mixedPort!, '127.0.0.1');
+    await once(tunnel, 'connect');
+    const exchange = async (text: string) => {
+      const next = once(tunnel, 'data', { signal: AbortSignal.timeout(3000) });
+      tunnel.write(text);
+      return (await next)[0].toString();
+    };
+    assert.match(await exchange(`CONNECT 127.0.0.1:${target} HTTP/1.1\r\nHost: 127.0.0.1:${target}\r\n\r\n`), /HTTP\/1\.1 200/);
+    assert.equal(await exchange('before'), 'before');
+
+    // 只模拟托管服务的响应，预检、配置下发、两组读回与连接均使用隔离的真实子进程。
+    let status = 404;
+    let restarts = 0;
+    let pathLoads = 0;
+    t.mock.method(tunServiceManager, 'reloadCoreViaService', async () => ({
+      ok: false, unsupported: status === 404, statusCode: status, error: 'service HTTP ' + status,
+    }));
+    t.mock.method(api, 'reloadConfigs', async () => { pathLoads++; return false; });
+    Object.assign(core, {
+      runMode: 'service',
+      restartInternal: async () => { restarts++; return { success: false }; },
+      tunPrereqCheckHook: async () => ({ serviceReady: true, isAdmin: false, driverOk: true }),
+    });
+    const manager = new SubscriptionManager(store, core);
+    const rawContent = 'vless://11111111-2222-4333-8444-555555555555@192.0.2.2:443?security=tls&type=ws&path=%2Fws&sni=example.org#WS-TLS';
+    const added = await manager.addSubscription({ type: 'local', name: '本地粘贴', rawContent });
+    assert.equal(added.status, 'ok', added.errorMessage);
+    assert.equal(added.nodeCount, 1);
+    assert.ok((await api.getProxyGroup(PROXY_GROUP_SELECT)).all?.includes('WS-TLS'));
+    assert.deepEqual(await readBoth(), ['A1000', 'A1000']);
+    assert.equal(await exchange('added'), 'added');
+
+    const next = rawContent.replace('#WS-TLS', '#Next').replace('192.0.2.2', '192.0.2.3');
+    store.saveSubscriptions(store.getSubscriptions().map(s => s.id === added.id ? { ...s, rawContent: next } : s));
+    const previous = core.getRuntimeConfig();
+    status = 403;
+    assert.equal((await manager.updateSubscription(added.id)).success, false);
+    assert.equal(core.getRuntimeConfig(), previous);
+    assert.ok(!(await api.getProxyGroup(PROXY_GROUP_SELECT)).all?.includes('Next'));
+    status = 404;
+    const select = api.selectProxy.bind(api);
+    let reject = true;
+    t.mock.method(api, 'selectProxy', async (group: string, name: string) => {
+      if (group === 'GLOBAL' && reject) { reject = false; return false; }
+      return select(group, name);
+    });
+    assert.equal((await manager.retryApply()).success, false);
+    assert.equal(reject, false);
+    assert.equal(core.getRuntimeConfig(), previous);
+    assert.ok((await api.getProxyGroup(PROXY_GROUP_SELECT)).all?.includes('WS-TLS'));
+    assert.deepEqual(await readBoth(), ['A1000', 'A1000']);
+    assert.equal(await exchange('rollback'), 'rollback');
+    assert.equal((await manager.retryApply()).success, true);
+    assert.ok((await api.getProxyGroup(PROXY_GROUP_SELECT)).all?.includes('Next'));
+    assert.deepEqual(await readBoth(), ['A1000', 'A1000']);
+    assert.equal(await exchange('applied'), 'applied');
+    assert.equal(pathLoads, 0);
+    assert.equal(restarts, 0);
+  } finally {
+    tunnel.destroy();
+    echo.close();
+    Object.assign(core, { runMode: 'sidecar' });
+    await core.stop();
+  }
 });
 
 test('F02+F05 真实内核下限定 A 的节点不可转换时拒绝提交，不落到 B 或 DIRECT，停用后暂停', async t => {
