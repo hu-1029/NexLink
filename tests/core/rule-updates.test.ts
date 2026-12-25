@@ -8,7 +8,14 @@ import { validateMihomoConfig } from '../../src/main/core/config-validator';
 import { MihomoProcessManager, mihomoManager } from '../../src/main/core/mihomo-process';
 import { CoreUpdaterService } from '../../src/main/services/core-updater';
 import { createIpCountryLookup } from '../../src/main/subscription/ip-geo';
-import { geoIpDatabase as original, geoSiteDatabase as onlineSite, siteEntry as entry } from '../fixtures/geo-rules';
+import {
+  geoIpDatabase as original,
+  geoSiteDatabase as onlineSite,
+  requiredSiteEntries as bundledSite,
+  siteEntry as entry,
+} from '../fixtures/geo-rules';
+import { buildMihomoConfig } from '../../src/main/core/config-builder';
+import { DEFAULT_SETTINGS } from '../../src/main/storage/store';
 
 const metadata = new Reader(original).metadata;
 const epochOffset = original.lastIndexOf('build_epoch') + 13;
@@ -36,7 +43,7 @@ function fixture(t: TestContext) {
   const site = path.join(runtime, 'geosite.dat');
   const bundledIp = path.join(bundled, 'geoip.metadb');
   fs.writeFileSync(bundledIp, original);
-  fs.writeFileSync(path.join(bundled, 'geosite.dat'), entry);
+  fs.writeFileSync(path.join(bundled, 'geosite.dat'), bundledSite);
   t.mock.method(mihomoManager, 'getRuntimeDir', () => runtime);
   t.mock.method(mihomoManager, 'getStatus', () => ({ running: false }));
   const restart = () => new MihomoProcessManager().initialize(runtime, resources);
@@ -79,7 +86,7 @@ test('F08 直接下载后连续启动两次仍使用新库，并能在没有内�
   restart();
   assert.equal(lookup(), 'US');
   assert.ok(fs.readFileSync(ip).equals(original));
-  assert.deepEqual(fs.readFileSync(site), entry);
+  assert.deepEqual(fs.readFileSync(site), bundledSite);
 });
 
 test('F08 确认内置构建版本更高才升级，保留旧库，摘要异常的备份不能用于恢复', t => {
@@ -128,7 +135,7 @@ test('F08 热更新保留来源和可回退版本，原子替换后即使修改�
     assert.ok(fs.readFileSync(site).equals(onlineSite));
   }
   assert.ok(fs.readFileSync(ip + '.nexlink.bak').equals(original));
-  assert.deepEqual(fs.readFileSync(site + '.nexlink.bak'), entry);
+  assert.deepEqual(fs.readFileSync(site + '.nexlink.bak'), bundledSite);
 });
 
 test('F08 热更新中断时还原被截断的本地库，拒绝并发更新', async t => {
@@ -147,7 +154,7 @@ test('F08 热更新中断时还原被截断的本地库，拒绝并发更新', a
   assert.equal(result.success, false);
   assert.match(result.message, /已恢复/);
   assert.ok(fs.readFileSync(ip).equals(original));
-  assert.deepEqual(fs.readFileSync(site), entry);
+  assert.deepEqual(fs.readFileSync(site), bundledSite);
 });
 
 test('F08 降级下载和截断的 GeoSite 不会替换任一运行库', async t => {
@@ -159,7 +166,7 @@ test('F08 降级下载和截断的 GeoSite 不会替换任一运行库', async t
     });
     assert.equal(result.success, false);
     assert.ok(fs.readFileSync(ip).equals(original));
-    assert.deepEqual(fs.readFileSync(site), entry);
+    assert.deepEqual(fs.readFileSync(site), bundledSite);
   }
 });
 
@@ -180,7 +187,7 @@ test('F08 第二个库写入失败时回滚第一个库，下一次可以重新�
   assert.match(failed.message, /模拟运行库被占用/);
   restart();
   assert.ok(fs.readFileSync(ip).equals(original));
-  assert.deepEqual(fs.readFileSync(site), entry);
+  assert.deepEqual(fs.readFileSync(site), bundledSite);
   assert.equal(lookup(), 'US');
   assert.equal(fs.readdirSync(runtime).some(name => name.includes('.tmp.')), false);
   assert.ok((await update()).success);
@@ -195,12 +202,12 @@ test('F08 运行库缺失或损坏时恢复内置版，其他规则文件只补�
   restart();
   assert.equal(fs.readFileSync(target, 'utf8'), 'initial');
   fs.writeFileSync(target, 'customized');
-  fs.writeFileSync(site, Buffer.alloc(entry.length, 0xff));
+  fs.writeFileSync(site, Buffer.alloc(bundledSite.length, 0xff));
   fs.unlinkSync(ip);
   restart();
   assert.equal(fs.readFileSync(target, 'utf8'), 'customized');
   assert.ok(fs.readFileSync(ip).equals(original));
-  assert.deepEqual(fs.readFileSync(site), entry);
+  assert.deepEqual(fs.readFileSync(site), bundledSite);
 });
 
 test('F08 已校验且未变更的规则库在下一次启动时不重复读取', t => {
@@ -238,5 +245,38 @@ test('F08 隔离目录使用随附规则和真实 Mihomo 连续两次预检更�
     assert.equal(lookup(), 'CA');
     assert.ok(fs.readFileSync(ip).equals(next));
     assert.ok(fs.readFileSync(site).equals(dat));
+  }
+});
+
+test('F08 默认必需 GeoSite 分组名被等长篡改后，同步会恢复内置库并通过预检', async t => {
+  const exe = path.resolve('resources/mihomo/mihomo.exe');
+  const rules = path.resolve('resources/rules');
+  if (process.platform !== 'win32' || !fs.existsSync(exe) ||
+      !['geoip.metadb', 'geosite.dat'].every(name => fs.existsSync(path.join(rules, name)))) {
+    return t.skip('需要 Windows 内核及完整的本地规则库');
+  }
+  const { runtime, bundled, site, restart } = fixture(t);
+  fs.cpSync(rules, bundled, { recursive: true });
+  restart();
+  const config = path.join(runtime, 'default.yaml');
+  const cfg = buildMihomoConfig({ nodes: [], settings: DEFAULT_SETTINGS, apiSecret: 'test' });
+  fs.writeFileSync(
+    config,
+    cfg + '\ngeox-url:\n' + ['geoip', 'geosite', 'mmdb', 'asn'].map(k => `  ${k}: http://127.0.0.1:1/${k}`).join('\n') + '\n'
+  );
+  assert.equal((await validateMihomoConfig(exe, config, runtime)).valid, true);
+
+  const bytes = fs.readFileSync(site);
+  const offset = bytes.indexOf(Buffer.from('CATEGORY-ADS-ALL'));
+  assert.ok(offset >= 0);
+  bytes[offset] ^= 1;
+  fs.writeFileSync(site, bytes);
+
+  for (let i = 0; i < 2; i++) {
+    restart();
+    assert.equal(fs.readFileSync(site).equals(bytes), false);
+    assert.equal(JSON.parse(fs.readFileSync(site + '.nexlink.json', 'utf8')).source, 'bundled');
+    const check = await validateMihomoConfig(exe, config, runtime);
+    assert.ok(check.valid, check.error);
   }
 });

@@ -98,8 +98,12 @@ export const nexlinkAPI = {
       };
     },
     getProxies: (): Promise<any> => ipcRenderer.invoke(IPC_CHANNELS.CORE_GET_PROXIES),
-    selectNode: (groupName: string, nodeName: string): Promise<boolean> =>
-      ipcRenderer.invoke(IPC_CHANNELS.CORE_SELECT_NODE, groupName, nodeName),
+    selectNode: (
+      groupName: string,
+      nodeName: string,
+      options?: { rollbackTo?: string }
+    ): Promise<boolean> =>
+      ipcRenderer.invoke(IPC_CHANNELS.CORE_SELECT_NODE, groupName, nodeName, options),
     testDelay: (nodeName: string, url?: string, timeout?: number): Promise<number> =>
       ipcRenderer.invoke(IPC_CHANNELS.CORE_TEST_DELAY, nodeName, url, timeout),
     testNodeDelay: (

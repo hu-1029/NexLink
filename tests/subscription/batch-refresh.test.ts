@@ -157,3 +157,61 @@ test('F09 实际 IPC 处理器合并进度，最终快照取消迟到的推送�
   assert.equal(events[1].value.nodes.length, 12);
   assert.ok(events[1].value.subscriptions.every((s: ProfileItem) => s.status === 'ok'));
 });
+
+test('F09 订阅库提交后、异步写节点前中断，重启按共同提交版本重聚合并保留手动节点', async t => {
+  const root = directory(t);
+  const dir = path.join(root, 'store');
+  const snap = path.join(root, 'snap');
+  let held = '';
+  const protection = {
+    isAsyncEncryptionAvailable: async () => true,
+    encryptStringAsync: async (v: string) => {
+      held = v;
+      return Buffer.from('synthetic');
+    },
+    decryptStringAsync: async () => ({ result: held, shouldReEncrypt: false }),
+  };
+  const open = async (targetDir: string) => {
+    const s = new StorageManager();
+    await s.initializeProtected(targetDir, protection);
+    return s;
+  };
+  const store = await open(dir);
+  const manual: ProxyNode = { id: 'manual-1', name: 'Manual', server: '192.0.2.9', port: 9000, type: 'http' };
+  const items: ProfileItem[] = Array.from({ length: 12 }, (_, i) => ({
+    id: 's' + i, name: 's' + i, type: 'local', enabled: true, status: 'ok', nodeCount: 1,
+    nodes: [{ id: `s${i}-1000`, name: 's' + i, server: '192.0.2.1', port: 1000, type: 'http', subscriptionId: 's' + i }],
+    updatedAt: '',
+  }));
+  store.saveSubscriptions(items);
+  store.saveNodes([...items.flatMap(s => s.nodes!), manual]);
+
+  const core = {
+    getStatus: () => ({ running: true }),
+    hotReloadOrRestart: async () => ({ success: true }),
+  } as unknown as MihomoProcessManager;
+  const manager = new SubscriptionManager(store, core, async sub => {
+    const id = typeof sub === 'string' ? sub : sub.id;
+    return {
+      success: true,
+      nodes: [{ id: `${id}-2000`, name: id, server: '192.0.2.1', port: 2000, type: 'http', subscriptionId: id }],
+    };
+  });
+  const writeNodes = store.saveNodesAsync.bind(store);
+  store.saveNodesAsync = (...args) => {
+    fs.cpSync(dir, snap, { recursive: true });
+    return writeNodes(...args);
+  };
+
+  assert.equal((await manager.updateAllSubscriptions()).success, true);
+
+  for (const targetDir of [dir, snap]) {
+    const reopened = await open(targetDir);
+    const subs = reopened.getSubscriptions();
+    const nodes = reopened.getNodes();
+    assert.equal(subs.filter(x => x.nodes?.[0].port === 2000).length, 12, targetDir);
+    assert.equal(nodes.filter(n => n.subscriptionId && n.port === 2000).length, 12, targetDir);
+    assert.equal(nodes.filter(n => n.subscriptionId && n.port === 1000).length, 0, targetDir);
+    assert.equal(nodes.some(n => n.id === manual.id && !n.subscriptionId), true, targetDir);
+  }
+});

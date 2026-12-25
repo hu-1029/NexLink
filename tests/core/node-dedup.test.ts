@@ -32,7 +32,7 @@ test('F10 已有编号有空缺时从最小可用编号开始，显式后缀按�
   assert.deepEqual(deduplicateNodes(incoming, existing), result);
 });
 
-test('F10 相同指纹不占用名称或编号，跨订阅同地址保留，原名不变时保留 ID', () => {
+test('F10 相同指纹不占用名称或编号，跨订阅同地址保留，重名编号不改变稳定 ID', () => {
   const existing = [node('旧节点', 80)];
   const input = [
     node('新', 80), node('新', 81), node('新', 81), node('新', 81, 'B'), node('新', 82),
@@ -41,10 +41,29 @@ test('F10 相同指纹不占用名称或编号，跨订阅同地址保留，原�
   assert.deepEqual(result.map(n => [n.name, n.port, n.subscriptionId]), [
     ['新', 81, 'A'], ['新 (2)', 81, 'B'], ['新 (3)', 82, 'A'],
   ]);
-  assert.equal(result[0].id, input[1].id);
-  for (const n of result.slice(1)) {
-    assert.equal(n.id, generateDeterministicNodeId(n.type, n.server, n.port, getNodeFingerprint(n), n.name, n.subscriptionId));
-  }
+  assert.deepEqual(result.map(n => n.id), [input[1].id, input[3].id, input[4].id]);
+
+  // 同一订阅下若原始 ID 冲突但指纹不同，按原始名称和指纹分配唯一 ID，仍不受显示编号影响
+  const collidingA: ProxyNode = {
+    ...node('同名', 443, 'A'),
+    id: 'same-id',
+    type: 'vless',
+    protocolConfig: { uuid: 'u1', network: 'ws', ws: { path: '/a' } },
+  };
+  const collidingB: ProxyNode = {
+    ...collidingA,
+    protocolConfig: { uuid: 'u1', network: 'ws', ws: { path: '/b' } },
+  };
+  const withOtherSub = deduplicateNodes([node('同名', 80, 'X'), collidingA, collidingB]);
+  const withoutOtherSub = deduplicateNodes([collidingA, collidingB]);
+  assert.notEqual(withOtherSub[1].id, withOtherSub[2].id);
+  assert.deepEqual(
+    withOtherSub.slice(1).map(n => n.id),
+    withoutOtherSub.map(n => n.id)
+  );
+  assert.equal(withOtherSub[2].id, generateDeterministicNodeId(
+    collidingB.type, collidingB.server, collidingB.port, getNodeFingerprint(collidingB), collidingB.name, collidingB.subscriptionId
+  ));
 });
 
 test('F10 保留策略组名从 2 开始，已有编号不挤占其他组的编号', () => {

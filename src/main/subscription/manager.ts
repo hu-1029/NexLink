@@ -9,6 +9,8 @@ import { randomUUID } from 'node:crypto';
 import type { IpImport, IpSourcePreview, ProfileItem, ProxyNode, SubscriptionProgress } from '../../shared/types';
 import { resolveSelectedNodeName } from '../../shared/constants';
 import { deduplicateNodes } from '../../services/node/dedup';
+import { getScopedAutoCandidates } from '../../services/node/auto-select';
+import { canConvertNodeToMihomo, getNodeConversionError } from '../core/config-builder';
 import { StorageManager, storageManager } from '../storage/store';
 import { fetchSubscription, readSubscriptionSource, type FetchSubscriptionResult } from './fetcher';
 import { IP_PREVIEW_EXPIRED, readIpListAsync, summarizeIpList, type ParsedIpList } from '../../services/importer/ip-port';
@@ -742,10 +744,25 @@ export class SubscriptionManager {
     const state = this.storage.getState();
     const settings = this.storage.getSettings();
     const oldActive = existingNodes.find(n => n.id === state.activeNodeId);
-    const nextState = this.storage.normalizeAutoSelection(state, oldActive, aggregated);
+    const scope = state.autoScopeSubId || 'all';
+    const isAuto = state.outboundMode === 'auto' || (!state.outboundMode && state.selectedNodeName === '⚡ 自动选择');
+    let nextState = this.storage.normalizeAutoSelection(state, oldActive, aggregated);
     let selectedNodeName: string | undefined;
     let selection: { activeNodeId: string; selectedNodeName: string } | undefined;
-    if (nextState.outboundMode === 'chain' || nextState.outboundMode === 'auto') {
+    let preflightError: string | undefined;
+    if (isAuto) {
+      const rawCandidates = getScopedAutoCandidates(aggregated, subs, scope);
+      const convertibleCandidates = rawCandidates.filter(canConvertNodeToMihomo);
+      const scopeBeingApplied = scope === 'all' ? applying.size > 0 : applying.has(scope);
+      if (scopeBeingApplied && rawCandidates.length > 0 && convertibleCandidates.length === 0) {
+        const reason = getNodeConversionError(rawCandidates[0]);
+        selectedNodeName = rawCandidates[0].name;
+        nextState = state;
+        preflightError = `新订阅中没有可生成代理出站的有效节点${reason ? `：${reason}` : ''}`;
+      } else {
+        selectedNodeName = resolveSelectedNodeName(aggregated, nextState, settings.proxyChains);
+      }
+    } else if (nextState.outboundMode === 'chain') {
       selectedNodeName = resolveSelectedNodeName(aggregated, nextState, settings.proxyChains);
     } else {
       const active = aggregated.find(n => n.id === state.activeNodeId)
@@ -758,8 +775,8 @@ export class SubscriptionManager {
     }
 
     const running = this.mihomo.getStatus().running;
-    let error: string | undefined;
-    if (running) {
+    let error: string | undefined = preflightError;
+    if (running && !error) {
       try {
         const result = await this.mihomo.hotReloadOrRestart({
           nodes: aggregated, settings, selectedNodeName, preserveRunning: applying.size > 0,
@@ -798,7 +815,7 @@ export class SubscriptionManager {
     }
     if (error) console.warn('[SubscriptionManager] 订阅列表变动后内核同步失败:', error);
 
-    const saved = this.storage.saveNodesAsync(aggregated);
+    const saved = this.storage.saveNodesAsync(aggregated, this.storage.getExpectedCommit());
     if (this.storage.getState() === state) {
       if (nextState !== state) this.storage.syncAutoSelection(oldActive);
       else if (selection) this.storage.saveState(selection);

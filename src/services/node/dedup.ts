@@ -95,11 +95,13 @@ export function createNodeNameAllocator(usedNames: Set<string>) {
  */
 export function deduplicateNodes(nodes: ProxyNode[], existingNodes: ProxyNode[] = []): ProxyNode[] {
   const seenFingerprints = new Set<string>();
+  const seenIds = new Set<string>();
   const seenNames = new Set<string>(RESERVED_PROXY_GROUP_NAMES);
 
-  // 预装入已有节点的指纹与名称
+  // 预装入已有节点的指纹、ID 与名称
   for (const n of existingNodes) {
     seenFingerprints.add(getNodeFingerprint(n));
+    if (n.id) seenIds.add(n.id);
     seenNames.add(n.name);
   }
 
@@ -115,10 +117,16 @@ export function deduplicateNodes(nodes: ProxyNode[], existingNodes: ProxyNode[] 
     seenFingerprints.add(fp);
 
     const finalName = allocateName(node.name);
-    const finalId =
-      finalName !== node.name
-        ? generateDeterministicNodeId(node.type, node.server, node.port, fp, finalName, node.subscriptionId)
-        : node.id;
+    // 显示编号会随其他订阅增删改名变化，节点 ID 必须与显示编号解耦，仅在缺失或真实 ID 冲突时按稳定指纹分配
+    let finalId = node.id;
+    if (!finalId || seenIds.has(finalId)) {
+      finalId = generateDeterministicNodeId(node.type, node.server, node.port, fp, node.name, node.subscriptionId);
+    }
+    let idSalt = 2;
+    while (seenIds.has(finalId)) {
+      finalId = generateDeterministicNodeId(node.type, node.server, node.port, `${fp}#${idSalt++}`, node.name, node.subscriptionId);
+    }
+    seenIds.add(finalId);
     result.push({
       ...node,
       id: finalId,

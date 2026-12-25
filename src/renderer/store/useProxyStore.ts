@@ -18,6 +18,11 @@ import { useProfileStore } from './useProfileStore';
 
 const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
+let nextManualRequestId = 0;
+let lastPublishedManualId = 0;
+let lastAbortedBeforeSelectId = 0;
+let unpublishedSelection: { name: string; rollbackTo: string; requestId: number } | null = null;
+
 export interface ProxyGroupTab {
   id: string;
   name: string;
@@ -162,9 +167,24 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
     if (!name) return;
 
     // 每次点击都有独立身份，连续点击同一目标也不能让先前的回包覆盖本次状态。
+    const requestId = ++nextManualRequestId;
+    const baseline = get().selectedOutboundName;
+    if (unpublishedSelection && unpublishedSelection.rollbackTo !== baseline) {
+      unpublishedSelection = null;
+    }
     const request = { name };
     const current = () => get().pendingSelection === request;
     set({ pendingSelection: request, autoRunId: get().autoRunId + 1, isAutoTesting: false });
+    let enteredSelectNode = false;
+    const revertUnpublished = async (rollbackTo: string): Promise<boolean> => {
+      try {
+        const { core } = window.nexlinkAPI ?? {};
+        if (!core || !rollbackTo) return false;
+        return (await core.selectNode(PROXY_GROUP_SELECT, rollbackTo, { rollbackTo })) === true;
+      } catch {
+        return false;
+      }
+    };
     try {
       const { core, storage } = window.nexlinkAPI ?? {};
       const status = core ? await core.getStatus() : { running: false };
@@ -174,18 +194,57 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
       if (isCoreTransitioningState(lifecycle)) throw new Error('代理核心正在启动或停止，请稍后再试。');
       if (resolveName() !== name) throw new Error('出站列表已变化，请重新选择。');
       const running = lifecycle === 'running';
+      const pendingRevert =
+        unpublishedSelection && unpublishedSelection.rollbackTo === baseline ? unpublishedSelection : null;
       if (running) {
-        const confirmed = await core.selectNode(PROXY_GROUP_SELECT, name);
-        if (!current()) return;
-        if (confirmed !== true) throw new Error('代理核心未确认切换，请检查目标是否可用。');
-        if (resolveName() !== name) throw new Error('出站列表已变化，请重新选择。');
+        enteredSelectNode = true;
+        const rollbackTo = pendingRevert?.rollbackTo;
+        let confirmed: boolean;
+        try {
+          confirmed = rollbackTo
+            ? await core.selectNode(PROXY_GROUP_SELECT, name, { rollbackTo })
+            : await core.selectNode(PROXY_GROUP_SELECT, name);
+        } catch (err) {
+          if (current() && pendingRevert && unpublishedSelection === pendingRevert) {
+            const msg = err instanceof Error ? err.message : '';
+            if (!msg.includes('无法确认原出站已恢复')) unpublishedSelection = null;
+          }
+          throw err;
+        }
+        if (!current()) {
+          // 前一次切换在更新的点击等待状态查询期间已于内核生效：记录未发布状态供后者回退，或在其已提前中止时恢复基线
+          if (confirmed === true && lastPublishedManualId < requestId) {
+            const targetBaseline = pendingRevert?.rollbackTo || baseline;
+            if (!get().pendingSelection && lastAbortedBeforeSelectId > requestId && targetBaseline) {
+              const restored = await revertUnpublished(targetBaseline);
+              if (unpublishedSelection?.requestId === requestId && restored) unpublishedSelection = null;
+            } else if (targetBaseline) {
+              unpublishedSelection = { name, rollbackTo: targetBaseline, requestId };
+            }
+          }
+          return;
+        }
+        if (confirmed !== true) {
+          if (pendingRevert && unpublishedSelection === pendingRevert) unpublishedSelection = null;
+          throw new Error('代理核心未确认切换，请检查目标是否可用。');
+        }
+        if (resolveName() !== name) {
+          if (pendingRevert && unpublishedSelection === pendingRevert) unpublishedSelection = null;
+          throw new Error('出站列表已变化，请重新选择。');
+        }
+      } else if (pendingRevert && unpublishedSelection === pendingRevert) {
+        unpublishedSelection = null;
       }
 
       const activeNodeId = mode === 'node' ? id : '';
       const activeChainId = mode === 'chain' ? id : '';
-      const commit = () => set({
-        activeNodeId, activeChainId, activeOutboundMode: mode, selectedOutboundName: name,
-      });
+      const commit = () => {
+        lastPublishedManualId = Math.max(lastPublishedManualId, requestId);
+        unpublishedSelection = null;
+        set({
+          activeNodeId, activeChainId, activeOutboundMode: mode, selectedOutboundName: name,
+        });
+      };
       if (running) commit();
       try {
         const saved = await storage?.saveState({
@@ -202,9 +261,23 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
       }
       if (current() && !running) commit();
     } catch (error) {
+      let message = error instanceof Error ? error.message : '请检查代理核心后重试。';
+      if (!enteredSelectNode && current()) {
+        lastAbortedBeforeSelectId = Math.max(lastAbortedBeforeSelectId, requestId);
+        const pendingRevert =
+          unpublishedSelection && unpublishedSelection.rollbackTo === baseline ? unpublishedSelection : null;
+        if (pendingRevert) {
+          const restored = await revertUnpublished(pendingRevert.rollbackTo);
+          if (restored) {
+            if (unpublishedSelection === pendingRevert) unpublishedSelection = null;
+          } else {
+            message += '（未能确认内核已恢复原出站，请检查代理核心）';
+          }
+        }
+      }
       if (current()) showToast({
         type: 'error', title: '出站切换失败',
-        message: error instanceof Error ? error.message : '请检查代理核心后重试。',
+        message,
       });
     } finally {
       if (current()) set({ pendingSelection: null });
@@ -212,6 +285,7 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
   },
 
   hydrateActiveNode: (id, selectedNodeName, outboundMode, autoScopeSubId, activeChainId) => {
+    unpublishedSelection = null;
     const state = get();
     const resolvedScope = autoScopeSubId || state.autoScopeSubId || 'all';
     if (outboundMode === 'auto' || (!outboundMode && selectedNodeName === '⚡ 自动选择')) {
@@ -395,6 +469,7 @@ export const useProxyStore = create<ProxyStore>((set, get) => ({
           return;
         }
       }
+      unpublishedSelection = null;
       set({
         activeOutboundMode: 'auto',
         autoScopeSubId: scope,

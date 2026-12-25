@@ -610,7 +610,13 @@ export function registerIpcHandlers(
 
   ipcMain.handle(
     IPC_CHANNELS.CORE_SELECT_NODE,
-    (_, groupName: string, nodeName: string) => mihomoManager.selectOutbound(groupName, nodeName)
+    (_, groupName: string, nodeName: string, options?: unknown) => {
+      const rollbackTo =
+        isPlainObject(options) && typeof options.rollbackTo === 'string' && options.rollbackTo.trim()
+          ? options.rollbackTo
+          : undefined;
+      return mihomoManager.selectOutbound(groupName, nodeName, rollbackTo ? { rollbackTo } : undefined);
+    }
   );
 
   ipcMain.handle(

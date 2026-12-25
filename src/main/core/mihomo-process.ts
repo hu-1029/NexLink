@@ -11,7 +11,7 @@ import path from 'path';
 import util from 'util';
 
 const execFileAsync = util.promisify(execFile);
-import { DEFAULT_CORE_DISPLAY_VERSION, PROXY_GROUP_SELECT } from '../../shared/constants';
+import { DEFAULT_CORE_DISPLAY_VERSION, PROXY_GROUP_AUTO, PROXY_GROUP_SELECT } from '../../shared/constants';
 import type { AppSettings, CoreLifecycleState, CoreStatus, LogItem, ProxyNode, TrafficStats, TunServiceStatus } from '../../shared/types';
 import { resolveCoreLifecycleState } from '../../shared/core-status';
 import { isCurrentProcessAdmin } from '../network/tun-checker';
@@ -21,7 +21,7 @@ import { systemProxyManager } from '../network/system-proxy';
 import { storageManager } from '../storage/store';
 import { MihomoApiClient } from './api-client';
 import { syncRules } from './rule-files';
-import { buildMihomoConfig, type DerivedPortsConfig } from './config-builder';
+import { buildMihomoConfig, buildMihomoConfigResult, type DerivedPortsConfig } from './config-builder';
 import { validateMihomoConfig } from './config-validator';
 import { MihomoLogBuffer, redactLog } from './log-buffer';
 import {
@@ -1364,30 +1364,49 @@ export class MihomoProcessManager {
         mixedPort: this.currentStatus.mixedPort || effectiveSettings.mixedPort || 7890,
         apiPort: this.currentStatus.apiPort || effectiveSettings.apiPort || 9097,
       };
-      const newConfigYaml = buildMihomoConfig({
+      const built = buildMihomoConfigResult({
         nodes: options.nodes,
         settings: lockedSettings,
         apiSecret: this.apiSecret,
         selectedNodeName: options.selectedNodeName,
         derivedPorts: this.activeDerivedPorts,
       });
+      const newConfigYaml = built.yaml;
 
-      // 对比配置是否有实质改动
-      if (fs.existsSync(this.configPath)) {
-        const currentYaml = fs.readFileSync(this.configPath, 'utf8');
-        if (currentYaml === newConfigYaml) {
-          if (lockedSettings.mode) {
-            this.currentStatus.mode = lockedSettings.mode;
-          }
-          if (tunDowngradeWarning) {
-            this.pushLog('warn', tunDowngradeWarning);
-          }
-          console.log('[MihomoProcess] 配置内容未变动，无需重载');
+      // 显式指定的目标出站必须确实出现在生成的可选列表中，避免无效节点被跳过后静默落到其他订阅或直连
+      if (options.selectedNodeName) {
+        const allowedTargets = new Set([...built.allSelectableProxies, PROXY_GROUP_AUTO, 'DIRECT']);
+        const skipped = built.skippedNodes.find(
+          (entry) => entry.node.name === options.selectedNodeName || entry.node.name.trim() === options.selectedNodeName!.trim()
+        );
+        if (
+          !allowedTargets.has(options.selectedNodeName) ||
+          (skipped && !built.allSelectableProxies.includes(options.selectedNodeName))
+        ) {
+          const reason = skipped ? `：${redactLog(skipped.reason)}` : '';
           return {
-            success: true,
-            ...(tunDowngradeWarning ? { warning: tunDowngradeWarning, tunDowngraded: true } : {}),
+            success: false,
+            error: redactLog(`目标出站「${options.selectedNodeName}」不可用${reason}`),
           };
         }
+      }
+
+      // 对比配置是否有实质改动
+      const previousYaml = fs.existsSync(this.configPath)
+        ? fs.readFileSync(this.configPath, 'utf8')
+        : undefined;
+      if (previousYaml === newConfigYaml) {
+        if (lockedSettings.mode) {
+          this.currentStatus.mode = lockedSettings.mode;
+        }
+        if (tunDowngradeWarning) {
+          this.pushLog('warn', tunDowngradeWarning);
+        }
+        console.log('[MihomoProcess] 配置内容未变动，无需重载');
+        return {
+          success: true,
+          ...(tunDowngradeWarning ? { warning: tunDowngradeWarning, tunDowngraded: true } : {}),
+        };
       }
 
       // 预检校验新配置有效性
@@ -1417,44 +1436,134 @@ export class MihomoProcessManager {
         return { success: false, error: checkRes.error };
       }
 
-      if (this.runMode === 'service') {
-        const svcReload = await tunServiceManager.reloadCoreViaService(newConfigYaml);
-        if (svcReload.unsupported) {
-          if (options.preserveRunning) return { success: false, error: '当前特权服务不支持热重载，请更新服务' };
-          console.warn(
-            '[MihomoProcess] 当前特权服务版本不支持 /reload，安全降级为重启服务模式核心以应用新配置...'
-          );
-          return this.restartInternal({ ...options, settings: effectiveSettings });
-        }
-        if (!svcReload.ok || !svcReload.lockedConfigPath) {
-          throw new Error(svcReload.error || '特权服务同步重载配置失败');
-        }
-        // 调用 RESTful API 热重载（严格传入服务锁定目录的 lockedConfigPath，绝不传用户可写路径）
-        console.log('[MihomoProcess] 正在执行 Service 模式无缝平滑热重载 (PUT /configs)...');
-        try {
-          if (!await this.apiClient.reloadConfigs(svcReload.lockedConfigPath, true)) {
-            throw new Error('内核拒绝了服务配置');
+      // 记录重载前两个策略组的出站，供选路失败时回滚恢复（兼容未提供 getProxyGroup 的轻量模拟对象）
+      const previousSelections: Array<{ group: string; name: string }> = [];
+      let previousSelectionsKnown = false;
+      if (options.selectedNodeName && typeof this.apiClient.getProxyGroup === 'function') {
+        previousSelectionsKnown = true;
+        for (const group of [PROXY_GROUP_SELECT, 'GLOBAL']) {
+          try {
+            const info = await this.apiClient.getProxyGroup(group);
+            if (info?.now) previousSelections.push({ group, name: info.now });
+            else previousSelectionsKnown = false;
+          } catch {
+            previousSelectionsKnown = false;
           }
-        } catch (error) {
-          // 服务已写入锁定目录，失败时用上次确认的配置恢复该副本。
-          if (options.preserveRunning && fs.existsSync(this.configPath)) {
-            const restored = await tunServiceManager.reloadCoreViaService(fs.readFileSync(this.configPath, 'utf8'));
-            if (!restored.ok) throw new Error('热重载失败，服务配置副本恢复失败，请检查特权服务');
-          }
-          throw error;
         }
-        // 同步更新本地配置缓存副本用于后续变更比对
-        fs.writeFileSync(this.configPath, newConfigYaml, 'utf8');
-      } else {
-        // 只有内核确认后才替换比对基线，否则重试相同内容会被误判为“无需重载”。
-        const pendingPath = path.join(this.runtimeDir, 'config.pending.yaml');
-        try {
+      }
+
+      const previousLogLevel = this.activeLogLevel;
+      let pendingPath: string | undefined;
+      let configAppliedToCore = false;
+      try {
+        if (this.runMode === 'service') {
+          const svcReload = await tunServiceManager.reloadCoreViaService(newConfigYaml);
+          if (svcReload.unsupported) {
+            if (options.preserveRunning) return { success: false, error: '当前特权服务不支持热重载，请更新服务' };
+            console.warn(
+              '[MihomoProcess] 当前特权服务版本不支持 /reload，安全降级为重启服务模式核心以应用新配置...'
+            );
+            return this.restartInternal({ ...options, settings: effectiveSettings });
+          }
+          if (!svcReload.ok || !svcReload.lockedConfigPath) {
+            throw new Error(svcReload.error || '特权服务同步重载配置失败');
+          }
+          // 调用 RESTful API 热重载（严格传入服务锁定目录的 lockedConfigPath，绝不传用户可写路径）
+          console.log('[MihomoProcess] 正在执行 Service 模式无缝平滑热重载 (PUT /configs)...');
+          try {
+            if (!await this.apiClient.reloadConfigs(svcReload.lockedConfigPath, true)) {
+              throw new Error('内核拒绝了服务配置');
+            }
+          } catch (error) {
+            // 服务已写入锁定目录，失败时用上次确认的配置恢复该副本。
+            if (options.preserveRunning && previousYaml !== undefined) {
+              const restored = await tunServiceManager.reloadCoreViaService(previousYaml);
+              if (!restored.ok) throw new Error('热重载失败，服务配置副本恢复失败，请检查特权服务');
+            }
+            throw error;
+          }
+          configAppliedToCore = true;
+        } else {
+          // 只有内核确认配置与出站切换后才替换比对基线，否则重试相同内容会被误判为“无需重载”。
+          pendingPath = path.join(this.runtimeDir, 'config.pending.yaml');
           fs.writeFileSync(pendingPath, newConfigYaml, 'utf8');
           if (!await this.apiClient.reloadConfigs(pendingPath, true)) throw new Error('内核拒绝了新配置');
-          fs.renameSync(pendingPath, this.configPath);
-        } finally {
-          fs.rmSync(pendingPath, { force: true });
+          configAppliedToCore = true;
         }
+
+        // 两个策略组均确认切换成功后才提交配置基线与运行状态；任意一组拒绝或异常都回滚到旧配置
+        if (options.selectedNodeName) {
+          let selectError: string | undefined;
+          for (const group of [PROXY_GROUP_SELECT, 'GLOBAL']) {
+            try {
+              const ok = await this.apiClient.selectProxy(group, options.selectedNodeName);
+              if (!ok) {
+                selectError = `代理核心拒绝将「${group}」切换至「${options.selectedNodeName}」`;
+                break;
+              }
+            } catch (err) {
+              const detail = err instanceof Error && err.message ? err.message : '内核无响应';
+              selectError = `切换「${group}」至「${options.selectedNodeName}」失败：${detail}`;
+              break;
+            }
+          }
+
+          if (selectError) {
+            const rollbackIssues: string[] = [];
+            if (configAppliedToCore && previousYaml !== undefined) {
+              try {
+                if (this.runMode === 'service') {
+                  const restored = await tunServiceManager.reloadCoreViaService(previousYaml);
+                  if (!restored.ok || !restored.lockedConfigPath) {
+                    rollbackIssues.push('服务配置副本恢复失败');
+                  } else if (!await this.apiClient.reloadConfigs(restored.lockedConfigPath, true)) {
+                    rollbackIssues.push('内核拒绝恢复旧配置');
+                  }
+                } else if (fs.existsSync(this.configPath)) {
+                  if (!await this.apiClient.reloadConfigs(this.configPath, true)) {
+                    rollbackIssues.push('内核拒绝恢复旧配置');
+                  }
+                } else {
+                  rollbackIssues.push('找不到旧配置基线');
+                }
+              } catch {
+                rollbackIssues.push('旧配置回滚异常');
+              }
+            }
+            if (previousSelections.length > 0) {
+              for (const prev of previousSelections) {
+                try {
+                  if (!await this.apiClient.selectProxy(prev.group, prev.name)) {
+                    rollbackIssues.push(`无法恢复「${prev.group}」原出站`);
+                  }
+                } catch {
+                  rollbackIssues.push(`无法恢复「${prev.group}」原出站`);
+                }
+              }
+            } else if (!previousSelectionsKnown && typeof this.apiClient.getProxyGroup === 'function') {
+              rollbackIssues.push('未能读取原出站进行恢复');
+            }
+            if (this.currentStatus.running && !this.isStopping) {
+              if (typeof this.apiClient.startTrafficStream === 'function') this.attachTrafficStream();
+              if (typeof this.apiClient.startLogStream === 'function') this.attachLogStream(previousLogLevel);
+            }
+            const suffix = rollbackIssues.length > 0
+              ? `（${[...new Set(rollbackIssues)].join('，')}，请检查代理核心）`
+              : '';
+            return {
+              success: false,
+              error: redactLog(`${selectError}${suffix}`),
+            };
+          }
+        }
+
+        if (this.runMode === 'service') {
+          fs.writeFileSync(this.configPath, newConfigYaml, 'utf8');
+        } else if (pendingPath) {
+          fs.renameSync(pendingPath, this.configPath);
+        }
+      } finally {
+        if (pendingPath) fs.rmSync(pendingPath, { force: true });
       }
       this.attachTrafficStream();
       this.attachLogStream(lockedSettings.logLevel || 'info');
@@ -1475,16 +1584,6 @@ export class MihomoProcessManager {
         console.log('[MihomoProcess] TUN 模式已关闭，正在清理路由残留与刷新系统 DNS 缓存...');
         await this.cleanupTunRoutesAsync();
         tunServiceManager.cleanupRoutesViaService().catch(() => {});
-      }
-
-      // 切换出站节点
-      if (options.selectedNodeName) {
-        try {
-          await this.apiClient.selectProxy(PROXY_GROUP_SELECT, options.selectedNodeName);
-          await this.apiClient.selectProxy('GLOBAL', options.selectedNodeName);
-        } catch (_e) {
-          void _e;
-        }
       }
 
       return {
@@ -1512,9 +1611,15 @@ export class MihomoProcessManager {
   /**
    * 与启动、热重载和模式切换串行。更晚的点选到达时，跳过排队的旧请求，
    * 已写入的组先恢复原值，避免下一次切换失败时留在未经确认的中间节点。
+   * 当调用方已知存在“已在内核生效但尚未发布到界面/磁盘”的切换时，可通过 rollbackTo 指定已发布基线。
    */
-  public selectOutbound(groupName: string, nodeName: string): Promise<boolean> {
+  public selectOutbound(
+    groupName: string,
+    nodeName: string,
+    options?: { rollbackTo?: string }
+  ): Promise<boolean> {
     const sequence = ++this.selectionSequence;
+    const rollbackTo = options?.rollbackTo?.trim() || undefined;
     return this.withLifecycleLock(async () => {
       const current = () => sequence === this.selectionSequence && this.currentStatus.running;
       if (!current()) return false;
@@ -1541,7 +1646,11 @@ export class MihomoProcessManager {
       } catch (error) {
         failure = error;
       }
-      const restored = await Promise.all(attempted.map(({ group, name }) =>
+      // 若传入了已发布的回退基线，未尝试写入但仍停留在中间节点的策略组也必须一并恢复
+      const rollbackEntries = previous
+        .filter(entry => attempted.includes(entry) || (rollbackTo !== undefined && entry.name !== rollbackTo))
+        .map(entry => ({ group: entry.group, name: rollbackTo ?? entry.name }));
+      const restored = await Promise.all(rollbackEntries.map(({ group, name }) =>
         this.apiClient.selectProxy(group, name).catch(() => false)
       ));
       if (restored.includes(false)) throw new Error('切换失败，无法确认原出站已恢复，请检查代理核心。');

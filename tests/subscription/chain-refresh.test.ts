@@ -88,3 +88,44 @@ for (const name of ['Demo', '🔗 Demo']) {
     assert.equal(startTarget(store), 'A');
   });
 }
+
+test('F01 无关订阅的同名节点改名后，代理链中一跳的 ID 保持不变且重启后仍可用', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexlink-chain-rename-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new StorageManager(dir);
+  const subs = ['X', 'A', 'B'].map((id, i) => ({
+    id,
+    name: id,
+    type: 'local' as const,
+    enabled: true,
+    status: 'ok' as const,
+    nodeCount: 0,
+    updatedAt: '',
+    rawContent: `proxies:\n - {name: ${i === 2 ? 'Exit' : 'Shared'}, type: http, server: 127.0.0.1, port: ${i + 1}}`,
+  }));
+  store.saveSubscriptions(subs);
+  const core = { getStatus: () => ({ running: false }) } as unknown as MihomoProcessManager;
+  const manager = new SubscriptionManager(store, core);
+  await manager.updateAllSubscriptions();
+
+  const beforeNodes = store.getNodes();
+  const hopA = beforeNodes.find(n => n.subscriptionId === 'A')!;
+  const hopB = beforeNodes.find(n => n.subscriptionId === 'B')!;
+  assert.equal(hopA.name, 'Shared (2)');
+  store.saveSettings({ proxyChains: [{ id: 'demo', name: 'demo', enabled: true, nodeIds: [hopA.id, hopB.id] }] });
+  store.saveState({ outboundMode: 'chain', activeChainId: 'demo', activeNodeId: '', selectedNodeName: 'demo' });
+  assert.equal(startTarget(store), '🔗 demo');
+
+  store.saveSubscriptions(
+    store.getSubscriptions().map(s => (s.id === 'X' ? { ...s, rawContent: s.rawContent!.replace('Shared', 'Other') } : s))
+  );
+  assert.equal((await manager.updateSubscription('X')).success, true);
+
+  const afterA = store.getNodes().find(n => n.subscriptionId === 'A')!;
+  assert.equal(afterA.name, 'Shared');
+  assert.equal(afterA.id, hopA.id);
+  assert.equal(startTarget(store), '🔗 demo');
+
+  const restarted = new StorageManager(dir);
+  assert.equal(startTarget(restarted), '🔗 demo');
+});

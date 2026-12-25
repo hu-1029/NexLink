@@ -4,6 +4,7 @@ import path from 'node:path';
 import { Reader } from 'mmdb-lib';
 
 const databases = ['geoip.metadb', 'Country.mmdb', 'ASN.mmdb', 'geoip.dat', 'geosite.dat'] as const;
+const REQUIRED_GEOSITE_GROUPS = ['category-ads-all', 'private', 'cn'] as const;
 type Database = typeof databases[number];
 type Source = 'bundled' | 'existing' | 'download' | 'mihomo' | 'backup';
 interface Rule {
@@ -13,27 +14,55 @@ interface Rule {
   databaseType?: string;
 }
 
+function readVarint(data: Buffer, pos: number, end: number): { value: number; next: number } | undefined {
+  let value = 0;
+  for (let shift = 0; shift <= 28; shift += 7) {
+    if (pos >= end) return undefined;
+    const byte = data[pos++];
+    value += (byte & 127) * 2 ** shift;
+    if (byte < 128) return { value, next: pos };
+  }
+  return undefined;
+}
+
 // GeoIPList / GeoSiteList 的顶层均为重复的长度限定字段 1。逐组核对边界，
 // 不展开数十万条域名或网段。DAT 不提供可用于比较新旧的构建时间。
 function validDat(data: Buffer): boolean {
   let pos = 0;
   while (pos < data.length) {
     if (data[pos++] !== 0x0a) return false;
-    let length = 0;
-    for (let shift = 0; ; shift += 7) {
-      if (pos >= data.length || shift > 28) return false;
-      const byte = data[pos++];
-      length += (byte & 127) * 2 ** shift;
-      if (byte < 128) break;
-    }
-    if (length < 2 || pos + length > data.length || data[pos] !== 0x0a) return false;
-    pos += length;
+    const entryLen = readVarint(data, pos, data.length);
+    if (!entryLen || entryLen.value < 2 || entryLen.next + entryLen.value > data.length) return false;
+    if (data[entryLen.next] !== 0x0a) return false;
+    pos = entryLen.next + entryLen.value;
   }
   return pos > 0;
 }
 
+// GeoSite 运行库除检查外层结构外，还须包含默认分流配置引用的必需分组，避免单字节篡改导致预检失败。
+function hasRequiredGeoSiteGroups(data: Buffer): boolean {
+  const groups = new Set<string>();
+  let pos = 0;
+  while (pos < data.length) {
+    if (data[pos++] !== 0x0a) return false;
+    const entryLen = readVarint(data, pos, data.length);
+    if (!entryLen || entryLen.value < 2 || entryLen.next + entryLen.value > data.length) return false;
+    const entryStart = entryLen.next;
+    const entryEnd = entryStart + entryLen.value;
+    if (data[entryStart] !== 0x0a) return false;
+    const codeLen = readVarint(data, entryStart + 1, entryEnd);
+    if (!codeLen || codeLen.value < 1 || codeLen.next + codeLen.value > entryEnd) return false;
+    const code = data.toString('utf8', codeLen.next, codeLen.next + codeLen.value).trim().toLowerCase();
+    if (!code || /[^\x20-\x7e]/.test(code)) return false;
+    groups.add(code);
+    pos = entryEnd;
+  }
+  return pos > 0 && REQUIRED_GEOSITE_GROUPS.every(group => groups.has(group));
+}
+
 function inspect(name: Database, data: Buffer): Rule | undefined {
   const sha256 = createHash('sha256').update(data).digest('hex');
+  if (name === 'geosite.dat') return hasRequiredGeoSiteGroups(data) ? { data, sha256 } : undefined;
   if (name.endsWith('.dat')) return validDat(data) ? { data, sha256 } : undefined;
   try {
     const reader = new Reader(data);

@@ -5,6 +5,7 @@
 
 import fs from 'fs';
 import path from 'path';
+import { randomUUID } from 'node:crypto';
 import type {
   AppSettings,
   ProfileItem,
@@ -18,6 +19,8 @@ import {
   sanitizeTrafficHistory,
 } from './traffic-stats';
 import { getScopedAutoCandidates, resolveScopedAutoNode } from '../../services/node/auto-select';
+import { deduplicateNodes } from '../../services/node/dedup';
+import { canConvertNodeToMihomo } from '../core/config-builder';
 import { findSelectedChain, formatChainOutboundName } from '../../shared/constants';
 import { parseVmess } from '../../services/parser/protocol-uri';
 import { createIpCountryLookup, fillMissingIpCountries } from '../subscription/ip-geo';
@@ -85,6 +88,26 @@ export function subscriptionSummary(sub: ProfileItem): ProfileItem {
   return summary;
 }
 
+const SYNC_COMMIT_FILE = 'sync-commit.json';
+
+interface SyncCommitMeta {
+  expected: string;
+  applied: string;
+}
+
+function hasSubscriptionNodesChanged(prev: ProfileItem[], next: ProfileItem[]): boolean {
+  if (prev.length !== next.length) return true;
+  for (let i = 0; i < next.length; i++) {
+    const a = prev[i];
+    const b = next[i];
+    if (a.id !== b.id || (a.enabled !== false) !== (b.enabled !== false)) return true;
+    if (a.nodes === b.nodes) continue;
+    if (Boolean(a.nodes) !== Boolean(b.nodes)) return true;
+    if (JSON.stringify(a.nodes) !== JSON.stringify(b.nodes)) return true;
+  }
+  return false;
+}
+
 export class StorageManager {
   private privateFiles?: PrivateFiles;
   private baseDir: string = '';
@@ -109,6 +132,9 @@ export class StorageManager {
   private nodesPendingDiskFlush = false;
   private nodesAsyncSeq = 0;
   private nodesSyncSeq = 0;
+  private expectedCommit = '';
+  private appliedCommit = '';
+  private nodesCommitTarget = '';
   private activeFlushPromise: Promise<void> | null = null;
   private pendingNodesWaiters: Array<{
     seq: number;
@@ -352,10 +378,15 @@ export class StorageManager {
       if (this.nodesDirty) {
         const syncSeq = this.nodesSyncSeq;
         const maxAsyncSeq = this.nodesAsyncSeq;
+        const targetCommit = this.nodesCommitTarget;
         const jsonStr = JSON.stringify(this.memoryCache.nodes, null, 2);
         this.nodesDirty = false;
         try {
-          await this.atomicWriteRawAsync('nodes.json', jsonStr, () => syncSeq !== this.nodesSyncSeq);
+          const result = await this.atomicWriteRawAsync('nodes.json', jsonStr, () => syncSeq !== this.nodesSyncSeq);
+          if (result.written && syncSeq === this.nodesSyncSeq && targetCommit && targetCommit !== this.appliedCommit) {
+            this.writeCommitMeta(this.expectedCommit, targetCommit);
+            this.appliedCommit = targetCommit;
+          }
           if (syncSeq === this.nodesSyncSeq && maxAsyncSeq === this.nodesAsyncSeq) {
             this.nodesPendingDiskFlush = false;
           }
@@ -423,12 +454,71 @@ export class StorageManager {
     return nodes.filter(n => !n.subscriptionId || validIds.has(n.subscriptionId));
   }
 
+  private readCommitMeta(): SyncCommitMeta {
+    const raw = this.safeReadJSON<Partial<SyncCommitMeta>>(SYNC_COMMIT_FILE, {});
+    return {
+      expected: typeof raw?.expected === 'string' ? raw.expected : '',
+      applied: typeof raw?.applied === 'string' ? raw.applied : '',
+    };
+  }
+
+  private writeCommitMeta(expected: string, applied: string): void {
+    if (!this.baseDir) return;
+    this.atomicWriteJSON(SYNC_COMMIT_FILE, { expected, applied });
+  }
+
+  public getExpectedCommit(): string {
+    return this.expectedCommit;
+  }
+
+  private reaggregateFromSubscriptions(subscriptions: ProfileItem[], storedNodes: ProxyNode[]): ProxyNode[] {
+    const subNodes: ProxyNode[] = [];
+    for (const sub of subscriptions) {
+      if (sub.enabled === false) continue;
+      if (Array.isArray(sub.nodes)) {
+        subNodes.push(...sub.nodes);
+      } else {
+        subNodes.push(...storedNodes.filter(n => n.subscriptionId === sub.id));
+      }
+    }
+    const manualNodes = storedNodes.filter(n => !n.subscriptionId);
+    const previous = new Map(storedNodes.map(node => [node.id, node]));
+    return deduplicateNodes([...subNodes, ...manualNodes]).map(node => {
+      const old = previous.get(node.id);
+      if (
+        !old ||
+        old.server !== node.server ||
+        old.port !== node.port ||
+        JSON.stringify(old.protocolConfig) !== JSON.stringify(node.protocolConfig)
+      ) {
+        return node;
+      }
+      return {
+        ...node,
+        delay: old.delay,
+        delayMethod: old.delayMethod,
+        delayTestedAt: old.delayTestedAt,
+        downloadSpeed: old.downloadSpeed,
+        downloadTest: old.downloadTest,
+        isAlive: old.isAlive,
+      };
+    });
+  }
+
   public loadAll(): AppPersistedData {
     const settings = this.safeReadJSON<AppSettings>('settings.json', DEFAULT_SETTINGS);
     const subscriptions = this.safeReadJSON<ProfileItem[]>('subscriptions.json', []);
     const storedNodes = this.safeReadJSON<ProxyNode[]>('nodes.json', []);
-    // 删除订阅已提交但节点异步落盘前崩溃，不将孤立的订阅节点带回内核。
-    const nodes = this.filterOrphans(storedNodes, subscriptions);
+    const commit = this.readCommitMeta();
+    const hasSubsFile = Boolean(this.baseDir) && fs.existsSync(this.getFilePath('subscriptions.json'));
+    const commitMismatch = hasSubsFile && commit.expected !== commit.applied;
+    this.expectedCommit = commit.expected;
+    this.appliedCommit = commit.applied;
+    this.nodesCommitTarget = commit.applied;
+    // 删除订阅已提交但节点异步落盘前崩溃，不将孤立的订阅节点带回内核；两库提交版本不一致时从已确认快照重聚合。
+    const nodes = commitMismatch
+      ? this.reaggregateFromSubscriptions(subscriptions, storedNodes)
+      : this.filterOrphans(storedNodes, subscriptions);
     const state = this.safeReadJSON<AppPersistedState>('state.json', {});
     const rawTraffic = this.safeReadJSON<TrafficHistoryData>('traffic.json', {
       daily: {},
@@ -466,7 +556,6 @@ export class StorageManager {
     }
 
     // 修复历史版本误解析的 Shadowrocket Query 形式 VMess 节点（例如 uuid 含 cipher 前缀或丢失 obfs=websocket）
-    let nodesChanged = this.repairBrokenShadowrocketVmessNodes(nodes) || nodes.length !== storedNodes.length;
     let subsChanged = false;
     const lookup = createIpCountryLookup(this.baseDir);
     const ipSubscriptions = new Set<string>();
@@ -486,14 +575,23 @@ export class StorageManager {
         subsChanged = true;
       }
     }
+    const effectiveNodes = commitMismatch && subsChanged
+      ? this.reaggregateFromSubscriptions(subscriptions, storedNodes)
+      : nodes;
+    let nodesChanged = commitMismatch || this.repairBrokenShadowrocketVmessNodes(effectiveNodes) || effectiveNodes.length !== storedNodes.length;
     // 同步修复订阅快照和节点列表，避免下次聚合时丢失国旗。无需重新下载或探测代理。
     if (ipSubscriptions.size) {
-      const ipNodes = nodes.filter(node => node?.subscriptionId && ipSubscriptions.has(node.subscriptionId));
+      const ipNodes = effectiveNodes.filter(node => node?.subscriptionId && ipSubscriptions.has(node.subscriptionId));
       if (fillMissingIpCountries(ipNodes, lookup)) nodesChanged = true;
     }
     if (this.baseDir && nodesChanged) {
       try {
-        this.atomicWriteJSON('nodes.json', nodes);
+        this.atomicWriteJSON('nodes.json', effectiveNodes);
+        if (commitMismatch) {
+          this.writeCommitMeta(this.expectedCommit, this.expectedCommit);
+          this.appliedCommit = this.expectedCommit;
+          this.nodesCommitTarget = this.expectedCommit;
+        }
       } catch (err: any) {
         console.warn('[Storage] 节点自动修复写盘失败:', err?.message || err);
       }
@@ -509,7 +607,7 @@ export class StorageManager {
     this.memoryCache = {
       settings: mergedSettings,
       subscriptions,
-      nodes,
+      nodes: effectiveNodes,
       state,
     };
 
@@ -586,6 +684,13 @@ export class StorageManager {
   }
 
   public saveSubscriptions(subs: ProfileItem[]): void {
+    // 仅在订阅成员、启用状态或节点快照变化时提前递增提交版本，确保在写节点库前中断也能被启动逻辑检出并重聚合。
+    const nodesChanged = hasSubscriptionNodesChanged(this.memoryCache.subscriptions, subs);
+    if (nodesChanged && this.baseDir) {
+      const nextCommit = randomUUID();
+      this.writeCommitMeta(nextCommit, this.appliedCommit);
+      this.expectedCommit = nextCommit;
+    }
     this.atomicWriteJSON('subscriptions.json', subs);
     this.memoryCache.subscriptions = subs;
     this.subscriptionProgressDirty = false;
@@ -612,17 +717,25 @@ export class StorageManager {
     this.nodesDirty = false;
     this.nodesPendingDiskFlush = false;
     this.nodesSyncSeq++;
+    if (this.expectedCommit && this.expectedCommit !== this.appliedCommit) {
+      this.writeCommitMeta(this.expectedCommit, this.expectedCommit);
+      this.appliedCommit = this.expectedCommit;
+      this.nodesCommitTarget = this.expectedCommit;
+    }
     this.resolveNodesWaiters(this.nodesAsyncSeq);
   }
 
   /**
    * 异步串行合并落盘 nodes.json（用于测速回写、批量节点聚合等高频场景，避免阻塞主进程事件循环）
    */
-  public saveNodesAsync(nodes: ProxyNode[]): Promise<void> {
+  public saveNodesAsync(nodes: ProxyNode[], commitId?: string): Promise<void> {
     if (!this.baseDir) {
       return Promise.reject(new Error('StorageManager 尚未初始化存储目录，无法持久化写入 nodes.json'));
     }
     this.memoryCache.nodes = this.filterOrphans(nodes);
+    if (commitId !== undefined) {
+      this.nodesCommitTarget = commitId;
+    }
     this.nodesDirty = true;
     this.nodesPendingDiskFlush = true;
     const mySeq = ++this.nodesAsyncSeq;
@@ -662,7 +775,7 @@ export class StorageManager {
     const auto = state.outboundMode === 'auto' || (!state.outboundMode && state.selectedNodeName === '⚡ 自动选择');
     if (!auto) return state;
     const scope = state.autoScopeSubId || 'all';
-    const candidates = getScopedAutoCandidates(nodes, subscriptions, scope);
+    const candidates = getScopedAutoCandidates(nodes.filter(canConvertNodeToMihomo), subscriptions, scope);
     const picked = resolveScopedAutoNode(candidates, state.activeNodeId, state.selectedNodeName, previous);
     const activeNodeId = picked?.id || '';
     const selectedNodeName = picked?.name || '';
@@ -750,6 +863,10 @@ export class StorageManager {
       this.nodesDirty = false;
       this.nodesPendingDiskFlush = false;
       this.nodesSyncSeq++;
+      if (this.nodesCommitTarget && this.nodesCommitTarget !== this.appliedCommit) {
+        this.writeCommitMeta(this.expectedCommit, this.nodesCommitTarget);
+        this.appliedCommit = this.nodesCommitTarget;
+      }
       this.resolveNodesWaiters(this.nodesAsyncSeq);
     }
     this.flushTrafficHistory();

@@ -33,19 +33,49 @@ export interface BuildConfigOptions {
   derivedPorts?: DerivedPortsConfig;
 }
 
-export function buildMihomoConfig(options: BuildConfigOptions): string {
+export interface SkippedProxyNode {
+  node: ProxyNode;
+  reason: string;
+}
+
+export interface BuildConfigResult {
+  yaml: string;
+  allSelectableProxies: string[];
+  skippedNodes: SkippedProxyNode[];
+}
+
+export function getNodeConversionError(node: ProxyNode): string | undefined {
+  if (!node.server || !node.port || !isValidServer(node.server) || !isValidPort(node.port)) {
+    return `非法参数坏节点 (${node.server}:${node.port})`;
+  }
+  try {
+    proxyNodeToMihomo(node);
+    return undefined;
+  } catch (err: unknown) {
+    return err instanceof Error ? err.message : String(err);
+  }
+}
+
+export function canConvertNodeToMihomo(node: ProxyNode): boolean {
+  return getNodeConversionError(node) === undefined;
+}
+
+export function buildMihomoConfigResult(options: BuildConfigOptions): BuildConfigResult {
   const { nodes, settings, apiSecret, selectedNodeName, derivedPorts } = options;
 
   // 将所有有效节点转换为 Mihomo 原生 Proxy 字典，并强制全局名称去重防止 Mihomo 启动报错
   const rawProxies: Record<string, any>[] = [];
   const nodeNames: string[] = [];
   const nodeMap = new Map<string, Record<string, any>>();
+  const skippedNodes: SkippedProxyNode[] = [];
   const usedNames = new Set<string>(RESERVED_PROXY_GROUP_NAMES);
   const allocateName = createNodeNameAllocator(usedNames);
 
   for (const node of nodes) {
     if (!node.server || !node.port || !isValidServer(node.server) || !isValidPort(node.port)) {
+      const reason = `非法参数坏节点 (${node.server}:${node.port})`;
       console.warn(`[ConfigBuilder] 过滤掉非法参数坏节点: ${node.name} (${node.server}:${node.port})`);
+      skippedNodes.push({ node, reason });
       continue;
     }
     try {
@@ -56,7 +86,9 @@ export function buildMihomoConfig(options: BuildConfigOptions): string {
       nodeNames.push(uniqueName);
       nodeMap.set(node.id, mihomoProxy);
     } catch (err: any) {
-      console.warn(`[ConfigBuilder] 节点 ${node.name} 转换失败:`, err.message);
+      const reason = err?.message || String(err);
+      console.warn(`[ConfigBuilder] 节点 ${node.name} 转换失败:`, reason);
+      skippedNodes.push({ node, reason });
     }
   }
 
@@ -293,5 +325,13 @@ export function buildMihomoConfig(options: BuildConfigOptions): string {
     };
   }
 
-  return YAML.stringify(configObj);
+  return {
+    yaml: YAML.stringify(configObj),
+    allSelectableProxies,
+    skippedNodes,
+  };
+}
+
+export function buildMihomoConfig(options: BuildConfigOptions): string {
+  return buildMihomoConfigResult(options).yaml;
 }

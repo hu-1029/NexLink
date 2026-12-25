@@ -247,3 +247,51 @@ test('F06 真实 Mihomo 回环 API 切换节点、代理链和无效目标', asy
   await assert.rejects(manager.selectOutbound(PROXY_GROUP_SELECT, '不存在的目标'));
   assert.deepEqual(await readBoth(), ['🔗 Demo', '🔗 Demo']);
 });
+
+test('F06 迟到的 B 成功且 C 等待状态查询期间失败或被拒，仍保持三方回到 A', async t => {
+  for (const mode of ['reject-c', 'status-fail-after-b', 'status-fail-before-b'] as const) {
+    const { core, saved } = setup(t);
+    const { manager, api, selected } = simulatedCore();
+    const entered = deferred();
+    const release = deferred();
+    const statusWait = deferred();
+    let statusCalls = 0;
+
+    api.selectProxy = async (group, name) => {
+      if (name === 'B' && group === 'GLOBAL') {
+        entered.resolve(true);
+        await release.promise;
+      }
+      if (name === 'C') return false;
+      selected[group] = name;
+      return true;
+    };
+    core.getStatus = async () => {
+      if (++statusCalls === 2) {
+        await statusWait.promise;
+        if (mode !== 'reject-c') throw new Error('状态查询失败');
+      }
+      return { running: true, state: 'running' };
+    };
+    core.selectNode = manager.selectOutbound.bind(manager);
+
+    const first = state().setActiveNodeId('B');
+    await entered.promise;
+    const last = state().setActiveNodeId('C');
+    if (mode === 'status-fail-before-b') {
+      statusWait.resolve(true);
+      await last;
+      release.resolve(true);
+      await first;
+    } else {
+      release.resolve(true);
+      await first;
+      statusWait.resolve(true);
+      await last;
+    }
+
+    assert.equal(state().activeNodeId, 'A', mode);
+    assert.deepEqual(saved, [], mode);
+    assert.deepEqual(Object.values(selected), ['A', 'A'], mode);
+  }
+});

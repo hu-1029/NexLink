@@ -11,7 +11,10 @@ import { MihomoProcessManager } from '../../src/main/core/mihomo-process';
 import { tunServiceManager } from '../../src/main/network/service-manager';
 import { StorageManager } from '../../src/main/storage/store';
 import { SubscriptionManager } from '../../src/main/subscription/manager';
+import { PAUSED_AUTO, PROXY_GROUP_SELECT } from '../../src/shared/constants';
 import type { ProxyNode } from '../../src/shared/types';
+import { isolateCoreNetwork } from '../fixtures/isolate-core-network';
+import { allocateFreePort } from '../fixtures/test-runtime';
 
 function node(id: string, port: number): ProxyNode {
   return { id: id + port, name: id + port, type: 'http', server: '192.0.2.1', port, subscriptionId: id };
@@ -227,4 +230,200 @@ test('F05 真实 Mihomo 预检，模拟 API 拒绝后保留配置文件，重试
   assert.equal(lockedCopies[1], sent[1]);
   assert.equal(fs.readFileSync(file, 'utf8'), sent[1]);
   assert.equal(restarts, 0);
+});
+
+test('F05 热重载后任意策略组选路失败均回滚配置与原出站，保留重试且不覆盖基线', async t => {
+  const { dir, store } = setup(t);
+  const core = new MihomoProcessManager();
+  core.initialize(dir, path.resolve('resources'));
+  const file = path.join(dir, 'runtime', 'config.yaml');
+  const previousYaml = 'previous-confirmed-config\n';
+  fs.writeFileSync(file, previousYaml, 'utf8');
+  store.saveState({ outboundMode: 'node', activeNodeId: 'A1000', selectedNodeName: 'A1000' });
+
+  const groupState: Record<string, string> = { [PROXY_GROUP_SELECT]: 'A1000', GLOBAL: 'A1000' };
+  const reloaded: string[] = [];
+  let rejectGroup: string | undefined = 'GLOBAL';
+  let reloadCalls = 0;
+
+  Object.assign(core, {
+    currentStatus: { ...core.getStatus(), running: true, state: 'running', mode: 'rule', tunActive: false },
+    tunPrereqCheckHook: async () => ({ serviceReady: false, isAdmin: false, driverOk: true }),
+    apiClient: {
+      reloadConfigs: async (cfgPath: string) => {
+        reloadCalls++;
+        reloaded.push(fs.readFileSync(cfgPath, 'utf8'));
+        groupState.GLOBAL = 'DIRECT';
+        return true;
+      },
+      getProxyGroup: async (group: string) => ({ now: groupState[group] }),
+      selectProxy: async (group: string, name: string) => {
+        if (rejectGroup === group && name === 'A2000') {
+          if (group === 'GLOBAL') throw new Error('HTTP 400');
+          return false;
+        }
+        groupState[group] = name;
+        return true;
+      },
+      startTrafficStream: () => () => {},
+      startLogStream: () => () => {},
+    },
+  });
+
+  const manager = new SubscriptionManager(store, core, async () => ({
+    success: true,
+    nodes: [node('A', 2000)],
+    userInfo: { download: 2 },
+  }));
+
+  // 先模拟 GLOBAL 抛错：必须回滚旧配置并恢复两个策略组
+  assert.equal((await manager.updateSubscription('A')).success, false);
+  assert.equal(store.getSubscriptions()[0].status, 'error');
+  assert.equal(store.getSubscriptions()[0].failureStage, 'apply');
+  assert.equal(store.getSubscriptions()[0].canRetryApply, true);
+  assert.equal(store.getNodes()[0].id, 'A1000');
+  assert.equal(fs.readFileSync(file, 'utf8'), previousYaml);
+  assert.deepEqual(groupState, { [PROXY_GROUP_SELECT]: 'A1000', GLOBAL: 'A1000' });
+  assert.equal(reloadCalls, 2);
+  assert.equal(reloaded[1], previousYaml);
+
+  // 再模拟主选择组返回 false，然后恢复正常重试成功
+  rejectGroup = PROXY_GROUP_SELECT;
+  assert.equal((await manager.retryApply()).success, false);
+  assert.equal(fs.readFileSync(file, 'utf8'), previousYaml);
+  assert.deepEqual(groupState, { [PROXY_GROUP_SELECT]: 'A1000', GLOBAL: 'A1000' });
+
+  rejectGroup = undefined;
+  assert.equal((await manager.retryApply()).success, true);
+  assert.equal(store.getSubscriptions()[0].status, 'ok');
+  assert.equal(store.getNodes()[0].id, 'A2000');
+  assert.deepEqual(groupState, { [PROXY_GROUP_SELECT]: 'A2000', GLOBAL: 'A2000' });
+  assert.notEqual(fs.readFileSync(file, 'utf8'), previousYaml);
+});
+
+test('F05 服务模式选路失败时恢复锁定目录旧配置与原出站', async t => {
+  const { dir, store } = setup(t);
+  const core = new MihomoProcessManager();
+  core.initialize(dir, path.resolve('resources'));
+  const file = path.join(dir, 'runtime', 'config.yaml');
+  const previousYaml = 'service-previous-config\n';
+  fs.writeFileSync(file, previousYaml, 'utf8');
+
+  const lockedCopies: string[] = [];
+  const reloadArgs: string[] = [];
+  const groupState: Record<string, string> = { [PROXY_GROUP_SELECT]: 'A1000', GLOBAL: 'A1000' };
+  t.mock.method(tunServiceManager, 'reloadCoreViaService', async (content: string) => {
+    lockedCopies.push(content);
+    return { ok: true, lockedConfigPath: `locked-${lockedCopies.length}` };
+  });
+  Object.assign(core, {
+    runMode: 'service',
+    currentStatus: { ...core.getStatus(), running: true, state: 'running', mode: 'rule', tunActive: false },
+    tunPrereqCheckHook: async () => ({ serviceReady: true, isAdmin: false, driverOk: true }),
+    apiClient: {
+      reloadConfigs: async (cfgPath: string) => {
+        reloadArgs.push(cfgPath);
+        groupState.GLOBAL = 'DIRECT';
+        return true;
+      },
+      getProxyGroup: async (group: string) => ({ now: groupState[group] }),
+      selectProxy: async (group: string, name: string) => {
+        if (group === 'GLOBAL' && name === 'A2000') return false;
+        groupState[group] = name;
+        return true;
+      },
+      startTrafficStream: () => () => {},
+      startLogStream: () => () => {},
+    },
+  });
+
+  const res = await core.hotReloadOrRestart({
+    nodes: [node('A', 2000)],
+    settings: store.getSettings(),
+    selectedNodeName: 'A2000',
+    preserveRunning: true,
+  });
+  assert.equal(res.success, false);
+  assert.equal(lockedCopies.length, 2);
+  assert.equal(lockedCopies[1], previousYaml);
+  assert.deepEqual(reloadArgs, ['locked-1', 'locked-2']);
+  assert.equal(fs.readFileSync(file, 'utf8'), previousYaml);
+  assert.deepEqual(groupState, { [PROXY_GROUP_SELECT]: 'A1000', GLOBAL: 'A1000' });
+});
+
+test('F02+F05 真实内核下限定 A 的节点不可转换时拒绝提交，不落到 B 或 DIRECT，停用后暂停', async t => {
+  const resources = path.resolve('resources');
+  if (process.platform !== 'win32' || !['mihomo/mihomo.exe', 'rules/geosite.dat', 'rules/geoip.metadb']
+    .every(file => fs.existsSync(path.join(resources, file)))) {
+    return t.skip('需要本机 Windows 内核与规则文件');
+  }
+  isolateCoreNetwork();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexlink-f02-f05-'));
+  const store = new StorageManager(dir);
+  const core = new MihomoProcessManager();
+  try {
+    core.initialize(dir, resources);
+    Object.assign(core, { tunPrereqCheckHook: async () => ({ serviceReady: false, isAdmin: false, driverOk: true }) });
+    const mixedPort = await allocateFreePort();
+    const apiPort = await allocateFreePort([mixedPort]);
+    store.saveSettings({ mixedPort, apiPort, allowLan: false, systemProxy: false, tunMode: false, mode: 'rule', dns: { enable: false } });
+    const subs = ['A', 'B'].map((id, i) => ({
+      id, name: id, type: 'local' as const, enabled: true, status: 'ok' as const, nodeCount: 1, updatedAt: '',
+      nodes: [{ id: `${id}-ok`, name: id, type: 'http' as const, server: '127.0.0.1', port: 1 + i, subscriptionId: id }],
+    }));
+    const nodes = subs.flatMap(s => s.nodes);
+    store.saveSubscriptions(subs);
+    store.saveNodes(nodes);
+    store.saveState({ outboundMode: 'auto', activeNodeId: 'A-ok', selectedNodeName: 'A', autoScopeSubId: 'A' });
+    const started = await core.start({ nodes, settings: store.getSettings(), selectedNodeName: 'A' });
+    assert.ok(started.success, started.error);
+    const api = core.getApiClient();
+    const readBoth = () => Promise.all([PROXY_GROUP_SELECT, 'GLOBAL'].map(async g => (await api.getProxyGroup(g)).now));
+    assert.deepEqual(await readBoth(), ['A', 'A']);
+
+    const manager = new SubscriptionManager(store, core, async sub => ({
+      success: true,
+      nodes: [{
+        id: 'A-bad-vmess',
+        name: 'A',
+        type: 'vmess',
+        server: '127.0.0.1',
+        port: 1,
+        subscriptionId: typeof sub === 'string' ? 'A' : sub.id,
+      }],
+    }));
+
+    const refresh = await manager.updateSubscription('A');
+    assert.equal(refresh.success, false);
+    assert.equal(store.getSubscriptions()[0].status, 'error');
+    assert.equal(store.getSubscriptions()[0].failureStage, 'apply');
+    assert.equal(store.getSubscriptions()[0].canRetryApply, true);
+    assert.deepEqual(await readBoth(), ['A', 'A']);
+    assert.equal(store.getState().activeNodeId, 'A-ok');
+
+    const retry = await manager.retryApply();
+    assert.equal(retry.success, false);
+    assert.deepEqual(await readBoth(), ['A', 'A']);
+
+    // 直接调用 hotReloadOrRestart 也必须拒绝被跳过且无法生成的目标出站
+    const directReload = await core.hotReloadOrRestart({
+      nodes: [
+        { id: 'A-bad-vmess', name: 'A', type: 'vmess', server: '127.0.0.1', port: 1, subscriptionId: 'A' },
+        nodes[1],
+      ],
+      settings: store.getSettings(),
+      selectedNodeName: 'A',
+      preserveRunning: true,
+    });
+    assert.equal(directReload.success, false);
+    assert.match(directReload.error || '', /缺少必需的 uuid/);
+    assert.deepEqual(await readBoth(), ['A', 'A']);
+
+    await manager.toggleSubscription('A');
+    assert.equal(store.getState().activeNodeId, '');
+    assert.deepEqual(await readBoth(), [PAUSED_AUTO, PAUSED_AUTO]);
+  } finally {
+    await core.stop();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 4 });
+  }
 });

@@ -133,3 +133,52 @@ test('F02 重启修复旧版本已越界的选择，恢复订阅只回到原范�
   await new SubscriptionManager(loaded, core).toggleSubscription('A');
   assert.deepEqual(restart(dir), { state: selected, target: 'A' });
 });
+
+test('F02 范围 A 含不可转换节点时优先选同范围有效节点；全不可转换时刷新失败，存量异常则暂停', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexlink-scope-bad-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const badVmess: ProxyNode = {
+    id: 'A-bad', name: 'A', subscriptionId: 'A', type: 'vmess', server: '192.0.2.1', port: 8080,
+  };
+  const goodA: ProxyNode = {
+    id: 'A-good', name: 'A-good', subscriptionId: 'A', type: 'http', server: '192.0.2.3', port: 8080,
+  };
+  const store = new StorageManager(dir);
+  store.saveSubscriptions(subs);
+  store.saveNodes(nodes);
+  store.saveState(selected);
+
+  const calls: Omit<BuildConfigOptions, 'apiSecret'>[] = [];
+  const core = {
+    getStatus: () => ({ running: false }),
+    hotReloadOrRestart: async (opts: Omit<BuildConfigOptions, 'apiSecret'>) => {
+      calls.push(opts);
+      return { success: true };
+    },
+  } as unknown as MihomoProcessManager;
+
+  // 离线刷新全部变成不可转换节点：必须保留旧订阅与旧选中状态，不得静默标记 ok
+  const badOnlyMgr = new SubscriptionManager(store, core, async () => ({ success: true, nodes: [badVmess] }));
+  const badRes = await badOnlyMgr.updateSubscription('A');
+  assert.equal(badRes.success, false);
+  assert.equal(store.getSubscriptions()[0].status, 'error');
+  assert.equal(store.getSubscriptions()[0].failureStage, 'apply');
+  assert.equal(store.getSubscriptions()[0].canRetryApply, true);
+  assert.equal(store.getState().activeNodeId, 'A');
+  assert.equal(store.getNodes().find(n => n.subscriptionId === 'A')?.id, 'A');
+
+  // 混合可转换与不可转换节点：在 A 范围内选择有效节点 A-good，不选坏节点或 B
+  const mixedMgr = new SubscriptionManager(store, core, async () => ({ success: true, nodes: [badVmess, goodA] }));
+  const mixedRes = await mixedMgr.updateSubscription('A');
+  assert.equal(mixedRes.success, true);
+  assert.equal(store.getState().activeNodeId, 'A-good');
+  assert.equal(store.getState().selectedNodeName, 'A-good');
+
+  // 存量数据库若仅剩坏节点（非刷新路径），启动加载时必须暂停而非落到 B
+  store.saveSubscriptions([{ ...subs[0], nodes: [badVmess], nodeCount: 1 }, subs[1]]);
+  store.saveNodes([badVmess, nodes[1]]);
+  store.saveState({ outboundMode: 'auto', autoScopeSubId: 'A', activeNodeId: 'A-bad', selectedNodeName: 'A' });
+  const reloaded = new StorageManager(dir);
+  assert.equal(reloaded.getState().activeNodeId, '');
+  assert.equal(restart(dir).target, PAUSED_AUTO);
+});
