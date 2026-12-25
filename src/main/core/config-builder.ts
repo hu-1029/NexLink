@@ -148,6 +148,8 @@ export function buildMihomoConfig(options: BuildConfigOptions): string {
       ? derivedPorts.dnsListenPort
       : 1053;
 
+  const dnsEnable = Boolean(settings.tunMode) || (typeof settings.dns?.enable === 'boolean' ? settings.dns.enable : true);
+
   // 基础运行字典
   const configObj: Record<string, any> = {
     'mixed-port': mixedPort,
@@ -162,7 +164,8 @@ export function buildMihomoConfig(options: BuildConfigOptions): string {
     secret: apiSecret,
 
     dns: {
-      enable: typeof settings.dns?.enable === 'boolean' ? settings.dns.enable : true,
+      // TUN 模式强依赖内置 DNS（198.18.0.2），开启 TUN 时强制启用，杜绝 DNS server failure 回退污染 DNS
+      enable: dnsEnable,
       // 仅在显式开启局域网共享 (allowLan) 时监听 0.0.0.0，默认仅绑定本地回环
       listen: settings.allowLan ? `0.0.0.0:${dnsListenPort}` : `127.0.0.1:${dnsListenPort}`,
       ipv6: Boolean(settings.ipv6),
@@ -183,7 +186,10 @@ export function buildMihomoConfig(options: BuildConfigOptions): string {
       'default-nameserver': [
         '223.5.5.5',
         '119.29.29.29',
-        '8.8.8.8',
+      ],
+      'proxy-server-nameserver': [
+        'https://dns.alidns.com/dns-query',
+        'https://doh.pub/dns-query',
       ],
       nameserver: settings.dns?.nameservers?.length
         ? settings.dns.nameservers
@@ -222,7 +228,7 @@ export function buildMihomoConfig(options: BuildConfigOptions): string {
       'GEOSITE,private,DIRECT',
       'GEOIP,private,DIRECT,no-resolve',
       'GEOSITE,cn,DIRECT',
-      'GEOIP,CN,DIRECT',
+      'GEOIP,CN,DIRECT,no-resolve',
       'MATCH,🚀 节点选择',
     ],
   };
@@ -263,15 +269,26 @@ export function buildMihomoConfig(options: BuildConfigOptions): string {
 
   // TUN 虚拟网卡模式配置 (使用 NexLink 专属网卡名称，与外部第三方客户端彻底隔离)
   if (settings.tunMode) {
+    configObj.sniffer = {
+      enable: true,
+      'parse-pure-ip': true,
+      'override-destination': true,
+      sniff: {
+        HTTP: { ports: [80, '8080-8880'], 'override-destination': true },
+        TLS: { ports: [443, 8443] },
+        QUIC: { ports: [443, 8443] },
+      },
+      'skip-domain': ['Mijia Cloud', '+.push.apple.com'],
+    };
     configObj.tun = {
       enable: true,
       device: (settings as any).tunDevice || 'Meta',
       stack: settings.tunStack || 'mixed',
       'dns-hijack': ['any:53', 'tcp://any:53'],
       'auto-route': true,
-      'strict-route': false,
+      'strict-route': true,
       'auto-detect-interface': true,
-      mtu: 9000,
+      mtu: 1500,
       'endpoint-independent-nat': true,
     };
   }

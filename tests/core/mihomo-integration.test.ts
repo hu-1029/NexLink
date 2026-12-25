@@ -117,4 +117,41 @@ rules:
     const result = await validateMihomoConfig(mihomoExe, configPath, runtimeDir);
     assert.strictEqual(result.valid, true, `真实解析节点配置校验失败: ${result.error}`);
   });
+
+  await t.test('5. TUN 模式强制开启内置 DNS、启用 strict-route/sniffer 并使用 1500 MTU 且通过 mihomo.exe -t 校验', async () => {
+    const configPath = path.join(runtimeDir, 'test_tun_dns_config.yaml');
+    const yamlConfig = buildMihomoConfig({
+      nodes: MOCK_NODES,
+      settings: {
+        theme: 'dark',
+        systemProxy: false,
+        tunMode: true,
+        autoLaunch: false,
+        silentStart: false,
+        mixedPort: 7890,
+        apiPort: 9097,
+        allowLan: false,
+        logLevel: 'info',
+        dns: {
+          enable: false,
+          enhancedMode: 'fake-ip',
+        },
+      },
+      apiSecret: 'test-tun-secret-12345',
+    });
+
+    const YAML = (await import('yaml')).default;
+    const parsed = YAML.parse(yamlConfig);
+    assert.strictEqual(parsed.dns?.enable, true, 'TUN 开启时必须强制开启 dns.enable');
+    assert.ok(Array.isArray(parsed.dns?.['proxy-server-nameserver']) && parsed.dns['proxy-server-nameserver'].length > 0);
+    assert.strictEqual(parsed.tun?.enable, true);
+    assert.strictEqual(parsed.tun?.['strict-route'], true);
+    assert.strictEqual(parsed.tun?.mtu, 1500);
+    assert.strictEqual(parsed.sniffer?.enable, true);
+    assert.ok(Array.isArray(parsed.rules) && parsed.rules.includes('GEOIP,CN,DIRECT,no-resolve'), 'GEOIP,CN 应带 no-resolve 避免海外域名触发 5s fallback DNS 阻塞');
+
+    fs.writeFileSync(configPath, yamlConfig, 'utf8');
+    const result = await validateMihomoConfig(mihomoExe, configPath, runtimeDir);
+    assert.strictEqual(result.valid, true, `TUN 配置校验失败: ${result.error}`);
+  });
 });

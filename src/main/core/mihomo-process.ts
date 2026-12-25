@@ -686,7 +686,7 @@ export class MihomoProcessManager {
       }
 
       let resolvedDnsPort = 1053;
-      if (effectiveSettings.dns?.enable !== false) {
+      if (effectiveSettings.tunMode || effectiveSettings.dns?.enable !== false) {
         const reservedPorts = new Set<number>([
           actualMixedPort,
           actualApiPort,

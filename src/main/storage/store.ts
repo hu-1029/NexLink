@@ -59,6 +59,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   logLevelMigrated: false,
   mode: 'rule',
   dns: {
+    enable: true,
     nameservers: ['223.5.5.5', '119.29.29.29', 'https://dns.alidns.com/dns-query'],
     fallbacks: ['https://1.1.1.1/dns-query', 'https://8.8.8.8/dns-query'],
     enhancedMode: 'fake-ip',

@@ -85,7 +85,7 @@ export const ProfilesPage: React.FC = () => {
             setCustomRules(settings.customRules);
           }
           if (settings.dns) {
-            setDnsEnable(Boolean(settings.dns.enable));
+            setDnsEnable(settings.dns.enable !== false);
             if (settings.dns.enhancedMode) setEnhancedMode(settings.dns.enhancedMode);
             if (Array.isArray(settings.dns.nameservers)) setNameservers(settings.dns.nameservers);
             if (Array.isArray(settings.dns.fallbacks)) setFallbacks(settings.dns.fallbacks);
