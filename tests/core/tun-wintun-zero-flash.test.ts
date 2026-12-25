@@ -10,7 +10,7 @@ import { getLiveRegistryProxySync } from '../../src/main/network/system-proxy';
 import type { AppSettings, ProxyNode } from '../../src/shared/types';
 
 describe('TUN 虚拟网卡、Wintun 驱动与子进程零闪烁专项测试', () => {
-  it('1. 验证 config-builder 生成的 TUN 配置严格对齐 Clash Verge 标准 (device: Meta, mtu: 9000 等)', () => {
+  it('1. 验证 config-builder 生成的 TUN 配置符合当前标准 (device: Meta, mtu: 1500, strict-route: true 等)', () => {
     const mockNodes: ProxyNode[] = [
       {
         id: 'node-test-tun',
@@ -38,12 +38,12 @@ describe('TUN 虚拟网卡、Wintun 驱动与子进程零闪烁专项测试', ()
     });
 
     assert.ok(yaml.includes('device: Meta'), 'TUN 配置必须包含 device: Meta');
-    assert.ok(yaml.includes('mtu: 9000'), 'TUN 配置必须包含 mtu: 9000');
+    assert.ok(yaml.includes('mtu: 1500'), 'TUN 配置必须包含 mtu: 1500');
     assert.ok(
       yaml.includes('endpoint-independent-nat: true'),
       'TUN 配置必须包含 endpoint-independent-nat: true'
     );
-    assert.ok(yaml.includes('strict-route: false'), 'strict-route 必须为 false 杜绝断网');
+    assert.ok(yaml.includes('strict-route: true'), 'strict-route 必须为 true 防止流量泄漏');
     assert.ok(yaml.includes('auto-route: true'), 'auto-route 必须为 true');
     assert.ok(yaml.includes('auto-detect-interface: true'), 'auto-detect-interface 必须为 true');
   });
