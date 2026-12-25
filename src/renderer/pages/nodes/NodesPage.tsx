@@ -10,7 +10,7 @@ import { useProfileStore } from '../../store/useProfileStore';
 import { useVirtualList } from '../../hooks/useVirtualList';
 import { getLatencyColor } from '../../styles/theme';
 import { getNodeCountry } from '../../../services/parser/country';
-import { getScopedAutoCandidates } from '../../../services/node/auto-select';
+import { getConvertibleAutoCandidates } from '../../../services/node/auto-select';
 import {
   nodesToMihomoYaml,
   nodesToShareUris,
@@ -54,6 +54,7 @@ export { formatDownloadSpeedText };
 
 export const NodesPage: React.FC<{ coreRunning: boolean }> = ({ coreRunning }) => {
   const pendingSelection = useProxyStore(s => s.pendingSelection);
+  const pendingRecovery = useProxyStore(s => s.pendingRecovery);
   const {
     nodes,
     groups,
@@ -178,7 +179,7 @@ export const NodesPage: React.FC<{ coreRunning: boolean }> = ({ coreRunning }) =
 
   // 严格对齐当前「所属订阅」作用域的优选候选池与当前实际优选节点
   const autoScopedCandidates = useMemo(
-    () => getScopedAutoCandidates(nodes, subscriptions, selectedSubId),
+    () => getConvertibleAutoCandidates(nodes, subscriptions, selectedSubId),
     [nodes, subscriptions, selectedSubId]
   );
   const fastestNode = isAutoSelected
@@ -503,6 +504,11 @@ export const NodesPage: React.FC<{ coreRunning: boolean }> = ({ coreRunning }) =
           {pendingSelection ? (
             <p role="status" className="mt-1 max-w-xs truncate text-xs text-blue-600 dark:text-blue-400">
               正在切换至 {pendingSelection.name}…
+            </p>
+          ) : pendingRecovery ? (
+            <p role="status" className="mt-1 max-w-md truncate text-xs text-amber-700 dark:text-amber-300"
+              title={`未能确认内核已恢复至 ${pendingRecovery.rollbackTo}，请重新选择或检查代理核心`}>
+              待恢复 · 未能确认内核已恢复至 {pendingRecovery.rollbackTo}
             </p>
           ) : !coreRunning && !isAutoSelected && selectedOutboundName && (
             <p role="status" className="mt-1 max-w-xs truncate text-xs text-amber-700 dark:text-amber-300"

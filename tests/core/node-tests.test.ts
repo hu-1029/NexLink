@@ -11,7 +11,12 @@ const initialProfiles = useProfileStore.getState();
 const oldWindow = globalThis.window;
 const state = useProxyStore.getState;
 const makeNode = (id: string): ProxyNode => ({
-  id, name: id, type: 'vless', server: id + '.example.com', port: 443,
+  id,
+  name: id,
+  type: 'vless',
+  server: id + '.example.com',
+  port: 443,
+  protocolConfig: { uuid: '11111111-2222-3333-4444-555555555555' },
 });
 
 function prepare(nodes: ProxyNode[], core: Record<string, unknown>) {

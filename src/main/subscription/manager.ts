@@ -8,7 +8,12 @@ import path from 'path';
 import { randomUUID } from 'node:crypto';
 import type { IpImport, IpSourcePreview, ProfileItem, ProxyNode, SubscriptionProgress } from '../../shared/types';
 import { resolveSelectedNodeName } from '../../shared/constants';
-import { deduplicateNodes } from '../../services/node/dedup';
+import {
+  buildLegacyNodeIdMigration,
+  aggregateNodes,
+  migrateProxyChainsNodeIds,
+  retainSubscriptionIds,
+} from '../../services/node/dedup';
 import { getScopedAutoCandidates } from '../../services/node/auto-select';
 import { canConvertNodeToMihomo, getNodeConversionError } from '../core/config-builder';
 import { StorageManager, storageManager } from '../storage/store';
@@ -335,7 +340,9 @@ export class SubscriptionManager {
           lastUpdateAt: now,
           updatedAt: localTimeStr,
           userInfo: fetchResult.userInfo,
-          nodes: fetchResult.nodes,
+          nodes: (current.nodesSourceRevision ?? 0) === revision
+            ? retainSubscriptionIds(fetchResult.nodes, current.nodes)
+            : fetchResult.nodes,
         });
         return skipSync ? { success: true } : this.applyUpdates([id]);
       } else {
@@ -730,23 +737,39 @@ export class SubscriptionManager {
     const existingNodes = this.storage.getNodes();
     const manualNodes = existingNodes.filter((n) => !n.subscriptionId);
 
-    // 基于指纹算法进行节点去重
+    // 基于指纹算法进行节点去重，并识别旧版因重名编号改写生成的历史 ID
     const previous = new Map(existingNodes.map(node => [node.id, node]));
-    const aggregated = deduplicateNodes([...subNodes, ...manualNodes]).map(node => {
-      const old = previous.get(node.id);
+    const rawAggregated = aggregateNodes([...subNodes, ...manualNodes]);
+    const idMigration = buildLegacyNodeIdMigration(existingNodes, rawAggregated);
+    const reverseMigration = new Map<string, ProxyNode>();
+    if (idMigration.size > 0) {
+      for (const [oldId, newId] of idMigration) {
+        const oldNode = previous.get(oldId);
+        if (oldNode) reverseMigration.set(newId, oldNode);
+      }
+    }
+    const aggregated = rawAggregated.map(node => {
+      const old = previous.get(node.id) ?? reverseMigration.get(node.id);
       if (!old || old.server !== node.server || old.port !== node.port ||
           JSON.stringify(old.protocolConfig) !== JSON.stringify(node.protocolConfig)) return node;
       return { ...node, delay: old.delay, delayMethod: old.delayMethod,
         delayTestedAt: old.delayTestedAt, downloadSpeed: old.downloadSpeed,
         downloadTest: old.downloadTest, isAlive: old.isAlive };
     });
-    // 先在候选节点上计算出站。内核确认之前，节点库、订阅快照和已选节点都保持原样。
+    // 先在候选节点上计算出站。内核确认之前，节点库、订阅快照、代理链和已选节点都保持原样。
     const state = this.storage.getState();
     const settings = this.storage.getSettings();
+    const migratedChains = migrateProxyChainsNodeIds(settings.proxyChains, idMigration);
+    const effectiveSettings = migratedChains.changed
+      ? { ...settings, proxyChains: migratedChains.chains }
+      : settings;
+    const migratedState = state.activeNodeId && idMigration.has(state.activeNodeId)
+      ? { ...state, activeNodeId: idMigration.get(state.activeNodeId)! }
+      : state;
     const oldActive = existingNodes.find(n => n.id === state.activeNodeId);
-    const scope = state.autoScopeSubId || 'all';
-    const isAuto = state.outboundMode === 'auto' || (!state.outboundMode && state.selectedNodeName === '⚡ 自动选择');
-    let nextState = this.storage.normalizeAutoSelection(state, oldActive, aggregated);
+    const scope = migratedState.autoScopeSubId || 'all';
+    const isAuto = migratedState.outboundMode === 'auto' || (!migratedState.outboundMode && migratedState.selectedNodeName === '⚡ 自动选择');
+    let nextState = this.storage.normalizeAutoSelection(migratedState, oldActive, aggregated);
     let selectedNodeName: string | undefined;
     let selection: { activeNodeId: string; selectedNodeName: string } | undefined;
     let preflightError: string | undefined;
@@ -760,12 +783,12 @@ export class SubscriptionManager {
         nextState = state;
         preflightError = `新订阅中没有可生成代理出站的有效节点${reason ? `：${reason}` : ''}`;
       } else {
-        selectedNodeName = resolveSelectedNodeName(aggregated, nextState, settings.proxyChains);
+        selectedNodeName = resolveSelectedNodeName(aggregated, nextState, effectiveSettings.proxyChains);
       }
     } else if (nextState.outboundMode === 'chain') {
-      selectedNodeName = resolveSelectedNodeName(aggregated, nextState, settings.proxyChains);
+      selectedNodeName = resolveSelectedNodeName(aggregated, nextState, effectiveSettings.proxyChains);
     } else {
-      const active = aggregated.find(n => n.id === state.activeNodeId)
+      const active = aggregated.find(n => n.id === migratedState.activeNodeId)
         ?? (oldActive && aggregated.find(n => n.name === oldActive.name && n.type === oldActive.type))
         ?? aggregated[0];
       selectedNodeName = active?.name || '';
@@ -779,7 +802,7 @@ export class SubscriptionManager {
     if (running && !error) {
       try {
         const result = await this.mihomo.hotReloadOrRestart({
-          nodes: aggregated, settings, selectedNodeName, preserveRunning: applying.size > 0,
+          nodes: aggregated, settings: effectiveSettings, selectedNodeName, preserveRunning: applying.size > 0,
         });
         if (!result.success) error = result.error || '内核拒绝了新配置';
       } catch (err) {
@@ -815,6 +838,23 @@ export class SubscriptionManager {
     }
     if (error) console.warn('[SubscriptionManager] 订阅列表变动后内核同步失败:', error);
 
+    // 若本次聚合迁移了旧版编号 ID，先提交代理链引用再落盘新节点库，避免中断后失配
+    if (idMigration.size > 0) {
+      const currentSettings = this.storage.getSettings();
+      const latestChains = currentSettings.proxyChains === settings.proxyChains
+        ? migratedChains
+        : migrateProxyChainsNodeIds(currentSettings.proxyChains, idMigration);
+      if (latestChains.changed && latestChains.chains) {
+        this.storage.saveSettings({ proxyChains: latestChains.chains });
+      }
+      // 保存选中项时使用即将提交的节点列表，防止自动优选重新选回旧 ID。
+      if (this.storage.getState() === state && migratedState.activeNodeId !== state.activeNodeId) {
+        this.storage.saveState(selection ?? {
+          activeNodeId: nextState.activeNodeId,
+          selectedNodeName: nextState.selectedNodeName,
+        }, aggregated);
+      }
+    }
     const saved = this.storage.saveNodesAsync(aggregated, this.storage.getExpectedCommit());
     if (this.storage.getState() === state) {
       if (nextState !== state) this.storage.syncAutoSelection(oldActive);

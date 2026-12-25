@@ -182,3 +182,126 @@ test('F02 范围 A 含不可转换节点时优先选同范围有效节点；全�
   assert.equal(reloaded.getState().activeNodeId, '');
   assert.equal(restart(dir).target, PAUSED_AUTO);
 });
+
+test('F02 渲染层恢复与后台同步尊重主进程空选中态，过滤不可转换节点并支持恢复与扩范围', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexlink-scope-hydrate-'));
+  const originalWindow = globalThis.window;
+  const proxy = useProxyStore.getState();
+  const profile = useProfileStore.getState();
+  t.after(() => {
+    useProxyStore.setState(proxy, true);
+    useProfileStore.setState(profile, true);
+    globalThis.window = originalWindow;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const badA: ProxyNode = {
+    id: 'A', name: 'A', subscriptionId: 'A', type: 'vmess', server: '127.0.0.1', port: 1,
+  };
+  const goodA: ProxyNode = {
+    id: 'A-good', name: 'A-good', subscriptionId: 'A', type: 'http', server: '127.0.0.1', port: 3,
+  };
+  const goodB: ProxyNode = {
+    id: 'B', name: 'B', subscriptionId: 'B', type: 'http', server: '127.0.0.1', port: 2,
+  };
+
+  const store = new StorageManager(dir);
+  store.saveSubscriptions([
+    { ...subs[0], nodes: [badA], nodeCount: 1 },
+    { ...subs[1], nodes: [goodB], nodeCount: 1 },
+  ]);
+  store.saveNodes([badA, goodB]);
+  store.saveState({ outboundMode: 'auto', autoScopeSubId: 'A', activeNodeId: 'A', selectedNodeName: 'A' });
+
+  const reopened = new StorageManager(dir);
+  const state = reopened.getState();
+  assert.deepEqual(state, { outboundMode: 'auto', autoScopeSubId: 'A', activeNodeId: '', selectedNodeName: '' });
+  assert.equal(restart(dir).target, PAUSED_AUTO);
+
+  // 1) 重启恢复：主进程返回空选中状态，且仅剩不可转换节点 A
+  const ui = useProxyStore.getState;
+  useProfileStore.getState().setSubscriptions(reopened.getSubscriptions());
+  ui().setNodes(reopened.getNodes());
+  ui().hydrateActiveNode(state.activeNodeId || '', state.selectedNodeName, state.outboundMode, state.autoScopeSubId);
+  assert.equal(ui().activeOutboundMode, 'auto');
+  assert.equal(ui().autoScopeSubId, 'A');
+  assert.equal(ui().activeNodeId, '');
+  assert.equal(ui().selectedOutboundName, '');
+
+  // 即使收到指向坏节点 A 的旧状态，也不得将其选为活跃节点
+  ui().hydrateActiveNode('A', 'A', 'auto', 'A');
+  assert.equal(ui().activeNodeId, '');
+  assert.equal(ui().selectedOutboundName, '');
+
+  // 2) 空范围/仅有坏节点时，巡检与手动优选均不探测也不切换至 B
+  const probes: string[] = [];
+  const switches: string[] = [];
+  (globalThis as any).window = { nexlinkAPI: {
+    storage: {
+      saveNodes: async (list: ProxyNode[]) => store.saveNodes(list),
+      saveState: async (st: typeof selected) => store.saveState(st),
+    },
+    core: {
+      getStatus: async () => ({ running: true }),
+      testNodeDelay: async (node: ProxyNode) => { probes.push(node.name); return 18; },
+      selectNode: async (_group: string, name: string) => { switches.push(name); return true; },
+    },
+  } };
+  await ui().runAutoSelectCheck({ reason: 'interval', coreRunning: true });
+  await ui().runAutoSelectCheck({ reason: 'manual', coreRunning: true });
+  assert.deepEqual(probes, []);
+  assert.deepEqual(switches, []);
+
+  // 3) 后台同步：即便 A 列表已出现有效节点，只要主进程明确返回空选中态，界面仍保持暂停
+  const withGoodA = [badA, goodA, goodB];
+  useProfileStore.getState().setSubscriptions([
+    { ...subs[0], nodes: [badA, goodA], nodeCount: 2 },
+    { ...subs[1], nodes: [goodB], nodeCount: 1 },
+  ]);
+  ui().setNodes(withGoodA);
+  assert.equal(ui().activeNodeId, '');
+  ui().hydrateActiveNode('', '', 'auto', 'A');
+  assert.equal(ui().activeNodeId, '');
+  assert.equal(ui().selectedOutboundName, '');
+
+  // 4) 混合坏节点与有效节点时，手动优选只探测有效节点 A-good
+  await ui().runAutoSelectCheck({ reason: 'manual', coreRunning: true });
+  assert.deepEqual(probes, ['A-good']);
+  assert.deepEqual(switches, ['A-good']);
+  assert.equal(ui().activeNodeId, 'A-good');
+
+  // 5) 恢复有效 A 后由主进程推送非空状态，界面同步解除暂停
+  ui().hydrateActiveNode('', '', 'auto', 'A');
+  assert.equal(ui().activeNodeId, '');
+  store.saveSubscriptions([
+    { ...subs[0], nodes: [goodA], nodeCount: 1 },
+    { ...subs[1], nodes: [goodB], nodeCount: 1 },
+  ]);
+  store.saveNodes([goodA, goodB]);
+  await new SubscriptionManager(store, { getStatus: () => ({ running: false }) } as unknown as MihomoProcessManager)
+    .reaggregateAndSyncCore();
+  const recovered = store.getState();
+  assert.equal(recovered.activeNodeId, 'A-good');
+  useProfileStore.getState().setSubscriptions(store.getSubscriptions());
+  ui().setNodes(store.getNodes());
+  ui().hydrateActiveNode(recovered.activeNodeId || '', recovered.selectedNodeName, recovered.outboundMode, recovered.autoScopeSubId);
+  assert.equal(ui().activeNodeId, 'A-good');
+  assert.equal(ui().selectedOutboundName, 'A-good');
+
+  // 6) 再次回到仅有坏节点暂停态后，用户主动切换到全部并测通，应切到有效 B 并持久化
+  ui().setNodes([badA, goodB]);
+  ui().hydrateActiveNode('', '', 'auto', 'A');
+  assert.equal(ui().activeNodeId, '');
+  probes.length = 0;
+  switches.length = 0;
+  ui().setSubscriptionFilter('all');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(probes, ['B']);
+  assert.deepEqual(switches, ['B']);
+  assert.equal(ui().autoScopeSubId, 'all');
+  assert.equal(ui().activeNodeId, 'B');
+  assert.deepEqual(restart(dir), {
+    state: { outboundMode: 'auto', autoScopeSubId: 'all', activeNodeId: 'B', selectedNodeName: 'B' },
+    target: 'B',
+  });
+});

@@ -20,6 +20,9 @@ export const PROXY_GROUP_CHAIN = '🔗 链式代理';
 export const PAUSED_AUTO = '⏸ 优选范围不可用';
 export const PAUSED_CHAIN = '⏸ 代理链不可用';
 
+export const ROLLBACK_CONFIRMED_MARKER = '（内核已恢复原出站）';
+export const ROLLBACK_UNCONFIRMED_MESSAGE = '切换失败，无法确认原出站已恢复，请检查代理核心。';
+
 export const RESERVED_PROXY_GROUP_NAMES: ReadonlySet<string> = new Set<string>([
   'DIRECT',
   'REJECT',

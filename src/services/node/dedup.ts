@@ -2,7 +2,7 @@
  * 节点智能去重与命名冲突处理
  */
 
-import type { ProxyNode } from '../../shared/types';
+import type { ProxyChain, ProxyNode } from '../../shared/types';
 import { RESERVED_PROXY_GROUP_NAMES } from '../../shared/constants';
 import { generateDeterministicNodeId } from './node-utils';
 
@@ -90,10 +90,17 @@ export function createNodeNameAllocator(usedNames: Set<string>) {
   };
 }
 
-/**
- * 智能去重节点数组，并在同名节点间添加递增编号后缀
- */
+/** 新导入的节点沿用旧版编号公式，相同输入产生相同的名称、顺序和 ID。 */
 export function deduplicateNodes(nodes: ProxyNode[], existingNodes: ProxyNode[] = []): ProxyNode[] {
+  return allocateNodes(nodes, existingNodes, 'import');
+}
+
+/** 订阅快照已有自己的节点 ID。跨来源合并只调整显示名，避免其他订阅改变链引用。 */
+export function aggregateNodes(nodes: ProxyNode[], existingNodes: ProxyNode[] = []): ProxyNode[] {
+  return allocateNodes(nodes, existingNodes, 'aggregate');
+}
+
+function allocateNodes(nodes: ProxyNode[], existingNodes: ProxyNode[], mode: 'import' | 'aggregate'): ProxyNode[] {
   const seenFingerprints = new Set<string>();
   const seenIds = new Set<string>();
   const seenNames = new Set<string>(RESERVED_PROXY_GROUP_NAMES);
@@ -117,8 +124,9 @@ export function deduplicateNodes(nodes: ProxyNode[], existingNodes: ProxyNode[] 
     seenFingerprints.add(fp);
 
     const finalName = allocateName(node.name);
-    // 显示编号会随其他订阅增删改名变化，节点 ID 必须与显示编号解耦，仅在缺失或真实 ID 冲突时按稳定指纹分配
-    let finalId = node.id;
+    let finalId = mode === 'import' && finalName !== node.name
+      ? generateDeterministicNodeId(node.type, node.server, node.port, fp, finalName, node.subscriptionId)
+      : node.id;
     if (!finalId || seenIds.has(finalId)) {
       finalId = generateDeterministicNodeId(node.type, node.server, node.port, fp, node.name, node.subscriptionId);
     }
@@ -135,4 +143,100 @@ export function deduplicateNodes(nodes: ProxyNode[], existingNodes: ProxyNode[] 
   }
 
   return result;
+}
+
+const LEGACY_SUFFIX_RE = / \(\d+\)$/;
+
+// 指纹包含订阅归属。重复项标为歧义，两条迁移路径都不能猜测对应关系。
+function uniqueByFingerprint(nodes: ProxyNode[]) {
+  const index = new Map<string, ProxyNode | null>();
+  for (const node of nodes) {
+    const fp = getNodeFingerprint(node);
+    index.set(fp, index.has(fp) ? null : node);
+  }
+  return index;
+}
+
+/**
+ * 计算旧版（将显示编号写入 node.id）到新版稳定 ID 的严格 1:1 迁移映射。
+ * 仅在同时满足以下条件时生成映射：
+ * 1. 旧 ID 在新节点集中已不存在；
+ * 2. 同订阅归属且同完整指纹在旧集与新集中各自恰好只有 1 条记录（双向唯一）；
+ * 3. 旧 ID 精确等于旧版按带后缀名称生成的确定性 ID，避免误迁已删除或人工改动的引用。
+ */
+export function buildLegacyNodeIdMigration(
+  previousNodes: ProxyNode[],
+  nextNodes: ProxyNode[]
+): Map<string, string> {
+  const migration = new Map<string, string>();
+  const nextIds = new Set(nextNodes.map(node => node.id));
+  if (!previousNodes.some(node => node.id && !nextIds.has(node.id))) return migration;
+  const nextByFp = uniqueByFingerprint(nextNodes);
+  for (const [fp, oldNode] of uniqueByFingerprint(previousNodes)) {
+    if (!oldNode?.id || nextIds.has(oldNode.id)) continue;
+    const target = nextByFp.get(fp);
+    if (!target?.id) continue;
+    const legacyId = generateDeterministicNodeId(
+      oldNode.type,
+      oldNode.server,
+      oldNode.port,
+      fp,
+      oldNode.name,
+      oldNode.subscriptionId
+    );
+    const hadLegacySuffix = oldNode.name !== target.name || LEGACY_SUFFIX_RE.test(oldNode.name);
+    if (oldNode.id === legacyId && hadLegacySuffix) {
+      migration.set(oldNode.id, target.id);
+    }
+  }
+
+  return migration;
+}
+
+// 同源刷新可能新增、移除或重排同名节点。只比较同一订阅的两份快照，
+// 即使编号已在上一次刷新时消失，也要保留首次导入时分配的 ID。
+export function retainSubscriptionIds(incoming: ProxyNode[], previous?: ProxyNode[]): ProxyNode[] {
+  if (!previous?.length) return incoming;
+  const occupied = new Set(incoming.map(node => node.id));
+  if (!previous.some(node => node.id && !occupied.has(node.id))) return incoming;
+  const byFingerprint = uniqueByFingerprint(previous);
+  const replacements = new Map<ProxyNode, string>();
+  for (const [fp, node] of uniqueByFingerprint(incoming)) {
+    const old = byFingerprint.get(fp);
+    if (!node || !old?.id || occupied.has(old.id)) continue;
+    if (old.name.replace(LEGACY_SUFFIX_RE, '') !== node.name.replace(LEGACY_SUFFIX_RE, '')) continue;
+    occupied.add(old.id);
+    replacements.set(node, old.id);
+  }
+  if (!replacements.size) return incoming;
+  return incoming.map(node => {
+    const id = replacements.get(node);
+    return id ? { ...node, id } : node;
+  });
+}
+
+export function migrateProxyChainsNodeIds(
+  chains: ProxyChain[] | undefined,
+  migration: Map<string, string>
+): { chains: ProxyChain[] | undefined; changed: boolean } {
+  if (!Array.isArray(chains) || migration.size === 0) {
+    return { chains, changed: false };
+  }
+  let changed = false;
+  const nextChains = chains.map(chain => {
+    if (!Array.isArray(chain.nodeIds)) return chain;
+    let chainChanged = false;
+    const nextNodeIds = chain.nodeIds.map(id => {
+      const mapped = migration.get(id);
+      if (mapped && mapped !== id) {
+        chainChanged = true;
+        return mapped;
+      }
+      return id;
+    });
+    if (!chainChanged) return chain;
+    changed = true;
+    return { ...chain, nodeIds: nextNodeIds };
+  });
+  return { chains: changed ? nextChains : chains, changed };
 }

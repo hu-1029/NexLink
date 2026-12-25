@@ -1,4 +1,5 @@
 import type { ProfileItem, ProxyNode } from '../../shared/types';
+import { proxyNodeToMihomo } from '../converter/mihomo-generator';
 import { isValidPort, isValidServer } from './node-utils';
 
 export const DEFAULT_AUTO_SELECT_INTERVAL_MS = 2 * 60 * 1000; // 2 分钟自动巡检一次
@@ -31,6 +32,33 @@ export function getScopedAutoCandidates(
 
   if (!enabledSubIds.has(scopeSubId)) return [];
   return validNodes.filter((n) => n.subscriptionId === scopeSubId);
+}
+
+export function getNodeConversionError(node: ProxyNode): string | undefined {
+  if (!node.server || !node.port || !isValidServer(node.server) || !isValidPort(node.port)) {
+    return `非法参数坏节点 (${node.server}:${node.port})`;
+  }
+  try {
+    proxyNodeToMihomo(node);
+    return undefined;
+  } catch (err: unknown) {
+    return err instanceof Error ? err.message : String(err);
+  }
+}
+
+export function canConvertNodeToMihomo(node: ProxyNode): boolean {
+  return getNodeConversionError(node) === undefined;
+}
+
+/**
+ * 筛选作用域内真正可生成 Mihomo 出站的优选候选节点，供主进程与渲染层共用。
+ */
+export function getConvertibleAutoCandidates(
+  nodes: ProxyNode[],
+  subscriptions: ProfileItem[],
+  scopeSubId: string = 'all'
+): ProxyNode[] {
+  return getScopedAutoCandidates(nodes, subscriptions, scopeSubId).filter(canConvertNodeToMihomo);
 }
 
 // 刷新、重启和界面恢复共用同一范围。空范围保持空选，不能从聚合池补位。

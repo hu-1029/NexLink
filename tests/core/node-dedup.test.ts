@@ -10,7 +10,7 @@ import { buildSpeedTestMihomoConfig } from '../../src/main/services/speed-tester
 import { DEFAULT_SETTINGS, StorageManager } from '../../src/main/storage/store';
 import { importIpNodes } from '../../src/main/subscription/ip-nodes';
 import { SubscriptionManager } from '../../src/main/subscription/manager';
-import { createNodeNameAllocator, deduplicateNodes, getNodeFingerprint } from '../../src/services/node/dedup';
+import { aggregateNodes, createNodeNameAllocator, deduplicateNodes, getNodeFingerprint, retainSubscriptionIds } from '../../src/services/node/dedup';
 import { generateDeterministicNodeId } from '../../src/services/node/node-utils';
 import { RESERVED_PROXY_GROUP_NAMES } from '../../src/shared/constants';
 import type { ProxyNode } from '../../src/shared/types';
@@ -32,12 +32,27 @@ test('F10 已有编号有空缺时从最小可用编号开始，显式后缀按�
   assert.deepEqual(deduplicateNodes(incoming, existing), result);
 });
 
+test('F10 首次导入同名节点与旧版 ID 逐项相同，重新解析保留已有快照引用', () => {
+  const input = Array.from({ length: 2000 }, (_, i) => node('Shared', 1000 + i));
+  const imported = deduplicateNodes(input);
+  const expected = input.map((n, i) => {
+    if (!i) return n;
+    const name = 'Shared (' + (i + 1) + ')';
+    return { ...n, name, id: generateDeterministicNodeId(n.type, n.server, n.port, getNodeFingerprint(n), name, n.subscriptionId) };
+  });
+  assert.deepEqual(imported, expected);
+  const snapshot = aggregateNodes(input);
+  assert.deepEqual(retainSubscriptionIds(imported, snapshot), snapshot);
+  assert.deepEqual(retainSubscriptionIds(imported, imported), imported);
+  assert.deepEqual(retainSubscriptionIds(imported, snapshot.map(n => ({ ...n, subscriptionId: 'B' }))), imported);
+});
+
 test('F10 相同指纹不占用名称或编号，跨订阅同地址保留，重名编号不改变稳定 ID', () => {
   const existing = [node('旧节点', 80)];
   const input = [
     node('新', 80), node('新', 81), node('新', 81), node('新', 81, 'B'), node('新', 82),
   ];
-  const result = deduplicateNodes(input, existing);
+  const result = aggregateNodes(input, existing);
   assert.deepEqual(result.map(n => [n.name, n.port, n.subscriptionId]), [
     ['新', 81, 'A'], ['新 (2)', 81, 'B'], ['新 (3)', 82, 'A'],
   ]);
@@ -54,8 +69,8 @@ test('F10 相同指纹不占用名称或编号，跨订阅同地址保留，重�
     ...collidingA,
     protocolConfig: { uuid: 'u1', network: 'ws', ws: { path: '/b' } },
   };
-  const withOtherSub = deduplicateNodes([node('同名', 80, 'X'), collidingA, collidingB]);
-  const withoutOtherSub = deduplicateNodes([collidingA, collidingB]);
+  const withOtherSub = aggregateNodes([node('同名', 80, 'X'), collidingA, collidingB]);
+  const withoutOtherSub = aggregateNodes([collidingA, collidingB]);
   assert.notEqual(withOtherSub[1].id, withOtherSub[2].id);
   assert.deepEqual(
     withOtherSub.slice(1).map(n => n.id),

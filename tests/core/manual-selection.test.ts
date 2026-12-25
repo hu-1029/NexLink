@@ -12,7 +12,7 @@ import { NodesPage } from '../../src/renderer/pages/nodes/NodesPage';
 import { MihomoProcessManager } from '../../src/main/core/mihomo-process';
 import { DEFAULT_SETTINGS } from '../../src/main/storage/store';
 import { isolateCoreNetwork } from '../fixtures/isolate-core-network';
-import { PROXY_GROUP_SELECT } from '../../src/shared/constants';
+import { PAUSED_AUTO, PAUSED_CHAIN, PROXY_GROUP_SELECT } from '../../src/shared/constants';
 import type { ProxyNode } from '../../src/shared/types';
 
 const state = useProxyStore.getState;
@@ -37,7 +37,7 @@ function setup(t: TestContext) {
   });
   useProxyStore.setState({
     nodes, chains: [chain], activeNodeId: 'A', selectedOutboundName: 'A',
-    activeChainId: '', activeOutboundMode: 'node',
+    activeChainId: '', activeOutboundMode: 'node', pendingRecovery: null,
   });
   const saved: { activeNodeId: string; selectedNodeName: string; activeChainId?: string }[] = [];
   const core = {
@@ -293,5 +293,320 @@ test('F06 迟到的 B 成功且 C 等待状态查询期间失败或被拒，仍�
     assert.equal(state().activeNodeId, 'A', mode);
     assert.deepEqual(saved, [], mode);
     assert.deepEqual(Object.values(selected), ['A', 'A'], mode);
+    assert.equal(state().pendingRecovery, null, mode);
+  }
+});
+
+test('F06 迟到的 B 生效且 C 读取策略组超时时，恢复并读回两个组（覆盖普通节点与链式出站）', async t => {
+  const secondChain = { id: 'chain2', name: 'Second', nodeIds: ['A', 'C'], enabled: true, createdAt: 2 };
+  const cases = [
+    {
+      label: '优选暂停 -> B -> C',
+      mode: 'auto' as const,
+      baselineName: PAUSED_AUTO,
+      baselineChainId: '',
+      firstTarget: () => state().setActiveNodeId('B'),
+      lastTarget: () => state().setActiveNodeId('C'),
+      midName: 'B',
+    },
+    {
+      label: '代理链暂停 -> B -> C',
+      mode: 'chain' as const,
+      baselineName: PAUSED_CHAIN,
+      baselineChainId: 'missing-chain',
+      firstTarget: () => state().setActiveNodeId('B'),
+      lastTarget: () => state().setActiveNodeId('C'),
+      midName: 'B',
+    },
+    {
+      label: '普通节点 A -> B -> C',
+      mode: 'node' as const,
+      baselineName: 'A',
+      baselineChainId: '',
+      firstTarget: () => state().setActiveNodeId('B'),
+      lastTarget: () => state().setActiveNodeId('C'),
+      midName: 'B',
+    },
+    {
+      label: '链式出站 🔗 Demo -> B -> C',
+      mode: 'chain' as const,
+      baselineName: '🔗 Demo',
+      baselineChainId: chain.id,
+      firstTarget: () => state().setActiveNodeId('B'),
+      lastTarget: () => state().setActiveNodeId('C'),
+      midName: 'B',
+    },
+    {
+      label: '链式出站 🔗 Demo -> 🔗 Second -> C',
+      mode: 'chain' as const,
+      baselineName: '🔗 Demo',
+      baselineChainId: chain.id,
+      firstTarget: () => state().setActiveChain(secondChain),
+      lastTarget: () => state().setActiveNodeId('C'),
+      midName: '🔗 Second',
+    },
+  ];
+
+  for (const c of cases) {
+    const { core, saved } = setup(t);
+    const displayName = c.baselineName === PAUSED_AUTO ? ''
+      : c.baselineName === PAUSED_CHAIN ? '🔗 Missing' : c.baselineName;
+    useProxyStore.setState({
+      chains: [chain, secondChain],
+      activeOutboundMode: c.mode,
+      activeNodeId: c.mode === 'node' ? 'A' : '',
+      activeChainId: c.baselineChainId,
+      selectedOutboundName: displayName,
+    });
+    const { manager, api, selected } = simulatedCore();
+    selected[PROXY_GROUP_SELECT] = c.baselineName;
+    selected.GLOBAL = c.baselineName;
+    const entered = deferred();
+    const release = deferred();
+    const statusWait = deferred();
+    let statusCalls = 0;
+    let timedOut = false;
+    const verifiedReads: string[] = [];
+
+    api.getProxyGroup = async group => {
+      if (statusCalls === 2 && !timedOut && group === 'GLOBAL') {
+        timedOut = true;
+        throw new Error('模拟读取 GLOBAL 超时');
+      }
+      if (timedOut) verifiedReads.push(group);
+      return { now: selected[group] };
+    };
+    api.selectProxy = async (group, name) => {
+      if (name === c.midName && group === 'GLOBAL') {
+        entered.resolve(true);
+        await release.promise;
+      }
+      selected[group] = name;
+      return true;
+    };
+    core.getStatus = async () => {
+      if (++statusCalls === 2) await statusWait.promise;
+      return { running: true, state: 'running' };
+    };
+    core.selectNode = manager.selectOutbound.bind(manager);
+
+    const first = c.firstTarget();
+    await entered.promise;
+    const last = c.lastTarget();
+    release.resolve(true);
+    await first;
+    state().hydrateActiveNode(state().activeNodeId, displayName, c.mode, 'all', c.baselineChainId);
+    statusWait.resolve(true);
+    await last;
+
+    assert.equal(timedOut, true, c.label);
+    assert.deepEqual(verifiedReads.sort(), ['GLOBAL', PROXY_GROUP_SELECT].sort(), c.label);
+    assert.equal(state().selectedOutboundName, displayName, c.label);
+    assert.equal(state().activeOutboundMode, c.mode, c.label);
+    assert.equal(state().activeChainId, c.baselineChainId, c.label);
+    assert.equal(state().pendingRecovery, null, c.label);
+    assert.deepEqual(saved, [], c.label);
+    assert.deepEqual(Object.values(selected), [c.baselineName, c.baselineName], c.label);
+  }
+});
+
+test('F06 读组或回滚读回无法确认恢复时保留待恢复状态并提示，后续重试确认后清除', async t => {
+  for (const scenario of ['persistent-read-timeout', 'verify-mismatch', 'chain-persistent-timeout', 'ipc-false'] as const) {
+    const { core, saved } = setup(t);
+    const isChain = scenario === 'chain-persistent-timeout';
+    const baselineName = isChain ? '🔗 Demo' : 'A';
+    const baselineChainId = isChain ? chain.id : '';
+    useProxyStore.setState({
+      activeOutboundMode: isChain ? 'chain' : 'node',
+      activeNodeId: isChain ? '' : 'A',
+      activeChainId: baselineChainId,
+      selectedOutboundName: baselineName,
+    });
+    const { manager, api, selected } = simulatedCore();
+    selected[PROXY_GROUP_SELECT] = baselineName;
+    selected.GLOBAL = baselineName;
+    const entered = deferred();
+    const release = deferred();
+    const statusWait = deferred();
+    let statusCalls = 0;
+    let blockRead = true;
+
+    api.getProxyGroup = async group => {
+      if (scenario === 'verify-mismatch' && statusCalls >= 2 && group === 'GLOBAL') {
+        return { now: 'B' };
+      }
+      if (blockRead && scenario !== 'verify-mismatch' && statusCalls >= 2 && group === 'GLOBAL') {
+        throw new Error('模拟持续读取超时');
+      }
+      return { now: selected[group] };
+    };
+    api.selectProxy = async (group, name) => {
+      if (name === 'B' && group === 'GLOBAL') {
+        entered.resolve(true);
+        await release.promise;
+      }
+      if (scenario === 'verify-mismatch' && name === 'C') return false;
+      selected[group] = name;
+      return true;
+    };
+    core.getStatus = async () => {
+      if (++statusCalls === 2) await statusWait.promise;
+      return { running: true, state: 'running' };
+    };
+    core.selectNode = async (group, name, options?: { rollbackTo?: string }) => {
+      if (scenario === 'ipc-false' && statusCalls >= 2 && name === 'C') return false;
+      return manager.selectOutbound(group, name, options);
+    };
+
+    const first = state().setActiveNodeId('B');
+    await entered.promise;
+    const last = state().setActiveNodeId('C');
+    release.resolve(true);
+    await first;
+    statusWait.resolve(true);
+    await last;
+
+    assert.equal(state().selectedOutboundName, baselineName, scenario);
+    state().hydrateActiveNode(state().activeNodeId, baselineName, state().activeOutboundMode, 'all', baselineChainId);
+    assert.deepEqual(state().pendingRecovery, { name: 'B', rollbackTo: baselineName }, scenario);
+    assert.deepEqual(saved, [], scenario);
+
+    const initial = useProxyStore.getInitialState();
+    const backup = { ...initial };
+    try {
+      Object.assign(initial, state(), { selectedGroupId: isChain ? 'chain' : 'proxy' });
+      const markup = renderToStaticMarkup(createElement(NodesPage, { coreRunning: true }));
+      assert.match(markup, new RegExp(`待恢复 · 未能确认内核已恢复至 ${baselineName}`));
+    } finally {
+      Object.assign(initial, backup);
+    }
+
+    // 恢复正常后再次选择原出站，必须带 rollbackTo 成功切回并清除待恢复状态
+    blockRead = false;
+    api.getProxyGroup = async group => ({ now: selected[group] });
+    const receivedRollback: (string | undefined)[] = [];
+    core.selectNode = async (group, name, options?: { rollbackTo?: string }) => {
+      receivedRollback.push(options?.rollbackTo);
+      return manager.selectOutbound(group, name, options);
+    };
+    if (isChain) await state().setActiveChain(chain);
+    else await state().setActiveNodeId('A');
+    assert.deepEqual(receivedRollback, [baselineName], scenario);
+    assert.equal(state().pendingRecovery, null, scenario);
+    assert.deepEqual(Object.values(selected), [baselineName, baselineName], scenario);
+  }
+});
+
+test('F06 迟到的 B 在 C 提前中止后生效，若回退未确认则保留待恢复状态', async t => {
+  const { core } = setup(t);
+  const entered = deferred();
+  const release = deferred();
+  const statusWait = deferred();
+  let statusCalls = 0;
+
+  core.getStatus = async () => {
+    if (++statusCalls === 2) {
+      await statusWait.promise;
+      throw new Error('状态查询失败');
+    }
+    return { running: true, state: 'running' };
+  };
+  core.selectNode = async (_group, name) => {
+    if (name === 'B') {
+      entered.resolve(true);
+      await release.promise;
+      return true;
+    }
+    throw new Error('回滚超时');
+  };
+
+  const first = state().setActiveNodeId('B');
+  await entered.promise;
+  const last = state().setActiveNodeId('C');
+  statusWait.resolve(true);
+  await last;
+  release.resolve(true);
+  await first;
+
+  assert.equal(state().selectedOutboundName, 'A');
+  assert.deepEqual(state().pendingRecovery, { name: 'B', rollbackTo: 'A' });
+});
+
+test('F06 真实 Mihomo 回环：普通节点与链式出站在读组超时一次后均回到原出站', async t => {
+  const resources = path.resolve('resources');
+  if (process.platform !== 'win32' || !['mihomo/mihomo.exe', 'rules/geosite.dat', 'rules/geoip.metadb']
+    .every(file => fs.existsSync(path.join(resources, file)))) return t.skip('需要 Windows 内核及规则资源');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexlink-f06-'));
+  const manager = new MihomoProcessManager();
+  t.after(async () => {
+    await manager.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  manager.initialize(dir, resources);
+  Object.assign(manager, { tunPrereqCheckHook: async () => ({ serviceReady: false, isAdmin: false, driverOk: true }) });
+  const [mixedPort, apiPort] = await Promise.all([freePort(), freePort()]);
+  const settings = { ...DEFAULT_SETTINGS, mixedPort, apiPort, proxyChains: [chain],
+    systemProxy: false, tunMode: false, allowLan: false, mode: 'global' as const };
+  const started = await manager.start({ nodes, selectedNodeName: 'A', settings });
+  assert.ok(started.success, started.error);
+
+  const api = manager.getApiClient();
+  const originalGet = api.getProxyGroup.bind(api);
+  const originalSelect = api.selectProxy.bind(api);
+  const readBoth = () => Promise.all([PROXY_GROUP_SELECT, 'GLOBAL'].map(async g => (await originalGet(g)).now));
+
+  for (const mode of ['node', 'chain'] as const) {
+    const baselineName = mode === 'chain' ? '🔗 Demo' : 'A';
+    const baselineChainId = mode === 'chain' ? chain.id : '';
+    const midName = mode === 'chain' ? 'A' : 'B';
+    const midId = midName;
+    if (mode === 'chain') assert.equal(await manager.selectOutbound(PROXY_GROUP_SELECT, baselineName), true);
+    assert.deepEqual(await readBoth(), [baselineName, baselineName]);
+
+    const { core, saved } = setup(t);
+    useProxyStore.setState({
+      activeOutboundMode: mode,
+      activeNodeId: mode === 'node' ? 'A' : '',
+      activeChainId: baselineChainId,
+      selectedOutboundName: baselineName,
+    });
+    const entered = deferred();
+    const release = deferred();
+    const statusWait = deferred();
+    let statusCalls = 0;
+    let timedOut = false;
+
+    api.getProxyGroup = async group => {
+      if (statusCalls === 2 && !timedOut && group === 'GLOBAL') {
+        timedOut = true;
+        throw new Error('模拟读取 GLOBAL 超时');
+      }
+      return originalGet(group);
+    };
+    api.selectProxy = async (group, name) => {
+      if (name === midName && group === 'GLOBAL') {
+        entered.resolve(true);
+        await release.promise;
+      }
+      return originalSelect(group, name);
+    };
+    core.getStatus = async () => {
+      if (++statusCalls === 2) await statusWait.promise;
+      return manager.getStatus();
+    };
+    core.selectNode = manager.selectOutbound.bind(manager);
+
+    const first = state().setActiveNodeId(midId);
+    await entered.promise;
+    const last = state().setActiveNodeId('C');
+    release.resolve(true);
+    await first;
+    statusWait.resolve(true);
+    await last;
+
+    assert.equal(timedOut, true, mode);
+    assert.deepEqual([state().selectedOutboundName, state().pendingRecovery, ...await readBoth()],
+      [baselineName, null, baselineName, baselineName], mode);
+    assert.deepEqual(saved, [], mode);
   }
 });
