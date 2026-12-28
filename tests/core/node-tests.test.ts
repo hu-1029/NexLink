@@ -1,7 +1,10 @@
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { NetworkTester } from '../../src/main/services/network-tester';
 import { isDownloadResponse } from '../../src/main/services/speed-tester';
+import { NodesPage } from '../../src/renderer/pages/nodes/NodesPage';
 import { useProfileStore } from '../../src/renderer/store/useProfileStore';
 import { useProxyStore } from '../../src/renderer/store/useProxyStore';
 import type { ProxyNode } from '../../src/shared/types';
@@ -34,6 +37,32 @@ function deferred<T>() {
   const promise = new Promise<T>(done => { resolve = done; });
   return { promise, resolve };
 }
+
+it('节点列表重新挂载时恢复本次会话的排序，新会话恢复默认顺序', t => {
+  // 服务端渲染时 Zustand 从初始快照读取节点。
+  const snapshot = useProxyStore.getInitialState();
+  const previousNodes = snapshot.nodes;
+  t.after(() => {
+    snapshot.nodes = previousNodes;
+    globalThis.window = oldWindow;
+  });
+  snapshot.nodes = [
+    { ...makeNode('slow-node'), delay: 300 },
+    { ...makeNode('fast-node'), delay: 50 },
+  ];
+  const session = new Map([['nodes.sortBy', 'delay-asc']]);
+  (globalThis as any).window = { sessionStorage: { getItem: (key: string) => session.get(key) ?? null } };
+  const render = () => renderToStaticMarkup(createElement(NodesPage, { coreRunning: false }));
+
+  const restored = render();
+  assert.match(restored, /value="delay-asc" selected/);
+  assert.match(restored, />fast-node<.*>slow-node</s);
+
+  session.clear();
+  const restarted = render();
+  assert.match(restarted, /value="default" selected/);
+  assert.match(restarted, />slow-node<.*>fast-node</s);
+});
 
 describe('节点延迟与下载测速', () => {
   afterEach(() => {

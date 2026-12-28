@@ -52,6 +52,25 @@ import { ProxyChainModal } from './ProxyChainModal';
 
 export { formatDownloadSpeedText };
 
+const SORT_KEY = 'nodes.sortBy';
+const SORT_OPTIONS = [
+  { value: 'default', label: '默认排序' },
+  { value: 'delay-asc', label: '延迟：从低到高' },
+  { value: 'delay-desc', label: '延迟：从高到低' },
+  { value: 'speed-desc', label: '下载速度：从高到低' },
+  { value: 'name-asc', label: '节点名称：A - Z' },
+] as const;
+type SortOption = (typeof SORT_OPTIONS)[number]['value'];
+
+function readSessionSort(): SortOption {
+  try {
+    const saved = window.sessionStorage.getItem(SORT_KEY);
+    return SORT_OPTIONS.find(option => option.value === saved)?.value ?? 'default';
+  } catch {
+    return 'default';
+  }
+}
+
 export const NodesPage: React.FC<{ coreRunning: boolean }> = ({ coreRunning }) => {
   const pendingSelection = useProxyStore(s => s.pendingSelection);
   const pendingRecovery = useProxyStore(s => s.pendingRecovery);
@@ -151,12 +170,20 @@ export const NodesPage: React.FC<{ coreRunning: boolean }> = ({ coreRunning }) =
   const selectedSubId = subscriptionFilter;
   const setSelectedSubId = setSubscriptionFilter;
   const [searchQuery, setSearchQuery] = useState('');
-  type SortOption = 'default' | 'delay-asc' | 'delay-desc' | 'speed-desc' | 'name-asc';
-  const [sortBy, setSortBy] = useState<SortOption>('default');
+  const [sortBy, setSortBy] = useState(readSessionSort);
   const [protocolFilter, setProtocolFilter] = useState('all');
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
   const [speedRequest, setSpeedRequest] = useState<{ id?: string } | null>(null);
   const [inspectNode, setInspectNode] = useState<ProxyNode | null>(null);
+
+  const handleSortChange = (value: SortOption) => {
+    setSortBy(value);
+    try {
+      window.sessionStorage.setItem(SORT_KEY, value);
+    } catch {
+      // 会话存储不可用时，当前页面仍可正常排序。
+    }
+  };
 
   // 链式代理编辑/创建弹窗状态
   const [isChainModalOpen, setIsChainModalOpen] = useState(false);
@@ -753,14 +780,12 @@ export const NodesPage: React.FC<{ coreRunning: boolean }> = ({ coreRunning }) =
           <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" />
           <select
             value={sortBy}
-            onChange={(e) => setSortBy(e.target.value as SortOption)}
+            onChange={(e) => handleSortChange(e.target.value as SortOption)}
             className="px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-white/5 border border-slate-200/60 dark:border-white/10 text-xs font-medium text-slate-700 dark:text-slate-300 focus:outline-none cursor-pointer"
           >
-            <option value="default">默认排序</option>
-            <option value="delay-asc">延迟：从低到高</option>
-            <option value="delay-desc">延迟：从高到低</option>
-            <option value="speed-desc">下载速度：从高到低</option>
-            <option value="name-asc">节点名称：A - Z</option>
+            {SORT_OPTIONS.map(({ value, label }) => (
+              <option key={value} value={value}>{label}</option>
+            ))}
           </select>
         </div>
 
