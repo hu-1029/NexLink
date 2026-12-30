@@ -2,6 +2,7 @@
  * Windows SYSTEM 守护服务 C# 源码模板构建器
  * 严格遵循纯 ASCII 与 C# 5.0 语法，兼容 Windows 10/11 内置 csc.exe
  */
+import { uwpLoopbackSource } from './uwp-loopback';
 
 export interface ServiceCSharpTemplateParams {
   port: number;
@@ -648,7 +649,25 @@ namespace NexLinkServiceHost
                             pid = _coreProcess.Id;
                         }
                     }
-                    WriteJson(res, 200, new { ok = true, version = "${serviceVersion}", coreRunning = running, corePid = pid });
+                    WriteJson(res, 200, new { ok = true, version = "${serviceVersion}", uwpLoopback = true, coreRunning = running, corePid = pid });
+                    return;
+                }
+
+                if (req.HttpMethod == "POST" && path == "/uwp-loopback")
+                {
+                    if (req.ContentLength64 < 0 || req.ContentLength64 > 512 * 1024)
+                    {
+                        WriteJson(res, 413, new { ok = false, error = "Invalid loopback request size" });
+                        return;
+                    }
+                    Dictionary<string, object> data;
+                    if (!TryReadJsonBody(req, res, out data)) return;
+                    if (!UwpLoopback.TryApply(data))
+                    {
+                        WriteJson(res, 400, new { ok = false, error = "Invalid loopback action or SID list" });
+                        return;
+                    }
+                    WriteJson(res, 200, new { ok = true });
                     return;
                 }
 
@@ -974,6 +993,7 @@ namespace NexLinkServiceHost
             ServiceBase.Run(new NexLinkCoreService());
         }
     }
+${uwpLoopbackSource}
 }
 `;
 }

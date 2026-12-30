@@ -1,10 +1,15 @@
 import { exec, execFile } from 'child_process';
+import { createHash } from 'crypto';
+import { mkdtemp, rm, writeFile } from 'fs/promises';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import { promisify } from 'util';
 import type { UwpAppItem } from '../../shared/types';
+import { tunServiceManager } from '../network/service-manager';
+import { isUwpSid, UWP_SID_PATTERN, type LoopbackAction } from '../network/uwp-loopback';
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
-const STRICT_UWP_SID_REGEX = /^S-1-15-2(?:-\d+){7}$/;
 
 // 常见重要系统 UWP 应用的中文友好映射字典
 const KNOWN_UWP_NAMES: Record<string, string> = {
@@ -85,7 +90,7 @@ export function parseUwpAppsJsonOutput(stdout: string, exemptSids: Set<string>):
   const appsMap = new Map<string, UwpAppItem>();
   for (const item of rawList) {
     const sid = (item?.sid || '').trim();
-    if (!sid.startsWith('S-1-15-2-')) continue;
+    if (!isUwpSid(sid)) continue;
     const rawDisplayName = (item?.displayName || '').trim();
     const moniker = (item?.moniker || '').trim();
     if (!moniker && !rawDisplayName) continue;
@@ -107,10 +112,10 @@ export function parseUwpAppsJsonOutput(stdout: string, exemptSids: Set<string>):
 }
 
 /**
- * 批量执行 CheckNetIsolation 命令 (支持已有管理员权限直接执行或通过 PowerShell 提权执行)
+ * 优先使用已授权的 TUN 服务。服务未安装、未就绪或版本过旧时沿用管理员/UAC 流程。
  */
-async function executeLoopbackSids(action: 'clear-and-add' | 'add-only' | 'clear-only', sids: string[]): Promise<boolean> {
-  const safeSids = sids.filter((sid) => STRICT_UWP_SID_REGEX.test(sid));
+async function executeLoopbackSids(action: LoopbackAction, safeSids: string[]): Promise<boolean> {
+  if (await tunServiceManager.tryUwpLoopback(action, safeSids)) return true;
   const isAdmin = await isRunningAsAdmin();
 
   if (isAdmin) {
@@ -135,26 +140,13 @@ async function executeLoopbackSids(action: 'clear-and-add' | 'add-only' | 'clear
     return true;
   }
 
-  const innerLines: string[] = [];
-  if (action === 'clear-and-add' || action === 'clear-only') {
-    innerLines.push('& CheckNetIsolation.exe LoopbackExempt -c | Out-Null; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }');
-  }
-  if ((action === 'clear-and-add' || action === 'add-only') && safeSids.length > 0) {
-    const sidList = safeSids.map((s) => `'${s}'`).join(',');
-    innerLines.push(
-      `$failed = 0; foreach ($s in @(${sidList})) { & CheckNetIsolation.exe LoopbackExempt -a "-p=$s" | Out-Null; if ($LASTEXITCODE -ne 0) { $failed++ } }; if ($failed -gt 0) { exit 1 }`
-    );
-  }
-  if (innerLines.length === 0) return true;
-  const innerEncoded = Buffer.from(innerLines.join('\n'), 'utf16le').toString('base64');
-  const launcher = `$proc = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-NonInteractive','-WindowStyle','Hidden','-EncodedCommand','${innerEncoded}' -Verb RunAs -Wait -PassThru -WindowStyle Hidden; if ($proc.ExitCode -ne 0) { throw "CheckNetIsolation 返回异常退出码: $($proc.ExitCode)" }`;
-  const launcherEncoded = Buffer.from(launcher, 'utf16le').toString('base64');
-
   try {
-    await execFileAsync(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', launcherEncoded],
-      { windowsHide: true, timeout: 30000 }
+    await runElevatedLoopback(action, safeSids, (encoded) =>
+      execFileAsync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
+        { windowsHide: true, timeout: 120000 }
+      )
     );
     return true;
   } catch (err: any) {
@@ -163,6 +155,63 @@ async function executeLoopbackSids(action: 'clear-and-add' | 'add-only' | 'clear
       throw new Error('用户取消了管理员权限授权');
     }
     throw new Error(`执行失败: ${err?.stderr?.trim() || err.message}`);
+  }
+}
+
+// 两层 -EncodedCommand 会放大 SID 列表，超过 Windows 命令行长度上限。
+// 临时文件仅保存数据，提权后校验同一份内存中的字节，再执行任何清空或添加操作。
+export async function runElevatedLoopback(
+  action: LoopbackAction,
+  sids: string[],
+  launch: (encoded: string) => Promise<unknown>
+): Promise<void> {
+  if (action === 'add-only' && !sids.length) return;
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    "$tool = [IO.Path]::Combine([Environment]::SystemDirectory, 'CheckNetIsolation.exe')",
+  ];
+  let dir: string | undefined;
+  try {
+    const add = action !== 'clear-only' && sids.length > 0;
+    if (add) {
+      const data = sids.join('\n');
+      const digest = createHash('sha256').update(data).digest('hex');
+      dir = await mkdtemp(join(tmpdir(), 'nexlink-uwp-'));
+      const file = join(dir, 'sids.txt');
+      await writeFile(file, data, { flag: 'wx', mode: 0o600 });
+      const encodedPath = Buffer.from(file).toString('base64');
+      script.push(
+        `$path = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedPath}'))`,
+        '$bytes = [IO.File]::ReadAllBytes($path)',
+        '$sha = [Security.Cryptography.SHA256]::Create()',
+        "$hash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '')",
+        `if ($hash -ne '${digest}') { throw 'Invalid SID list checksum' }`,
+        "$sids = [Text.Encoding]::UTF8.GetString($bytes) -split '\\n'",
+        `if (@($sids -cnotmatch '${UWP_SID_PATTERN.source}').Count) { throw 'Invalid SID' }`
+      );
+    }
+    if (action !== 'add-only') {
+      script.push('& $tool LoopbackExempt -c | Out-Null', 'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }');
+    }
+    if (add) {
+      script.push(
+        '$failed = 0',
+        'foreach ($sid in $sids) {',
+        '  & $tool LoopbackExempt -a "-p=$sid" | Out-Null',
+        '  if ($LASTEXITCODE -ne 0) { $failed++ }',
+        '}',
+        'if ($failed -gt 0) { exit 1 }'
+      );
+    }
+    const inner = Buffer.from(script.join('\n'), 'utf16le').toString('base64');
+    const launcher = [
+      "$ErrorActionPreference = 'Stop'",
+      `$proc = Start-Process -FilePath "$PSHOME\\powershell.exe" -ArgumentList '-NoProfile','-NonInteractive','-WindowStyle','Hidden','-EncodedCommand','${inner}' -Verb RunAs -Wait -PassThru -WindowStyle Hidden`,
+      'if ($proc.ExitCode -ne 0) { throw "CheckNetIsolation 返回异常退出码: $($proc.ExitCode)" }',
+    ].join('\n');
+    await launch(Buffer.from(launcher, 'utf16le').toString('base64'));
+  } finally {
+    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 3 });
   }
 }
 
@@ -236,7 +285,7 @@ export class UwpToolService {
         return { success: false, count: 0, error: '未检测到已安装的 UWP 应用' };
       }
 
-      const validSids = apps.map((app) => app.sid).filter((sid) => STRICT_UWP_SID_REGEX.test(sid));
+      const validSids = apps.map((app) => app.sid);
       await executeLoopbackSids('add-only', validSids);
 
       return { success: true, count: validSids.length };
@@ -270,10 +319,12 @@ export class UwpToolService {
     }
 
     try {
-      const validSids = exemptSids.filter((sid) => STRICT_UWP_SID_REGEX.test(sid));
-      await executeLoopbackSids('clear-and-add', validSids);
+      if (!Array.isArray(exemptSids) || !exemptSids.every(isUwpSid)) {
+        return { success: false, count: 0, error: '应用 SID 无效，已保留原有豁免列表' };
+      }
+      await executeLoopbackSids('clear-and-add', exemptSids);
 
-      return { success: true, count: validSids.length };
+      return { success: true, count: exemptSids.length };
     } catch (err: any) {
       return { success: false, count: 0, error: err.message || String(err) };
     }

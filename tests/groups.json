@@ -9,6 +9,7 @@
     "tests/core/node-tests.test.ts",
     "tests/core/proxy-chain.test.ts",
     "tests/core/updater.test.ts",
+    "tests/core/uwp-loopback.test.ts",
     "tests/parser/rule-parser.test.ts",
     "tests/storage/credential-retention.test.ts",
     "tests/storage/store-vmess-repair.test.ts",

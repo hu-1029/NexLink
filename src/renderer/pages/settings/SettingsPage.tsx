@@ -273,14 +273,21 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     };
   }, []);
 
+  const needsServiceUpgrade = tunServiceStatus?.reachable && !tunServiceStatus.uwpLoopback;
+
   const handleInstallService = async () => {
     if (!window.nexlinkAPI?.system?.installTunService) return;
+    if (needsServiceUpgrade && !(await confirmDialog({
+      title: '升级虚拟网卡服务',
+      message: '升级需要一次管理员授权，期间代理连接可能短暂中断。完成后，即使未开启 TUN，也可直接修改 UWP 回环豁免。',
+      confirmText: '升级服务',
+    }))) return;
     setIsServiceBusy(true);
     setTunActionMsg(null);
     try {
       const res = await window.nexlinkAPI.system.installTunService();
       if (res.success) {
-        setTunActionMsg({ text: '虚拟网卡服务安装成功，现在可直接免管理员开关 TUN！', type: 'success' });
+        setTunActionMsg({ text: '服务已就绪，开关 TUN 和修改回环豁免无需再次授权。', type: 'success' });
       } else {
         setTunActionMsg({ text: res.error || '服务安装失败', type: 'error' });
       }
@@ -727,10 +734,23 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     </span>
                   </div>
                   <span className="text-xs text-slate-400 block mt-0.5">
-                    一次性安装系统服务，后续开关 TUN 零弹窗无需重启
+                    {needsServiceUpgrade
+                      ? '升级后修改回环豁免无需再次授权'
+                      : '安装后开关 TUN 和修改回环豁免无需再次授权'}
                   </span>
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
+                  {needsServiceUpgrade && (
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={isServiceBusy}
+                      onClick={handleInstallService}
+                      className="text-xs px-2.5 py-1 font-bold"
+                    >
+                      升级服务
+                    </Button>
+                  )}
                   {tunServiceStatus?.reachable ? (
                     <Button
                       variant="secondary"

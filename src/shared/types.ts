@@ -388,6 +388,7 @@ export interface TunServiceStatus {
   running: boolean;
   reachable: boolean;
   version?: string;
+  uwpLoopback?: boolean;
   coreRunning?: boolean;
   corePid?: number;
   error?: string;

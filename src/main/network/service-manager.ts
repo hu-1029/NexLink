@@ -19,23 +19,17 @@ import os from 'os';
 import path from 'path';
 import util from 'util';
 import { buildServiceCSharpSource } from './service-csharp-template';
+import type { TunServiceStatus } from '../../shared/types';
+import type { LoopbackAction } from './uwp-loopback';
+
+export type { TunServiceStatus } from '../../shared/types';
 
 const execFileAsync = util.promisify(execFile);
 
 export const SERVICE_NAME = 'NexLinkCoreService';
 export const SERVICE_DISPLAY_NAME = 'NexLink TUN Core Service';
 export const SERVICE_PORT = 33211;
-export const SERVICE_VERSION = '1.1.0';
-
-export interface TunServiceStatus {
-  installed: boolean;
-  running: boolean;
-  reachable: boolean;
-  version?: string;
-  coreRunning?: boolean;
-  corePid?: number;
-  error?: string;
-}
+export const SERVICE_VERSION = '1.2.0';
 
 export interface ServiceStartCoreParams {
   binPath?: string;
@@ -500,6 +494,7 @@ export class TunServiceManager {
     try {
       const res = await fetch(`${this.baseUrl}${endpoint}`, {
         method,
+        redirect: 'error',
         headers: {
           'Content-Type': 'application/json',
           'X-NexLink-Token': token,
@@ -534,6 +529,7 @@ export class TunServiceManager {
         const res = await this.request<{
           ok: boolean;
           version?: string;
+          uwpLoopback?: boolean;
           coreRunning?: boolean;
           corePid?: number;
         }>('GET', '/ping', undefined, 700);
@@ -542,7 +538,8 @@ export class TunServiceManager {
             installed: true,
             running: true,
             reachable: true,
-            version: res.version || SERVICE_VERSION,
+            version: res.version,
+            uwpLoopback: res.uwpLoopback === true,
             coreRunning: Boolean(res.coreRunning),
             corePid: res.corePid || undefined,
           };
@@ -581,6 +578,23 @@ export class TunServiceManager {
     if (process.platform !== 'win32') return false;
     const status = await this.getServiceStatus();
     return status.reachable;
+  }
+
+  // 仅在确认服务没有处理请求时返回 false。超时或执行失败时不能重放写操作。
+  public async tryUwpLoopback(action: LoopbackAction, sids: string[]): Promise<boolean> {
+    if (!this.readToken()) return false;
+    const status = await this.getServiceStatus();
+    if (!status.reachable || !status.uwpLoopback) return false;
+    try {
+      const result = await this.request<{ ok: boolean; error?: string }>(
+        'POST', '/uwp-loopback', { action, sids }, 10000
+      );
+      if (result?.ok !== true) throw new Error(result?.error || '服务返回无效响应');
+      return true;
+    } catch (err: any) {
+      if (err?.status === 404) return false;
+      throw new Error(`虚拟网卡服务设置回环豁免失败：${err?.message || '未知错误'}，请刷新列表确认状态`);
+    }
   }
 
   /**
@@ -1003,7 +1017,7 @@ export class TunServiceManager {
       for (let i = 0; i < 20; i++) {
         await new Promise((r) => setTimeout(r, 300));
         const st = await this.getServiceStatus();
-        if (st.reachable) {
+        if (st.reachable && st.uwpLoopback) {
           console.log('[TunServiceManager] NexLinkCoreService 安装并握手就绪！');
           return { success: true };
         }

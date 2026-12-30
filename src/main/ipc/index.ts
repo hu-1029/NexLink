@@ -1107,12 +1107,15 @@ export function registerIpcHandlers(
   });
 
   ipcMain.handle(IPC_CHANNELS.SYS_TUN_SERVICE_INSTALL, async () => {
+    // 旧服务升级时会停止托管核心，安装期间看门狗可能已将其标记为停止。
+    const before = mihomoManager.getStatus();
+    const upgradingActiveCore = before.running && before.coreRunMode === 'service';
     const res = await installTunServiceWithFallback(
       isCurrentProcessAdmin(),
       mihomoManager,
       tunServiceManager
     );
-    if (res.success && mihomoManager.getStatus().running) {
+    if (res.success && (upgradingActiveCore || mihomoManager.getStatus().running)) {
       // 服务安装完成后若核心正在运行，平滑迁移到服务模式，使后续开关 TUN 零重启秒开
       const nodes = storageManager.getNodes();
       const state = storageManager.getState();
